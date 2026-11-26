@@ -25,4 +25,7 @@ int fki_shm_init(void);
 void fki_shm_exit(void);
 /* Raise host events (fki.h: FKI_EVENT_*), from any Linux context. */
 void fki_event_raise(unsigned int events);
+int fki_fb_init(void);
+void fki_fb_exit(void);
+
 #endif
