@@ -178,6 +178,7 @@ module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
 module_param(fb_dump_ms, int, 0444);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
+static int fb_phys;	/* img.region.pa is real memory (run_m2b): the framebuffer goes to /dev/xnu-fb (fki_fb_export) */
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)FB_MAX_WIDTH * FB_MAX_HEIGHT * 4 : 0)
 #define FB_ROOM (FB_SIZE ? FB_CTL_SIZE + ((FB_SIZE + 0x3fff) & ~0x3fffULL) : 0)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + FB_ROOM)
@@ -1812,14 +1813,16 @@ static int fb_mode_asked(unsigned int v[3])
  * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
 struct fb_tail { u64_t seq; unsigned int width, height; };
 static void *fb_thread;
+/* opened by the caller in insmod's context: a kernel thread resolves paths from the initial rootfs, which is empty
+ * after an initramfs switch_root (Arch's mkinitcpio), so an open from the thread itself fails with ENOENT */
+static void *fb_file;
 static int fb_fn(void *arg)
 {
-	void *f = fki_file_open(fb_dump, 1, 0);
+	void *f = fb_file;
 	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
 	struct fb_tail tail = { 0, 0, 0 };
 	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
 	(void)arg;
-	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
 		unsigned int asked[3], width, height;
 
@@ -2432,8 +2435,15 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
-			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		if (fb_off && fb_phys && FB_SIZE)	/* viewers map the pixels themselves: no copy, unlike fb_dump */
+			fki_fb_export((unsigned long)(img.region.pa + fb_off), (unsigned long)FB_SIZE, fb_width, fb_height, fb_width * 4);
+		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
+			fb_file = fki_file_open(fb_dump, 1, 0);
+			if (!fb_file)
+				logs("xnu: cannot open fb_dump (create the file first)");
+			else
+				fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		}
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2461,6 +2471,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
 			fki_thread_stop(monitor); monitor = 0;
 			fki_thread_stop(fb_thread); fb_thread = 0;
+			fki_fb_unexport();
 			return ferr;
 		}
 		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
@@ -2523,6 +2534,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	monitor = 0;
 	fki_thread_stop(fb_thread);
 	fb_thread = 0;
+	fki_fb_unexport();
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
 	return 0;
 }
@@ -2591,6 +2603,7 @@ static int run_m2b(void)
 	err = macho_copy(&img, base + image_off);
 	if (err) { logkv("xnu: macho_copy failed, err", (u64_t)err); return err; }
 	img.slide = 0;
+	fb_phys = 1;
 	struct boot_args_v2 *ba = build_boot(base, img.region.pa, img.region.size, image_off, image_size);
 	if (!ba) return -22;
 	return enter_arm_init(ba);

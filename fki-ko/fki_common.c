@@ -579,6 +579,9 @@ static int __init fki_init(void)
 	err = fki_hostcall_init();
 	if (err)
 		pr_warn("fki: no /dev/xnu-hostcall (%d)\n", err);
+	err = fki_fb_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
 	dev = alloc_etherdev(0);
 	if (!dev)
 		return 0;	/* no link; the rest of fki still works */
@@ -599,6 +602,7 @@ static int __init fki_init(void)
 
 static void __exit fki_exit(void)
 {
+	fki_fb_exit();
 	fki_hostcall_exit();
 	fki_shm_exit();
 	fki_chan_exit();

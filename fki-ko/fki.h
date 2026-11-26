@@ -239,6 +239,19 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
  * any CPU; the foreign kernel has one reader and one writer in a channel at a time.
  */
+/*
+ * The foreign kernel's framebuffer for Linux user processes: /dev/xnu-fb (fki_fb.c). read() gives struct fki_fb_info,
+ * mmap (read-only, shared) the pixels, both -ENODEV until the foreign kernel has said where they are. pa: physical
+ * memory outside Linux's (fki_contig_alloc's region); size is rounded up to whole pages.
+ */
+#define FKI_FB_MAGIC 0x62664b46u	/* "FKfb" */
+#define FKI_FB_BGRA8888 1		/* 4 bytes a pixel: blue, green, red, alpha (or unused) */
+struct fki_fb_info {
+	unsigned int magic, width, height, stride, format, reserved;
+	unsigned long long size;
+};
+void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride);
+void fki_fb_unexport(void);
 #define FKI_CHANNELS 2
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
 #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
