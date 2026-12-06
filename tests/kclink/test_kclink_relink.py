@@ -22,6 +22,7 @@ from mkcollection import (BASE, KPI, PAGE, SPEC_ONE, SPEC_THREE, SPEC_TWO, Workd
 
 SLIDE = 0x8000000
 ONE, TWO, THREE = 'org.example.kext.one', 'org.example.kext.two', 'org.example.kext.three'
+FOUR = 'org.example.kext.four'
 
 
 def spans(kc, name):
@@ -288,6 +289,27 @@ class Kept(unittest.TestCase):
         # one that is not exported, too
         self.assertEqual(second.pointer(first.natives['_table'] + SLIDE + 8), (self.ksyms2['_kernel_private'], None))
 
+    def test_a_pointer_into_a_kernel_symbol(self):
+        """A kept kext's pointer into a symbol of the kernel rather than at it (FairPlayIOKit has kernel_map+4): the
+        same distance into the symbol of that name in the new kernel."""
+        o = Object()
+        t = o.text(RET, RET)
+        d = o.section('__DATA', '__data', bytes(8), 3)
+        o.define('_four_start', t)
+        o.define('_four_stop', t, 4)
+        o.define('_four_pointer', d)
+        o.pointer(d, 0, o.undefined('_kernel_private'), 4)
+        spec = dict(SPEC_THREE, name='Four', bundle=FOUR, start='_four_start', stop='_four_stop')
+        status, _, err = self.w.link('--native', self.w.native(spec, [o]), output='four.kc')
+        assert status == 0, err
+        status, log, err = self.w.link('--keep', FOUR, base='four.kc', kernel='kernel2', output='four-again.kc')
+        self.assertEqual(status, 0, err)
+        self.assertIn(f'{FOUR}: _kernel_private+0x4', log)
+        self.assertIn('1 into a symbol, at an offset', log)
+        first, again = self.w.collection('four.kc'), self.w.collection('four-again.kc')
+        self.assertEqual(again.pointer(first.natives['_four_pointer'] + SLIDE),
+                         (self.ksyms2['_kernel_private'] + 4, None))
+
     def test_their_entries_in_the_prelink_info(self):
         for name in (ONE, TWO):
             was, now = self.first.kexts[name], self.second.kexts[name]
@@ -318,6 +340,21 @@ class Kept(unittest.TestCase):
         self.assertEqual((status, err), (1, f'kclink: --rebind {plain:#x}=_nowhere: no _nowhere in the kernel\n'))
         status, out, err = self.relink('--rebind', f'{plain + 4:#x}=_kernel_func')
         self.assertEqual((status, err), (1, f'kclink: --rebind: no pointer of a kept kext at {plain + 4:#x}\n'))
+
+    def test_rebind_by_symbol(self):
+        """--rebind BUNDLE:OLD=NEW: the kept kext's pointers to the old kernel's OLD go to NEW instead (kext one's
+        _table), its other pointers as they were."""
+        table = self.first.natives['_table'] + 8
+        status, out, err = self.relink('--rebind', f'{ONE}:_kernel_private=_kernel_func')
+        self.assertEqual((status, err), (0, ''))
+        again = self.w.collection('again.kc')
+        self.assertEqual(again.pointer(table + SLIDE), (self.ksyms2['_kernel_func'], None))
+        self.assertEqual(again.pointer(self.first.natives['_pointers'] + SLIDE), (self.ksyms2['_kernel_data'], None))
+        status, out, err = self.relink('--rebind', f'{TWO}:_kernel_private=_kernel_func')
+        self.assertEqual((status, err), (1, f'kclink: --rebind: no pointer matched {TWO}:_kernel_private\n'))
+        status, out, err = self.relink('--rebind', f'{ONE}:_kernel_private=_nowhere')
+        self.assertEqual((status, err),
+                         (1, f'kclink: --rebind {ONE}:_kernel_private=_nowhere: no _nowhere in the kernel\n'))
 
     def test_a_native_kext_beside_the_kept_ones(self):
         """In room no kept kext has, and with a key for a kept kext's personality (patch_personalities)."""

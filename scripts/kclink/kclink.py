@@ -3,7 +3,8 @@
 """Links a kernel collection (an MH_FILESET kernelcache) for xnu.ko: the hosted kernel, kexts linked from object files
 (scripts/kclink/kextld.py), and kexts kept from another collection.
 
-    kclink.py BASE KERNEL OUTPUT [--keep BUNDLE_ID...] [--native SPEC.json...] [--rebind ADDRESS=SYMBOL...]
+    kclink.py BASE KERNEL OUTPUT [--keep BUNDLE_ID...] [--native SPEC.json...]
+              [--rebind ADDRESS=SYMBOL | BUNDLE:OLD_SYMBOL=SYMBOL ...]
 
 BASE is the collection the output is laid out like: its segments (__PRELINK_TEXT, __DATA_CONST, __TEXT_EXEC,
 __PRELINK_INFO, __DATA, __LINKEDIT), its kexts (those --keep names, with every kext they depend on, stay where they
@@ -15,7 +16,8 @@ The output's addresses are the kernel's: the collection's header sits as far bel
 
 Every pointer goes into the collection's chained fixups (DYLD_CHAINED_PTR_64_KERNEL_CACHE). A kept kext's pointers into
 BASE's kernel go to the same symbol in KERNEL (BASE's kernel symbol table names them); --rebind sends the pointer at
-ADDRESS (in BASE) to another of KERNEL's symbols.
+ADDRESS (in BASE), or every pointer of kept kext BUNDLE to BASE's kernel's OLD_SYMBOL, to another of KERNEL's symbols.
+A --rebind that matches no pointer is an error.
 
 A native kext's spec (JSON): name, bundle, version, objects (a JSON list of object files; relative paths are from the
 directory kclink runs in), start, stop, libraries, personalities, plist (more Info.plist keys), patch_personalities
@@ -23,6 +25,7 @@ directory kclink runs in), start, stop, libraries, personalities, plist (more In
 kernel or kept kext uses, first fit. Its symbols, as linked, are written to OUTPUT with suffix .natives.json."""
 import argparse
 import base64
+import bisect
 import json
 import os
 import plistlib
@@ -46,6 +49,8 @@ KERNEL_REGION = {'__TEXT': '__PRELINK_TEXT', '__DATA_CONST': '__DATA_CONST', '__
 KEXT_REGION = {'__TEXT': '__PRELINK_TEXT', '__TEXT_EXEC': '__TEXT_EXEC', '__DATA_CONST': '__DATA_CONST',
                '__DATA': '__DATA', '__LINKINFO': '__LINKEDIT'}
 ADDRESS_KEYS = ('_PrelinkExecutableLoadAddr', '_PrelinkExecutableSourceAddr', '_PrelinkKmodInfo')
+BUILD_METADATA_KEYS = {'BuildMachineOSBuild', 'NSHumanReadableCopyright', 'LSMinimumSystemVersion',
+                       'CFBundleDevelopmentRegion', 'CFBundleSupportedPlatforms'}
 NO_ADDRESS = 0x7fffffffffffffff         # a codeless kext's _PrelinkExecutableLoadAddr
 KERNEL_DROPPED_CMDS = {LC_SEGMENT_SPLIT_INFO, LC_FUNCTION_STARTS, LC_DATA_IN_CODE, 0x1d}   # 0x1d: LC_CODE_SIGNATURE
 
@@ -134,7 +139,8 @@ def main():
     ap.add_argument('output')
     ap.add_argument('--keep', nargs='*', default=[])
     ap.add_argument('--native', nargs='*', default=[])
-    ap.add_argument('--rebind', nargs='*', default=[], help='ADDRESS=SYMBOL: the pointer at ADDRESS (in BASE)')
+    ap.add_argument('--rebind', nargs='*', default=[], help="ADDRESS=SYMBOL (the pointer at ADDRESS in BASE) or BUNDLE:OLD_SYMBOL=SYMBOL (kept kext BUNDLE's "
+                    "pointers to BASE's kernel's OLD_SYMBOL): to KERNEL's SYMBOL")
     ap.add_argument('--reserve', nargs='*', default=[], help='SEGMENT:START-END: offsets no native kext goes to')
     args = ap.parse_args()
 
@@ -243,6 +249,8 @@ def main():
                 kexports[n] = ksyms[n] = v
             else:
                 ksyms.setdefault(n, v)
+    old_addrs = sorted(old_ksyms)
+    new_addrs = sorted(set(ksyms.values()))
 
     def in_old_kernel(va):
         return any(s.contains(va) for s in old_kernel.segments if s.name != '__LINKEDIT')
@@ -263,13 +271,19 @@ def main():
         return None
 
     rebinds = {}
+    sym_rebinds = {}
+    sym_rebind_hits = set()
     for r in args.rebind:
         a, sym = r.split('=', 1)
         if sym not in ksyms:
             fail(f'--rebind {r}: no {sym} in the kernel')
-        rebinds[int(a, 0) - old_hdr] = ksyms[sym]
+        if ':' in a:
+            bundle, old_sym = a.split(':', 1)
+            sym_rebinds[(bundle, old_sym)] = ksyms[sym]
+        else:
+            rebinds[int(a, 0) - old_hdr] = ksyms[sym]
     old_fixups = kc_read_fixups(bbuf, old_hdr, None)
-    unbound, n_kept, to_kernel = {}, 0, 0
+    unbound, n_kept, to_kernel, into = {}, 0, 0, 0
     for loc, f in old_fixups.items():
         owner = kept_owner(old_hdr + loc)
         if owner is None:
@@ -282,25 +296,50 @@ def main():
             fixups[loc] = Fixup(u64(f.target + slide), f.key, f.div, f.addr_div)
             continue
         if in_old_kernel(f.target):
-            names = old_ksyms.get(f.target, [])
+            names, addend = old_ksyms.get(f.target, []), 0
+            if names and sym_rebinds:
+                hit = next((n for n in names if (owner, n) in sym_rebinds), None)
+                if hit is not None:
+                    sym_rebind_hits.add((owner, hit))
+                    fixups[loc] = Fixup(sym_rebinds[(owner, hit)], f.key, f.div, f.addr_div)
+                    to_kernel += 1
+                    continue
+            if not names:
+                # A pointer into a symbol rather than at it (FairPlayIOKit has kernel_map+4 and ipc_kernel_map+4):
+                # the symbol below it, the same distance into the new kernel's copy, if that copy is that long
+                i = bisect.bisect_right(old_addrs, f.target) - 1
+                if i >= 0 and in_old_kernel(old_addrs[i]):
+                    names, addend = old_ksyms[old_addrs[i]], f.target - old_addrs[i]
             new = next((kexports[n] for n in names if n in kexports), None)
             if new is None:
                 new = next((ksyms[n] for n in names if n in ksyms), None)
+            if new is not None and addend:
+                j = bisect.bisect_right(new_addrs, new)
+                if j < len(new_addrs) and new + addend >= new_addrs[j]:
+                    new = None	# past the symbol's end in the new kernel: not the same object
             if new is None:
-                unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"} ({f.target:#x})')
+                unbound.setdefault(owner, set()).add(
+                    f'{names[0] if names else "?"}{f"+{addend:#x}" if addend else ""} ({f.target:#x})')
                 continue
             to_kernel += 1
-            fixups[loc] = Fixup(new, f.key, f.div, f.addr_div)
+            if addend:
+                into += 1
+                print(f'{owner}: {names[0]}+{addend:#x}')
+            fixups[loc] = Fixup(new + addend, f.key, f.div, f.addr_div)
             continue
         unbound.setdefault(owner, set()).add(f'{f.target:#x}, in no kept kext')
     if rebinds:
         fail(f'--rebind: no pointer of a kept kext at {", ".join(hex(a + old_hdr) for a in rebinds)}')
+    missed_sym = sorted(set(sym_rebinds) - sym_rebind_hits)
+    if missed_sym:
+        fail(f'--rebind: no pointer matched {", ".join(f"{b}:{s}" for b, s in missed_sym)}')
     if unbound:
         for owner, what in sorted(unbound.items()):
             print(f'{owner}: pointers to nothing in the output: {", ".join(sorted(what)[:12])}'
                   f'{" ..." if len(what) > 12 else ""}', file=sys.stderr)
         fail('kept kexts point at what is not kept')
-    print(f'kept kexts: {n_kept} chained pointers ({to_kernel} into the kernel, by symbol)')
+    print(f'kept kexts: {n_kept} chained pointers ({to_kernel} into the kernel, by symbol'
+          f'{f"; {into} into a symbol, at an offset" if into else ""})')
 
     # native kexts: laid out, placed, then linked against the kernel, the kept kexts and each other
     specs = []
@@ -480,7 +519,9 @@ def main():
         k = d['CFBundleIdentifier']
         if k not in keep:
             continue
-        d = dict(d)
+        # build metadata the kernel's OSKext does not read: the prelink info has to fit between __PRELINK_INFO's start
+        # and __DATA, which stays where BASE has it
+        d = {key: v for key, v in d.items() if key not in BUILD_METADATA_KEYS and not key.startswith('DT')}
         if has_code(d):
             for key in ADDRESS_KEYS:
                 if key in d:
