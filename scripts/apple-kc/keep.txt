@@ -37,3 +37,13 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
+# USB host stack for a user-mode controller (IOUSBHostControllerInterface: AppleUSBUserHCI), e.g. a USB/IP client;
+# hubs, composite devices, iOS devices (usbmuxd, CoreDevice) and their network interfaces
+com.apple.driver.usb.AppleUSBUserHCI
+com.apple.driver.usb.AppleUSBHub
+com.apple.driver.usb.AppleUSBHostCompositeDevice
+com.apple.driver.usb.AppleUSBHostDeviceSupport
+com.apple.driver.usb.AppleUSBHostiOSDevice
+com.apple.driver.usb.cdc.ncm
+com.apple.driver.usb.cdc.ecm
+com.apple.macos.driver.AppleUSBEthernetHost
