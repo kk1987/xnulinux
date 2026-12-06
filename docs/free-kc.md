@@ -98,7 +98,8 @@ prelink info XNU's `OSKext` reads):
   collection's chained fixups (`DYLD_CHAINED_PTR_64_KERNEL_CACHE`).
 - `--keep` keeps kexts of that collection, with every kext they depend on, where they are and byte for byte. Their
   pointers into the old kernel go to the same symbols in this one (the old kernel's symbol table names them); `--rebind`
-  sends one to another symbol.
+  sends one to another symbol: the pointer at an address (`ADDRESS=SYMBOL`), or a kept kext's pointers to one of the old
+  kernel's symbols (`BUNDLE:OLD_SYMBOL=SYMBOL`, as `scripts/apple-kc/rebind.txt` has them).
 - `--native` links kexts from arm64e objects (`scripts/kclink/kextld.py`: their sections laid out into a kext's
   segments, a GOT, `kmod_info`, the relocations) into space no kernel or kept kext uses. A C++ class whose superclass
   is in a kept kext (the spec's `vtable`) gets the superclass's vtable slots for methods no kext exports, and every slot

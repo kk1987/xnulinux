@@ -37,3 +37,73 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
+# FairPlay kernel interface for fairplayd / adid / Absinthe (NAC)
+com.apple.driver.FairPlayIOKit
+# USB host stack for a user-mode controller (IOUSBHostControllerInterface: AppleUSBUserHCI), e.g. a USB/IP client;
+# hubs, composite devices, iOS devices (usbmuxd, CoreDevice) and their network interfaces
+com.apple.driver.usb.AppleUSBUserHCI
+com.apple.driver.usb.AppleUSBHub
+com.apple.driver.usb.AppleUSBHostCompositeDevice
+com.apple.driver.usb.AppleUSBHostDeviceSupport
+com.apple.driver.usb.AppleUSBHostiOSDevice
+com.apple.driver.usb.cdc.ncm
+com.apple.driver.usb.cdc.ecm
+com.apple.macos.driver.AppleUSBEthernetHost
+# USB mass storage (bulk-only and UAS) for passed-through card readers, disks and SATA/NVMe bridges, and the SCSI
+# block-device layer it publishes disks through; the quirk tables are codeless kexts of their own
+com.apple.iokit.IOUSBMassStorageDriver
+com.apple.driver.AppleUSBMassStorageInterfaceNub
+com.apple.iokit.IOSCSIArchitectureModelFamily
+com.apple.iokit.IOSCSIBlockCommandsDevice
+com.apple.iokit.IOSCSIReducedBlockCommandsDevice
+com.apple.iokit.SCSITaskUserClient
+com.apple.driver.USBStorageDeviceSpecifics
+com.apple.driver.SCSIDeviceSpecifics
+# USB video and audio class devices passed through (webcams, headsets): UVCService publishes UVC interfaces to the
+# UVCAssistant system extension; AppleUSBAudio drives USB Audio Class interfaces
+com.apple.UVCService
+com.apple.driver.AppleUSBAudio
+# Everything else in the kernelcache that may be of use and can only start when a matching device or a user appears
+# (2026-12-16): HID for USB keyboards, mice and game controllers; USB card readers and optical drives
+# with the optical storage families; CoreStorage and RAID volumes; USB Ethernet adapters; filesystems mounted on
+# demand; PPP/L2TP VPNs; the 802.11 family (no Wi-Fi device yet, for a virtual one later);
+# IOUserEthernet for virtual network interfaces, BootCache. Bluetooth HID (AppleBluetoothHIDKeyboard, -HIDMouse,
+# -Multitouch, -Remote, IOBluetoothHIDDriver) waits for a Bluetooth controller in the hosted system: their 90 KiB of
+# prelink info do not fit below the kernel's __DATA with 4096 CPU slots. Not kept: EndpointSecurity (its MAC policy hook faults
+# on a PAC failure in mac_proc_notify_service_port_derive as launchd starts); and, as they cannot be: smbfs, tmpfs,
+# udf and webdav sit, like nfs and com.apple.kext.triggers, inside the kernel's __TEXT_EXEC once the hosted kernel
+# outgrows Apple's; autofs links against Apple's triggers, which the collection builds from source instead (see nfs
+# in vm-xnu-rebuild.sh)
+com.apple.driver.AppleGameControllerPersonality
+com.apple.iokit.IOGameControllerFamily
+com.apple.driver.AppleHIDKeyboard
+com.apple.driver.AppleHIDMouse
+com.apple.driver.AppleUSBHIDMouse
+com.apple.driver.usb.IOUSBHostHIDDevice
+com.apple.driver.AppleUSBCardReader
+com.apple.driver.AppleUSBODD
+com.apple.iokit.IOSCSIMultimediaCommandsDevice
+com.apple.iokit.IOCDStorageFamily
+com.apple.iokit.IODVDStorageFamily
+com.apple.iokit.IOBDStorageFamily
+com.apple.iokit.IOSCSIParallelFamily
+com.apple.driver.CoreStorage
+com.apple.driver.CoreStorageFsck
+com.apple.driver.AppleRAID
+com.apple.driver.SoftRAID
+com.apple.driver.iPodSBCDriver
+com.apple.driver.usb.ethernet.asix
+com.apple.driver.usb.realtek8153patcher
+com.apple.filesystems.cd9660
+com.apple.filesystems.cddafs
+com.apple.nke.ppp
+com.apple.nke.l2tp
+com.apple.nke.pppoe
+com.apple.kec.Compression
+com.apple.kec.AppleEncryptedArchive
+com.apple.iokit.IOStreamFamily
+com.apple.iokit.IOVideoFamily
+com.apple.iokit.IO80211Family
+com.apple.iokit.IOUserEthernet
+com.apple.BootCache
+com.apple.iokit.IOKitRegistryCompatibility

@@ -1515,7 +1515,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
-	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) +
+	adt_node(&a, 23 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) +
 	    (dram_type && dram_type[0] ? 1 : 0) + (dram_vendor && dram_vendor[0] ? 1 : 0) + (disk_medium && disk_medium[0] ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
@@ -1598,7 +1598,16 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "crypto-hash-method", "sha2-384");
 	adt_prop_u32(&a, "chip-id", 0xfe00);
 	adt_prop_u32(&a, "board-id", 0x20);
-	adt_prop_u64(&a, "unique-chip-id", ecid ? ecid : 0x0000584e554c4e58ULL);
+	{
+		u64_t chip_ecid = ecid ? ecid : 0x0000584e554c4e58ULL;
+		/* Deterministic locally-administered MAC derived from ECID; AppleAccount Absinthe/NAC reads /chosen/mac-address-wifi0. */
+		unsigned char wifi_mac[6] = {
+			0x02, (unsigned char)(chip_ecid >> 32), (unsigned char)(chip_ecid >> 24),
+			(unsigned char)(chip_ecid >> 16), (unsigned char)(chip_ecid >> 8), (unsigned char)chip_ecid
+		};
+		adt_prop_u64(&a, "unique-chip-id", chip_ecid);
+		adt_prop(&a, "mac-address-wifi0", wifi_mac, sizeof(wifi_mac));
+	}
 	adt_prop_u32(&a, "chip-epoch", 0);
 	adt_prop_u32(&a, "security-domain", 1);
 	adt_prop_u32(&a, "certificate-production-status", 0);
