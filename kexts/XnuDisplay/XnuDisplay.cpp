@@ -355,6 +355,8 @@ private:
     uint64_t fLayerShape;             // bring-up: the layers of the last swap, logged when they change
     uint64_t fLastLit, fLastCenter;   // bring-up: lit pixels and centre pixel of the last frame shown
     uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
+    uint64_t fReportedTrouble;              // fDropped + fStalled at the last report: either one grown is a reason to log
+    uint32_t fStatsAlways;                  // boot-arg xnudisplay-stats=1: log every report, not only those with trouble
     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
@@ -425,6 +427,8 @@ bool XnuDisplay::start(IOService *provider)
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     fSeedFence = 1;
     PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
+    fStatsAlways = 0;
+    PE_parse_boot_argn("xnudisplay-stats", &fStatsAlways, sizeof(fStatsAlways));
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 120;
     if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
@@ -870,36 +874,45 @@ IOReturn XnuDisplay::swap_begin_gated()
         fStalled++;
     if (++fTicks % (10 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // about every 10 s while swaps arrive
         fReported = fSubmitted + fFrames + fDropped + fStalled;
-        IOLog("XnuDisplay: %llu swaps submitted, %llu shown, %llu dropped, %llu ticks stalled (current %p), last frame %llu lit centre %#llx; "
+        // The figures of a smooth interval say nothing new and filled the host log every 10 s while the screen changed: log
+        // them only when the interval had trouble (a swap dropped or stalled, a frame gap, late GPU work or pixels, a late
+        // wakeup or VBL tick), or always with xnudisplay-stats=1.
+        bool show = fStatsAlways || fDropped + fStalled != fReportedTrouble || fHitches || fGpuLate || fSeedLate || fWakeLate || fVBLLate;
+        fReportedTrouble = fDropped + fStalled;
+        if (show)
+            IOLog("XnuDisplay: %llu swaps submitted, %llu shown, %llu dropped, %llu ticks stalled (current %p), last frame %llu lit centre %#llx; "
               "%llu copies mean %llu us (prepare %llu read %llu convert %llu write %llu) max %llu us, %llu waits released\n",
               fSubmitted, fFrames, fDropped, fStalled, at<IOMFBSwapIORequest *>(this, kCurrentSwap), fLastLit, fLastCenter,
               fCopies, fCopies ? fCopyNs / fCopies / 1000 : 0, fCopies ? fPrepareNs / fCopies / 1000 : 0,
               fCopies ? fReadNs / fCopies / 1000 : 0, fCopies ? fConvertNs / fCopies / 1000 : 0, fCopies ? fWriteNs / fCopies / 1000 : 0,
               fCopyMaxNs / 1000, fWaitReleased);
-        if (fCopiesSkipped)
+        if (show && fCopiesSkipped)
             IOLog("XnuDisplay: %llu copies skipped for newer ones\n", fCopiesSkipped);
-        if (fFlushes)
+        if (show && fFlushes)
             IOLog("XnuDisplay: %llu virtio-gpu flushes mean %llu us max %llu us, %llu commands; %llu frame gaps of 50-500 ms, longest %llu ms\n",
                   fFlushes, fFlushNs / fFlushes / 1000, fFlushMaxNs / 1000, fGpu.commands(), fHitches, fFrameGapMaxNs / 1000000);
-        if (fCursorUpdates)
+        if (show && fCursorUpdates)
             IOLog("XnuDisplay: cursor %ux%u, %llu image updates, %llu moves, position %d,%d\n",
                 fCursorWidth, fCursorHeight, fCursorUpdates, fCursorMoves, fCursorOffsetX, fCursorOffsetY);
-        IOLog("XnuDisplay: at most %llu frames in a second\n", fPeakFps);
+        if (show)
+            IOLog("XnuDisplay: at most %llu frames in a second\n", fPeakFps);
         if (fSeedWaits) {
-            IOLog("XnuDisplay: %llu waits for a frame's pixels mean %llu us max %llu us, %llu not seen\n", fSeedWaits,
+            if (show)
+                IOLog("XnuDisplay: %llu waits for a frame's pixels mean %llu us max %llu us, %llu not seen\n", fSeedWaits,
                   fSeedWaitNs / fSeedWaits / 1000, fSeedWaitMaxNs / 1000, fSeedLate);
             fSeedWaits = fSeedWaitNs = fSeedWaitMaxNs = fSeedLate = 0;
         }
-        if (fFenceWaits)
+        if (show && fFenceWaits)
             IOLog("XnuDisplay: %llu swaps from submit to programmed mean %llu us max %llu us\n", fFenceWaits,
                   fFenceWaitNs / fFenceWaits / 1000, fFenceWaitMaxNs / 1000);
         fFenceWaits = fFenceWaitNs = fFenceWaitMaxNs = 0;
-        if (fGpuWaits)
+        if (show && fGpuWaits)
             IOLog("XnuDisplay: %llu frames waited for their GPU work, mean %llu us max %llu us, %llu given up\n", fGpuWaits,
                   fGpuWaitNs / fGpuWaits / 1000, fGpuWaitMaxNs / 1000, fGpuLate);
         fGpuWaits = fGpuWaitNs = fGpuWaitMaxNs = fGpuLate = 0;
         fPeakFps = 0;
-        IOLog("XnuDisplay: scheduling: %llu copy wakeups over 20 ms (longest %llu ms), %llu VBL ticks over 20 ms late (latest by %llu ms)\n",
+        if (show)
+            IOLog("XnuDisplay: scheduling: %llu copy wakeups over 20 ms (longest %llu ms), %llu VBL ticks over 20 ms late (latest by %llu ms)\n",
               fWakeLate, fWakeMaxNs / 1000000, fVBLLate, fVBLLateMaxNs / 1000000);
         fFlushes = fFlushNs = fFlushMaxNs = fHitches = fFrameGapMaxNs = 0;
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
