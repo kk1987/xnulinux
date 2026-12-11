@@ -75,6 +75,7 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define SDL_MOUSEWHEEL_FLIPPED        1u
 #define SDL_SCANCODE_F                9u
 #define SDL_SCANCODE_G                10u
+#define SDL_SCANCODE_Q                20u
 #define SDL_SCANCODE_LCTRL            224u
 #define SDL_SCANCODE_LSHIFT           225u
 #define SDL_SCANCODE_LALT             226u
@@ -224,8 +225,12 @@ struct sdl_api {
 	int (*PollEvent)(union sdl_event *event);
 	int (*WaitEventTimeout)(union sdl_event *event, int timeout);
 	int (*SetRelativeMouseMode)(int enabled);
+	void (*SetWindowKeyboardGrab)(void *window, int grabbed);
+	void (*SetWindowTitle)(void *window, const char *title);
+	uint32_t (*GetWindowFlags)(void *window);
 	int (*ShowCursor)(int toggle);
 	void (*EnableScreenSaver)(void);
+	void (*StopTextInput)(void);
 	uint32_t (*GetTicks)(void);
 	void (*Delay)(uint32_t ms);
 	int has_precise_wheel;
@@ -289,6 +294,10 @@ static int load_sdl(struct sdl_api *s)
 	*(void **)(&s->GetRendererOutputSize) = dlsym(s->lib, "SDL_GetRendererOutputSize");
 	*(void **)(&s->WaitEventTimeout) = dlsym(s->lib, "SDL_WaitEventTimeout");
 	*(void **)(&s->EnableScreenSaver) = dlsym(s->lib, "SDL_EnableScreenSaver");
+	*(void **)(&s->StopTextInput) = dlsym(s->lib, "SDL_StopTextInput");
+	*(void **)(&s->SetWindowKeyboardGrab) = dlsym(s->lib, "SDL_SetWindowKeyboardGrab");
+	*(void **)(&s->SetWindowTitle) = dlsym(s->lib, "SDL_SetWindowTitle");
+	*(void **)(&s->GetWindowFlags) = dlsym(s->lib, "SDL_GetWindowFlags");
 
 	if (s->GetVersion) {
 		struct sdl_version ver = {0};
@@ -378,6 +387,9 @@ struct viewer_input {
 	void *win;
 	int fullscreen;
 	int rel_grab;
+	int kbd_grab;
+	int window_w, window_h;	/* the window's size out of fullscreen, in points: one guest pixel per screen pixel */
+	int title_grab;
 	int suppress_g_up;
 	int suppress_f_up;
 	int swap_alt_cmd;
@@ -437,6 +449,23 @@ static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
 		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
 		write_events(&vi->in_fd, vi->in_path, out, n);
 		*has_abs = 0;
+	}
+}
+
+/* The keyboard is captured in fullscreen always, in a window when Ctrl+Alt+G asked for it (kbd_grab, kept across
+ * fullscreen). Applied again on every window event: a fullscreen change, by us or by the window manager, and a focus
+ * change can each leave the compositor's shortcuts inhibitor off. */
+static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
+{
+	if (sdl->GetWindowFlags)
+		vi->fullscreen = (sdl->GetWindowFlags(vi->win) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+	int grab = vi->fullscreen || vi->kbd_grab;
+	int show_grab_title = !vi->fullscreen && vi->kbd_grab;
+	if (sdl->SetWindowKeyboardGrab)
+		sdl->SetWindowKeyboardGrab(vi->win, grab);
+	if (sdl->SetWindowTitle && show_grab_title != vi->title_grab) {
+		sdl->SetWindowTitle(vi->win, show_grab_title ? "xnulinux - keyboard captured (Ctrl+Alt+G releases)" : "xnulinux");
+		vi->title_grab = show_grab_title;
 	}
 }
 
@@ -526,15 +555,20 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		uint16_t mod = ev_u16(e, 24);
 		int32_t down = (e->type == SDL_KEYDOWN) ? 1 : 0;
 
-		if (down && sc == SDL_SCANCODE_G && (mod & KMOD_CTRL) && (mod & KMOD_ALT)) {
+		/* Ctrl+Alt+Q quits: in fullscreen, with the keyboard captured, nothing else closes the viewer. */
+		if (down && sc == SDL_SCANCODE_Q && (mod & KMOD_CTRL) && (mod & KMOD_ALT)) {
 			release_held_mods(vi);
-			vi->rel_grab = !vi->rel_grab;
+			g_stop = 1;
+			return;
+		}
+		/* Ctrl+Alt+G captures the keyboard: the desktop's shortcuts (Alt+Tab, Super, ...) go to macOS. Not the
+		 * pointer: XnuInput is a tablet (absolute X/Y only, no REL_X/REL_Y), and macOS's pointer is a display
+		 * layer that is not in the framebuffer, so a captured pointer would move nothing and show no arrow. */
+		if (down && sc == SDL_SCANCODE_G && (mod & KMOD_CTRL) && (mod & KMOD_ALT) && sdl->SetWindowKeyboardGrab) {
+			release_held_mods(vi);
+			vi->kbd_grab = !vi->kbd_grab;	/* in fullscreen: for the window after it */
 			vi->suppress_g_up = 1;
-			if (sdl->SetRelativeMouseMode(vi->rel_grab) != 0)
-				fprintf(stderr, "SDL_SetRelativeMouseMode(%d): %s\n", vi->rel_grab, sdl->GetError());
-			else
-				fprintf(stderr, "xnu-sdl-viewer: relative mouse grab %s (Ctrl+Alt+G to toggle)\n",
-					vi->rel_grab ? "ON" : "OFF");
+			apply_keyboard_grab(sdl, vi);
 			return;
 		}
 		if (!down && sc == SDL_SCANCODE_G && vi->suppress_g_up) {
@@ -548,6 +582,9 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 			vi->fullscreen = !vi->fullscreen;
 			vi->suppress_f_up = 1;
 			sdl->SetWindowFullscreen(vi->win, vi->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
+			if (!vi->fullscreen && sdl->SetWindowSize)
+				sdl->SetWindowSize(vi->win, vi->window_w, vi->window_h);
+			apply_keyboard_grab(sdl, vi);
 			return;
 		}
 		if (!down && sc == SDL_SCANCODE_F && vi->suppress_f_up) {
@@ -744,7 +781,9 @@ static void usage(const char *argv0)
 	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
 	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"
 	       "  --scale-quality Q  SDL render scale quality: 0=nearest, 1=linear, 2=best (default: 1 or $XNU_SCALE_QUALITY)\n"
-	       "  -h, --help         Show this help\n",
+	       "  -h, --help         Show this help\n"
+	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
+	       "      Ctrl+Alt+Q quit\n",
 	       argv0);
 }
 
@@ -865,6 +904,13 @@ int main(int argc, char **argv)
 		sdl.SetHint("SDL_RENDER_SCALE_QUALITY", scale_quality);
 	}
 
+	/* sdl2-compat on SDL3 sizes Wayland windows in screen pixels by default and then clamps them to the desktop's
+	 * bounds in points: off, the window is sized in points and its pixels follow the output scale (below). */
+	setenv("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY", "0", 0);
+	/* SDL's own escape hatch: Alt+Tab in a fullscreen window that has the keyboard minimizes the window (the desktop
+	 * then activates the window before it), so Alt+Tab never reached macOS in fullscreen. Ctrl+Alt+F and Ctrl+Alt+Q
+	 * are the ways out here. */
+	setenv("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0", 0);
 	if (sdl.Init(SDL_INIT_VIDEO) != 0) {
 		fprintf(stderr, "SDL_Init: %s\n", sdl.GetError());
 		dlclose(sdl.lib);
@@ -872,6 +918,12 @@ int main(int argc, char **argv)
 	}
 	if (sdl.EnableScreenSaver)
 		sdl.EnableScreenSaver();
+	/* SDL2 enables text input (Wayland zwp_text_input_v3) by default, which activates
+	 * host IMEs like fcitx5, shows the IME popup, and swallows keys in non-Latin mode.
+	 * Stopping text input keeps raw scancodes going straight to macOS and preserves
+	 * the host's per-app IME state when switching away and back. */
+	if (sdl.StopTextInput)
+		sdl.StopTextInput();
 
 	int win_x = SDL_WINDOWPOS_UNDEFINED, win_y = SDL_WINDOWPOS_UNDEFINED;
 	int win_w = width, win_h = height;
@@ -884,9 +936,10 @@ int main(int argc, char **argv)
 		win_h = dm.h;
 	}
 
-	uint32_t win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI |
-			     (fullscreen ? (SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS)
-					 : SDL_WINDOW_RESIZABLE);
+	/* Not borderless in fullscreen: a borderless window asks for client-side decorations, and nothing draws them once
+	 * Ctrl+Alt+F has left fullscreen. */
+	uint32_t win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE |
+			     (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
 	void *win = sdl.CreateWindow("xnulinux", win_x, win_y, win_w, win_h, win_flags);
 	if (!win) {
 		fprintf(stderr, "SDL_CreateWindow: %s\n", sdl.GetError());
@@ -894,6 +947,8 @@ int main(int argc, char **argv)
 		dlclose(sdl.lib);
 		return 1;
 	}
+	if (sdl.StopTextInput)
+		sdl.StopTextInput();
 	if (fullscreen) {
 		if (sdl.SetWindowPosition)
 			sdl.SetWindowPosition(win, 0, 0);
@@ -914,11 +969,16 @@ int main(int argc, char **argv)
 	sdl.RenderSetLogicalSize(ren, width, height);
 	/* A scaled desktop (Wayland output scale 1.85, say) gives the window more pixels than points: size the window so
 	 * that one guest pixel is one screen pixel, not one point (a 2560x1600 guest would not fit on the screen). */
-	int pt_w = 0, pt_h = 0, px_w = 0, px_h = 0;
+	/* That size is also the one to come back to from fullscreen: a --fullscreen start has no window size of its own
+	 * (it would leave fullscreen at the screen's size). */
+	int pt_w = 0, pt_h = 0, px_w = 0, px_h = 0, window_w = width, window_h = height;
 	sdl.GetWindowSize(win, &pt_w, &pt_h);
-	if (!fullscreen && sdl.GetRendererOutputSize && sdl.SetWindowSize && sdl.GetRendererOutputSize(ren, &px_w, &px_h) == 0 &&
-	    pt_w > 0 && px_w > pt_w)
-		sdl.SetWindowSize(win, (int)((int64_t)width * pt_w / px_w), (int)((int64_t)height * pt_h / px_h));
+	if (sdl.GetRendererOutputSize && sdl.GetRendererOutputSize(ren, &px_w, &px_h) == 0 && pt_w > 0 && px_w > pt_w) {
+		window_w = (int)((int64_t)width * pt_w / px_w);
+		window_h = (int)((int64_t)height * pt_w / px_w);
+	}
+	if (!fullscreen && sdl.SetWindowSize && (window_w != pt_w || window_h != pt_h))
+		sdl.SetWindowSize(win, window_w, window_h);
 
 	void *tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
 	if (!tex) {
@@ -944,7 +1004,10 @@ int main(int argc, char **argv)
 		.wheel_acc_x = 0.0f,
 		.wheel_acc_y = 0.0f,
 		.held_mods = 0,
+		.window_w = window_w,
+		.window_h = window_h,
 	};
+	apply_keyboard_grab(&sdl, &vi);
 
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
 	uint64_t next_frame_ns = monotonic_ns();
@@ -992,6 +1055,7 @@ int main(int argc, char **argv)
 					force_full = 1;
 					need_coord_refresh = 1;
 				}
+				apply_keyboard_grab(&sdl, &vi);
 				continue;
 			}
 			got_input = 1;
