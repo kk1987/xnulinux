@@ -146,6 +146,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    running.
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
+7. Sound (optional): `tools/hosted/xnu-audio/build-darwin.sh` (on the Mac, before step 3) builds the hosted system's
+   speakers, which `scripts/mk-macvm-disk.sh` installs; `xnu-audio-sink` plays them through PipeWire on the Linux host
+   (see its README).
 
 ## Release downloads
 

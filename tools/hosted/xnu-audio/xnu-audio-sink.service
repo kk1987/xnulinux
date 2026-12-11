@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The hosted macOS's sound through this user's PipeWire (tools/hosted/xnu-audio/README.md). A user unit:
+#   install -D -m 644 xnu-audio-sink.service ~/.config/systemd/user/xnu-audio-sink.service
+#   systemctl --user daemon-reload && systemctl --user enable --now xnu-audio-sink
+[Unit]
+Description=xnulinux: the hosted macOS's sound through PipeWire
+After=pipewire.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/xnu-audio-sink -v
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

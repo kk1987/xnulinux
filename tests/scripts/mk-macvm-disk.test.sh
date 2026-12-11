@@ -234,9 +234,33 @@ for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'
     assert load(p)['Label'] == label, p
 dis = load('private/var/db/com.apple.xpc.launchd/disabled.plist')
 assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd') is True, dis
+assert dis.get('com.apple.audio.coreaudiod') is True and dis.get('com.apple.audiomxd') is True, dis	# no audio parts
 assert 'com.apple.WindowServer' not in dis and 'com.apple.loginwindow' not in dis, dis
 assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtype': {'22529-4617-0': 40}}
 assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
+EOF
+
+# The audio parts (AUDIO, tools/hosted/xnu-audio/dist): installed, and coreaudiod and audiomxd enabled again
+mkdir -p "$T/audio/XnuAudio.driver/Contents/MacOS" "$T/no-audio"
+printf 'plug-in\n' > "$T/audio/XnuAudio.driver/Contents/MacOS/XnuAudio"; printf 'stub\n' > "$T/audio/xnu-btaudio-stub"
+printf 'plist\n' > "$T/audio/org.xnulinux.btaudio-stub.plist"
+check 'an AUDIO without XnuAudio.driver is refused' not env SRC="$V/xnumac/disk.img" AUDIO="$T/no-audio" OUT_DIR="$T/stage-noaudio" \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/noaudio.out" 2>&1
+check '... before any disk tool is reached' grep -q "^AUDIO=$T/no-audio: no XnuAudio.driver in it\$" "$T/noaudio.out"
+: > "$T/calls"
+SRC="$V/xnumac/disk.img" AUDIO="$T/audio" OUT_DIR="$T/stage-audio" MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/audio.out" 2>&1
+rc=$?
+check 'a run with AUDIO exits 0' [ "$rc" = 0 ]
+check 'the plug-in, the stub and its job are on the disk, and coreaudiod and audiomxd are not disabled' python3 - "$T/vols/data" <<'EOF'
+import plistlib, sys
+D = sys.argv[1]
+assert open(f'{D}/Library/Audio/Plug-Ins/HAL/XnuAudio.driver/Contents/MacOS/XnuAudio').read() == 'plug-in\n'
+assert open(f'{D}/usr/local/libexec/xnu-btaudio-stub').read() == 'stub\n'
+assert open(f'{D}/Library/LaunchDaemons/org.xnulinux.btaudio-stub.plist').read() == 'plist\n'
+dis = plistlib.load(open(f'{D}/private/var/db/com.apple.xpc.launchd/disabled.plist', 'rb'))
+assert dis.get('com.apple.audio.coreaudiod') is False and dis.get('com.apple.audiomxd') is False, dis
+assert dis.get('com.apple.bluetoothd') is True, dis
 EOF
 
 # OUT_DIR as a relative path with a space in it: the disk is staged there, from the repository
