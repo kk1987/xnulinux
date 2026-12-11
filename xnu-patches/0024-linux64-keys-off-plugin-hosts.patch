@@ -1,0 +1,30 @@
+From: xnulinux
+Subject: [PATCH] linux64: arm64e plug-in hosts run with their keys off, so they load arm64 plug-ins
+
+A platform binary that may load third-party plug-ins (com.apple.security.cs.disable-library-validation, the shells and
+script interpreters) runs with its pointer authentication keys off, and dyld then accepts arm64 slices in it. DroidVM
+compiles that out on BCM2837, so the kernel logged "keys-off mode" but kept the keys on and gave dyld no
+ptrauth_disabled=1: coreaudiod's driver service refused arm64 HAL plug-ins ("need 'arm64e'"), and so did bash
+"enable -f" and perl XS modules. The hosted kernel turns the keys off per thread, as it already does
+for arm64 processes, and with pmap->disable_jop the shared region and dyld pagers leave pointers unsigned.
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1157,13 +1157,16 @@
+ 	/*
+ 	 * arm64e plugin hosts currently run with JOP keys disabled, since they
+ 	 * may need to run arm64 plugins.
++	 *
++	 * LINUX64 (xnulinux): DroidVM leaves this out on BCM2837, whose hardware cannot turn the keys off for one process.
++	 * The hosted kernel can (linux64_el0_run clears EnIA/EnIB/EnDA/EnDB for a thread with
++	 * ARM_MACHINE_THREAD_DISABLE_USER_JOP, as for every arm64 process), so plug-in hosts get Apple's behaviour back:
++	 * keys off, ptrauth_disabled=1 in apple[], and dyld loads arm64 plug-ins in them.
+ 	 */
+-#if !defined(BCM2837)
+ 	if (imgp->ip_flags & IMGPF_3P_PLUGINS) {
+ 		imgp->ip_flags |= IMGPF_NOJOP;
+ 		pmap_disable_user_jop(pmap);
+ 	}
+-#endif /* !BCM2837 */
+ 
+ #if CONFIG_ROSETTA
+ 	/* Disable JOP keys if the Rosetta runtime being used isn't arm64e */
