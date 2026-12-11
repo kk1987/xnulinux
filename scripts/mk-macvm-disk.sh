@@ -10,6 +10,9 @@
 #  - the local user, automatic login, Setup Assistant done (tools/hosted/gui-user.py)
 #  - the CPU Metal plugin in /Library/GPUBundles (the GPU line's dist/XnuCpuMetal.bundle), if it was built: without
 #    it the hosted system has no Metal device at all (the bundle is the metal2vulkan/lavapipe CPU rendering path)
+#  - the audio device (tools/hosted/xnu-audio/dist, from its build-darwin.sh), if it was built: the hosted system's
+#    speakers play on the Linux host (xnu-audio-sink); without it coreaudiod and audiomxd stay disabled and there is no
+#    sound device at all
 #  - a root shell on /dev/console (xnulinux.shell), the hosted system's console
 #  - launchd's disabled list for daemons of hardware the hosted system has not (watchdog, audio, ...) and Rosetta's
 # and the static trust cache of that macOS build, for xnu.ko trustcache=. Apple's files stay on this host and in the VM.
@@ -45,6 +48,7 @@ if [ ! -f "$SRC" ] || [ ! -r "$SRC" ]; then echo "SRC=$SRC: not a readable file"
 # GPU is this host's own setting: an explicitly given path that does not hold a bundle is a mistake, not "build
 # without one" (that is what leaving GPU unset is for).
 if [ -n "${GPU-}" ] && [ ! -d "$GPU" ]; then echo "GPU=$GPU: no such bundle" >&2; exit 1; fi
+if [ -n "${AUDIO-}" ] && [ ! -d "$AUDIO/XnuAudio.driver" ]; then echo "AUDIO=$AUDIO: no XnuAudio.driver in it" >&2; exit 1; fi
 if [ -n "$OUT_DIR" ] && [ -e "$OUT_DIR" ]; then echo "OUT_DIR=$OUT_DIR: already exists" >&2; exit 1; fi
 # Refuse to overwrite SRC with any artifact path in $W or $OUT_DIR.
 python3 - "$SRC" \
@@ -61,8 +65,15 @@ for dst in sys.argv[2:]:
         sys.exit(f"refusing to overwrite SRC ({src}) with output path {dst}")
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
+AUDIO=${AUDIO:-$PWD/tools/hosted/xnu-audio/dist}
 # bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
-DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
+# coreaudiod and audiomxd: no sound device without the audio parts (AUDIO); with them they run (WebKit's media playback
+# needs audiomxd's routing even to play video), and xnu-btaudio-stub holds the Mach service of the disabled bluetoothd
+# that coreaudiod's Bluetooth plug-in would otherwise retry in a loop
+AUDIO_DAEMONS="com.apple.audiomxd com.apple.audio.coreaudiod"
+ENABLE=""
+if [ -d "$AUDIO/XnuAudio.driver" ]; then ENABLE=$AUDIO_DAEMONS; AUDIO_DAEMONS=""; fi
+DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS com.apple.PerfPowerServices
  com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
@@ -158,6 +169,20 @@ if [ -d "$GPU" ]; then
 else
   echo "no GPU bundle at $GPU: the hosted system runs without a Metal device"
 fi
+# The audio device, cleared first for the same reason as the bundle
+sudo -n rm -rf "$D/Library/Audio/Plug-Ins/HAL/XnuAudio.driver" "$D/Library/LaunchDaemons/org.xnulinux.btaudio-stub.plist" \
+  "$D/usr/local/libexec/xnu-btaudio-stub"
+if [ -d "$AUDIO/XnuAudio.driver" ]; then
+  sudo -n mkdir -p "$D/Library/Audio/Plug-Ins/HAL" "$D/usr/local/libexec"
+  sudo -n ditto "$AUDIO/XnuAudio.driver" "$D/Library/Audio/Plug-Ins/HAL/XnuAudio.driver"
+  sudo -n install -m 755 "$AUDIO/xnu-btaudio-stub" "$D/usr/local/libexec/xnu-btaudio-stub"
+  sudo -n install -m 644 "$AUDIO/org.xnulinux.btaudio-stub.plist" "$D/Library/LaunchDaemons/"
+  sudo -n chown -R root:wheel "$D/Library/Audio/Plug-Ins/HAL/XnuAudio.driver" "$D/usr/local/libexec/xnu-btaudio-stub" \
+    "$D/Library/LaunchDaemons/org.xnulinux.btaudio-stub.plist"
+  echo "audio: XnuAudio.driver, xnu-btaudio-stub"
+else
+  echo "no audio parts in $AUDIO: the hosted system has no sound device"
+fi
 # Third-party applications for the hosted system (e.g. Google Chrome, fetched from its vendor on this host; never in the
 # repo): every *.app in $APPS goes to /Applications on the Data volume.
 for a in "$APPS_DIR"/*.app; do
@@ -165,7 +190,7 @@ for a in "$APPS_DIR"/*.app; do
   sudo -n rm -rf "$D/Applications/$(basename "$a")"; sudo -n ditto "$a" "$D/Applications/$(basename "$a")"
   sudo -n chown -R root:admin "$D/Applications/$(basename "$a")"; echo "app: $(basename "$a")"
 done
-sudo -n D="$D" DISABLE="$DISABLE" python3 - <<'PY'
+sudo -n D="$D" DISABLE="$DISABLE" ENABLE="$ENABLE" python3 - <<'PY'
 import os, plistlib
 D = os.environ["D"]
 shell = {"Label": "xnulinux.shell", "ProgramArguments": ["/bin/bash", "-i"], "RunAtLoad": True,
@@ -211,6 +236,7 @@ if os.path.exists(p):
 else:
     disabled = {}
 disabled.update({label: True for label in os.environ["DISABLE"].split()})
+disabled.update({label: False for label in os.environ["ENABLE"].split()})	# a disk SRC may have had them disabled
 with open(p, "wb") as f:
     plistlib.dump(disabled, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
