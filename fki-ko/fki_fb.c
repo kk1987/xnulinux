@@ -29,6 +29,7 @@
 struct fb_client {
 	u64 seen_seq;
 	u64 seen_cursor_seq;
+	u64 seen_gen;
 	u64 mapped_gen;
 };
 
@@ -73,10 +74,10 @@ void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, uns
 	fb_pa = pa;
 	fb_info = (struct fki_fb_info){ .magic = FKI_FB_MAGIC, .width = width, .height = height, .stride = stride,
 					.format = FKI_FB_BGRA8888, .size = PAGE_ALIGN(size) };
+	atomic64_set(&fb_seq, 0);	/* stays 0 until the guest actually calls fki_fb_notify() */
 	atomic64_inc(&fb_gen);
 	atomic_set(&fb_live, 1);
 	mutex_unlock(&fb_lock);
-	atomic64_inc(&fb_seq);
 	fb_wake();
 }
 EXPORT_SYMBOL(fki_fb_export);
@@ -86,9 +87,9 @@ void fki_fb_unexport(void)
 	mutex_lock(&fb_lock);
 	fb_info.size = 0;
 	fb_pa = 0;
+	atomic64_inc(&fb_gen);
 	atomic_set(&fb_live, 0);
 	mutex_unlock(&fb_lock);
-	atomic64_inc(&fb_seq);
 	fb_wake();
 }
 EXPORT_SYMBOL(fki_fb_unexport);
@@ -146,15 +147,17 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
 	struct fb_client *cli = f->private_data;
 	struct fki_fb_info info;
 	unsigned long flags;
-	u64 seq, cseq;
+	u64 seq, cseq, gen;
 
 	mutex_lock(&fb_lock);
 	info = fb_info;
+	gen = (u64)atomic64_read(&fb_gen);
 	mutex_unlock(&fb_lock);
 	seq = (u64)atomic64_read(&fb_seq);
 	if (!info.size) {
 		if (cli) {
 			cli->seen_seq = seq;
+			cli->seen_gen = gen;
 			cli->mapped_gen = 0;
 		}
 		return -ENODEV;
@@ -171,6 +174,7 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
 	if (copy_to_user(buf, (char *)&info + *pos, len))
 		return -EFAULT;
 	if (cli && *pos == 0) {
+		cli->seen_gen = gen;
 		if (len >= offsetof(struct fki_fb_info, seq) + sizeof(info.seq))
 			cli->seen_seq = seq;
 		if (len >= sizeof(info))
@@ -184,17 +188,18 @@ static __poll_t fb_poll(struct file *f, poll_table *pt)
 {
 	struct fb_client *cli = f->private_data;
 	unsigned long flags;
-	u64 seq, cseq;
+	u64 seq, cseq, gen;
 
 	poll_wait(f, &fb_wait, pt);
+	gen = (u64)atomic64_read(&fb_gen);
 	if (cli && cli->mapped_gen &&
-	    (!atomic_read(&fb_live) || cli->mapped_gen != (u64)atomic64_read(&fb_gen)))
+	    (!atomic_read(&fb_live) || cli->mapped_gen != gen))
 		return EPOLLHUP | EPOLLIN | EPOLLRDNORM;
 	seq = (u64)atomic64_read(&fb_seq);
 	spin_lock_irqsave(&fb_cur_lock, flags);
 	cseq = fb_cur.seq;
 	spin_unlock_irqrestore(&fb_cur_lock, flags);
-	if (!cli || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
+	if (!cli || gen != cli->seen_gen || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
 		return EPOLLIN | EPOLLRDNORM;
 	return 0;
 }
@@ -258,10 +263,11 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
 			unsigned long n = len >> PAGE_SHIFT, i;
 			struct page *pg0 = fki_foreign_page(fb_pa + off);
 
-			if (pg0) {
+			if (pg0 && !is_zone_device_page(pg0)) {
 				/*
 				 * Refcounted normal-cacheable mapping so dynamically allocated guest DRAM
-				 * cannot be recycled by Linux while a viewer still holds the mapping.
+				 * (ZONE_MOVABLE / CMA / alloc_contig) cannot be recycled while mapped.
+				 * Static carve-out (ZONE_DEVICE) falls through to remap_pfn_range().
 				 */
 				put_page(pg0);
 				vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -279,7 +285,9 @@ static int fb_mmap(struct file *f, struct vm_area_struct *vma)
 						break;
 				}
 			} else {
-				/* Normal cacheable fallback when fb_pa is not in a tracked foreign region */
+				if (pg0)
+					put_page(pg0);
+				/* Normal cacheable mapping for static carve-out (ZONE_DEVICE) or untracked regions */
 				err = remap_pfn_range(vma, vma->vm_start, (fb_pa + off) >> PAGE_SHIFT, len, vma->vm_page_prot);
 			}
 			if (!err && cli)

@@ -111,7 +111,19 @@ if [ -z "$FKI_BUILTIN" ]; then
   SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
   if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
     sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
-    sudo rmmod fki 2>/dev/null || true
+    if [ -d /sys/module/fki ] && ! sudo rmmod fki 2>/dev/null; then
+      # Ask any open xnu-sdl-viewer to temporarily release /dev/xnu-fb and /dev/xnu-input while fki reloads
+      pkill -USR1 -x xnu-sdl-viewer 2>/dev/null || true
+      for _ in $(seq 1 15); do
+        sudo rmmod fki 2>/dev/null && break
+        sleep 0.2
+      done
+    fi
+    if [ -d /sys/module/fki ]; then
+      echo "xnulinux-boot.sh: fki.ko is still in use and cannot be reloaded:" >&2
+      sudo fuser -v /dev/xnu-* 2>&1 >&2 || true
+      exit 1
+    fi
     sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
   fi
 fi

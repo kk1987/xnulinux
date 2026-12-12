@@ -61,6 +61,18 @@ diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
  }
  
  void
+@@ -1639,6 +1682,11 @@
+ 	UInt64       delta_ns;
+ 	SInt32       delta_secs;
+ 
++	/* LINUX64 (xnulinux): host backing file has no NOR flash wear; flush NVRAM immediately. */
++	if (linux64_hook != 0) {
++		return true;
++	}
++
+ 	// delta interval went by
+ 	clock_get_uptime(&delta);
+ 
 
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 --- a/iokit/Kernel/IOPlatformExpert.cpp
