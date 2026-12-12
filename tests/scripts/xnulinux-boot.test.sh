@@ -73,9 +73,17 @@ stub rmmod <<'EOF'
 case ${RMMOD:-} in
 lost) rm -rf "$R/sys/module/$1"; echo "rmmod: ERROR: Module $1 is not currently loaded" >&2; exit 1;;	# another rmmod got there first
 busy) echo "rmmod: ERROR: Module $1 is in use" >&2; exit 1;;
+busy-until-signal) [ -e "$T/viewer-signalled" ] || { echo "rmmod: ERROR: Module $1 is in use" >&2; exit 1; };;	# a viewer holds fki's devices
 esac
 [ -d "$R/sys/module/$1" ] || { echo "rmmod: ERROR: Module $1 is not currently loaded" >&2; exit 1; }
 rm -rf "$R/sys/module/$1"
+EOF
+real_pkill=$(command -v pkill)
+stub pkill <<EOF	# a viewer's SIGUSR1 is noted, not sent; the test's own pkill -f of its stand-ins is the real one
+case \$1 in -USR1) touch "\$T/viewer-signalled";; *) exec $real_pkill "\$@";; esac
+EOF
+stub fuser <<'EOF'
+echo "fki's devices: held by a stand-in"
 EOF
 stub insmod <<'EOF'
 case $1 in
@@ -115,7 +123,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates"; echo "${1:-run}" > "$T/scenario"
+  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
 boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
@@ -222,6 +230,16 @@ check '... and xnu.ko is built against the kernel alone and loaded' \
 FKI=no host; builtin; boot; s=$?; boot stop
 check 'fki built in, without parameters (no /sys/module entry): the same' \
   [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 011 ]
+
+# ---- a loaded fki.ko of another build, held open by a viewer (xnu-sdl-viewer lets go of fki's devices on SIGUSR1)
+host; echo SRC0 > "$R/sys/module/fki/srcversion"
+RMMOD=busy-until-signal boot; s=$?; boot stop
+check 'fki.ko of another build, busy until the viewer is signalled: reloaded, and the start goes on' \
+  [ $s = 0 -a -e "$T/viewer-signalled" -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 21 ]
+host; echo SRC0 > "$R/sys/module/fki/srcversion"
+RMMOD=busy boot; s=$?
+check '... busy for good: status 1, saying so and who holds it, and no xnu.ko' \
+  [ $s = 1 -a "$(grep -c 'fki.ko is still in use' "$T/out")$(grep -c 'held by a stand-in' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 110 ]
 
 # ---- no headers of the running kernel (no Module.symvers)
 host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
