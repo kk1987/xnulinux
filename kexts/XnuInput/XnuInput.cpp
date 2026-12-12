@@ -9,13 +9,16 @@
 // says so (-ENODEV) and the polling thread ends: the devices stay registered, idle. Another read error is retried.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDEventServiceKeys.h>
 #include <IOKit/hidevent/IOHIDEventService.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 
 extern "C" long linux64_input_read(void *buffer, unsigned long size);
+extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(void *), void *arg);
 
 namespace {
 
@@ -24,6 +27,8 @@ enum : uint16_t { absX = 0x00, absY = 0x01, relHWheel = 0x06, relWheel = 0x08, r
                   btnLeft = 0x110, btnRight = 0x111, btnMiddle = 0x112, btnTouch = 0x14a };
 enum class Kind : uint8_t { keyboard, tablet };
 constexpr unsigned pollMs = 4;
+constexpr unsigned eventFallbackMs = 200;
+constexpr unsigned kEventInputMask = (1U << 9);   // LINUX64_EVENT_INPUT
 constexpr long noInputSource = -19;   // Linux's -ENODEV (linux64_input_read): the host has no input source
 
 // usb_kbd_keycode of Linux (drivers/hid/usbhid/usbkbd.c): HID usage -> Linux key code; inverted at start (DroidVMInput's table).
@@ -189,12 +194,16 @@ class XnuInput : public IOService {
   uint8_t fButtons = 0, fLastTablet[7] = {};
   bool fFirstTablet = true;
   Event fEvents[64];
+  IOLock *fWakeLock = nullptr;
+  bool fWakePending = false;
+  bool fEventDriven = false;
 
   XnuHIDDevice *makeDevice(Kind kind);
   XnuScroll *makeScroll();
   void event(const Event &e);
   void report();
   void scrollReport();
+  static void onHostInputEvent(void *arg);
   static void pollThread(void *self, wait_result_t);
 
 public:
@@ -252,13 +261,25 @@ bool XnuInput::start(IOService *provider)
     IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p, scroll %p)\n", fKeyboard, fTablet, fScroll);
     return false;
   }
+  fWakeLock = IOLockAlloc();
+  if (fWakeLock && linux64_event_register(kEventInputMask, onHostInputEvent, this) == 0)
+    fEventDriven = true;
   registerService();
   thread_t thread;
   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
     return false;
   thread_deallocate(thread);
-  IOLog("XnuInput: keyboard and tablet, events from the host's input_in\n");
+  IOLog("XnuInput: keyboard and tablet, events from /dev/xnu-input (%s)\n", fEventDriven ? "event-driven" : "polling");
   return true;
+}
+
+void XnuInput::onHostInputEvent(void *arg)
+{
+  XnuInput *input = static_cast<XnuInput *>(arg);
+  IOLockLock(input->fWakeLock);
+  input->fWakePending = true;
+  IOLockWakeup(input->fWakeLock, &input->fWakePending, true);
+  IOLockUnlock(input->fWakeLock);
 }
 
 void XnuInput::event(const Event &e)
@@ -375,8 +396,20 @@ void XnuInput::pollThread(void *self, wait_result_t)
     failing = bytes < 0;
     for (long i = 0; i + 8 <= bytes; i += 8)
       input->event(input->fEvents[i / 8]);
-    if (bytes < static_cast<long>(sizeof(input->fEvents)))
-      IOSleep(pollMs);
+    if (bytes < static_cast<long>(sizeof(input->fEvents))) {
+      if (input->fEventDriven) {
+        IOLockLock(input->fWakeLock);
+        if (!input->fWakePending) {
+          AbsoluteTime deadline;
+          clock_interval_to_deadline(eventFallbackMs, kMillisecondScale, &deadline);
+          IOLockSleepDeadline(input->fWakeLock, &input->fWakePending, deadline, THREAD_UNINT);
+        }
+        input->fWakePending = false;
+        IOLockUnlock(input->fWakeLock);
+      } else {
+        IOSleep(pollMs);
+      }
+    }
   }
   thread_terminate(current_thread());
 }

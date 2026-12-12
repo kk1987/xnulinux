@@ -246,12 +246,26 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  */
 #define FKI_FB_MAGIC 0x62664b46u	/* "FKfb" */
 #define FKI_FB_BGRA8888 1		/* 4 bytes a pixel: blue, green, red, alpha (or unused) */
+#define FKI_FB_CURSOR_MAX 128
 struct fki_fb_info {
 	unsigned int magic, width, height, stride, format, reserved;
 	unsigned long long size;
+	unsigned long long seq;		/* incremented each time XnuDisplay completes a frame */
+	unsigned long long cursor_seq;	/* incremented each time the guest cursor changes */
+};
+struct fki_fb_cursor_req {
+	unsigned int width, height;
+	int hot_x, hot_y;
+	unsigned int visible, max_bytes;
+	unsigned long long seq;
+	unsigned long long pixels_ptr;	/* user pointer to receive width*height*4 BGRA bytes */
 };
 void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride);
 void fki_fb_unexport(void);
+void fki_fb_notify(void);
+void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int hot_y, int visible, const void *bgra);
+/* In-memory input queue (/dev/xnu-input): evdev 8-byte records from host viewers, event-driven. */
+long fki_input_read(void *buf, unsigned long len);
 #define FKI_CHANNELS 2
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
 #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
@@ -302,6 +316,8 @@ void fki_shm_withdraw(void);
  * behind it.
  */
 #define FKI_EVENT_CHAN(n) (1U << (n))
+#define FKI_EVENT_NET     (1U << 8)
+#define FKI_EVENT_INPUT   (1U << 9)
 unsigned int fki_events(void);
 #ifdef __cplusplus
 }

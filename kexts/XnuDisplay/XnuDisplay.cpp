@@ -43,6 +43,8 @@
 
 extern "C" task_t kernel_task;
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);   // machine_routines.h declares it to the kernel's own files only
+extern "C" void linux64_fb_notify(void);
+extern "C" void linux64_fb_cursor(uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y, uint32_t visible, const void *pixels);
 
 // macOS 27.3's offsets (26C62). The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
 // names the same instruction of the same function in 27's. 27.3's IOMobileFramebuffer is 0x5c0 bytes larger than 27.2's (after
@@ -357,6 +359,10 @@ private:
     uint64_t fTicks, fDropped, fReported;   // swap_begin_gated runs, swaps dropped, fSubmitted + fFrames + fDropped + fStalled at the last report
     uint64_t fReportedTrouble;              // fDropped + fStalled at the last report: either one grown is a reason to log
     uint32_t fStatsAlways;                  // boot-arg xnudisplay-stats=1: log every report, not only those with trouble
+    uint32_t fCachedSurface;                // boot-arg xnudisplay-cached=1: map IOSurfaces copyback-cached on coherent hosts
+    uint32_t fNoYuvOverlay;                 // boot-arg xnudisplay-no-yuv-overlay=1: reject detached YUV video layers so WindowServer composites them
+    uint64_t fYuvRejected;
+    uint8_t *fHostCursorBuf;                // 128x128x4 tightly-packed BGRA cursor buffer for linux64_fb_cursor
     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
     uint64_t fCopies, fCopyNs, fCopyMaxNs;  // diagnostic: copySurface runs and their time since the last report
@@ -429,6 +435,10 @@ bool XnuDisplay::start(IOService *provider)
     PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
     fStatsAlways = 0;
     PE_parse_boot_argn("xnudisplay-stats", &fStatsAlways, sizeof(fStatsAlways));
+    fCachedSurface = 1;
+    PE_parse_boot_argn("xnudisplay-cached", &fCachedSurface, sizeof(fCachedSurface));
+    fNoYuvOverlay = 1;
+    PE_parse_boot_argn("xnudisplay-no-yuv-overlay", &fNoYuvOverlay, sizeof(fNoYuvOverlay));
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 120;
     if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
@@ -497,6 +507,9 @@ bool XnuDisplay::start(IOService *provider)
         if (fCopyLock)
             IOLockFree(fCopyLock);
         fCopyLock = nullptr;
+        if (fHostCursorBuf)
+            IOFree(fHostCursorBuf, 128 * 128 * 4);
+        fHostCursorBuf = nullptr;
         OSSafeReleaseNULL(fScanoutMap);
         fControl = nullptr;
         OSSafeReleaseNULL(fControlMap);
@@ -508,6 +521,9 @@ bool XnuDisplay::start(IOService *provider)
     if (!IOMobileFramebufferLegacy::start(provider)) {
         IOLog("XnuDisplay: IOMobileFramebufferLegacy::start failed\n");
         stopCopies();
+        if (fHostCursorBuf)
+            IOFree(fHostCursorBuf, 128 * 128 * 4);
+        fHostCursorBuf = nullptr;
         OSSafeReleaseNULL(fScanoutMap);
         fControl = nullptr;
         OSSafeReleaseNULL(fControlMap);
@@ -562,6 +578,9 @@ void XnuDisplay::stop(IOService *provider)
     if (fCursorSurface)
         reinterpret_cast<OSObject *>(fCursorSurface)->release();
     fCursorSurface = nullptr;
+    if (fHostCursorBuf)
+        IOFree(fHostCursorBuf, 128 * 128 * 4);
+    fHostCursorBuf = nullptr;
     OSSafeReleaseNULL(fScanoutMap);
     fScanout = nullptr;
 }
@@ -983,6 +1002,11 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long 
     bool changed = fCursorVisible != !!values[3];
     fCursorVisible = !!values[3];
     fCursorMoves++;
+    if (!fGpu.ready()) {
+        if (changed)
+            linux64_fb_cursor(0, 0, 0, 0, fCursorVisible ? 1u : 0u, nullptr);
+        return kIOReturnSuccess;
+    }
     return moveCursor(changed);
 }
 
@@ -1010,6 +1034,10 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
 {
     if (!surface) {
         fCursorVisible = false;
+        if (!fGpu.ready()) {
+            linux64_fb_cursor(0, 0, 0, 0, 0, nullptr);
+            return;
+        }
         moveCursor(true);
         return;
     }
@@ -1024,7 +1052,67 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
         bool hidden = !fCursorVisible;
         fCursorVisible = true;
         fCursorMoves++;
+        if (!fGpu.ready()) {
+            if (hidden)
+                linux64_fb_cursor(0, 0, 0, 0, 1, nullptr);
+            return;
+        }
         moveCursor(hidden);
+        return;
+    }
+    if (!fGpu.ready()) {
+        constexpr uint32_t kMaxCur = 128;
+        if (!fHostCursorBuf) {
+            fHostCursorBuf = static_cast<uint8_t *>(IOMalloc(kMaxCur * kMaxCur * 4));
+            if (!fHostCursorBuf)
+                return;
+        }
+        IOOptionBits opts = kIOMapAnywhere | kIOMapReadOnly | (fCachedSurface ? kIOMapCopybackCache : 0);
+        IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, opts);
+        if (!map)
+            return;
+        const uint8_t *source = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + ioSurfaceBaseOffset(surface);
+        uint64_t stride = ioSurfaceBytesPerRow(surface);
+        uint32_t left = width, top = height, right = 0, bottom = 0;
+        for (uint32_t row = 0; row < height; row++) {
+            for (uint32_t col = 0; col < width; col++) {
+                if (source[row * stride + col * 4 + 3]) {
+                    if (col < left) left = col;
+                    if (col > right) right = col;
+                    if (row < top) top = row;
+                    if (row > bottom) bottom = row;
+                }
+            }
+        }
+        if (left > right || top > bottom) {
+            map->release();
+            fCursorVisible = false;
+            linux64_fb_cursor(0, 0, 0, 0, 0, nullptr);
+        } else {
+            uint32_t cw = right - left + 1;
+            uint32_t ch = bottom - top + 1;
+            if (cw > kMaxCur) cw = kMaxCur;
+            if (ch > kMaxCur) ch = kMaxCur;
+            for (uint32_t row = 0; row < ch; row++)
+                memcpy(fHostCursorBuf + row * cw * 4, source + (row + top) * stride + left * 4, cw * 4);
+            map->release();
+            int32_t hotX = -x - static_cast<int32_t>(left);
+            int32_t hotY = -y - static_cast<int32_t>(top);
+            if (hotX < 0) hotX = 0;
+            if (hotX >= static_cast<int32_t>(cw)) hotX = static_cast<int32_t>(cw) - 1;
+            if (hotY < 0) hotY = 0;
+            if (hotY >= static_cast<int32_t>(ch)) hotY = static_cast<int32_t>(ch) - 1;
+            fCursorWidth = cw;
+            fCursorHeight = ch;
+            fCursorVisible = true;
+            fCursorUpdates++;
+            linux64_fb_cursor(cw, ch, hotX, hotY, 1, fHostCursorBuf);
+        }
+        reinterpret_cast<OSObject *>(surface)->retain();
+        if (fCursorSurface)
+            reinterpret_cast<OSObject *>(fCursorSurface)->release();
+        fCursorSurface = surface;
+        fCursorSeed = seed;
         return;
     }
     // The Android app displays a 64x64 cursor view. macOS supplies a 128x128 canvas with the glyph inside transparent padding;
@@ -1359,7 +1447,8 @@ const uint8_t *XnuDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *
     }
     if (memory->prepare() != kIOReturnSuccess)
         return nullptr;
-    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0,
+        kIOMapAnywhere | kIOMapReadOnly | (fCachedSurface ? kIOMapCopybackCache : 0));
     if (!map) {
         memory->complete();
         return nullptr;
@@ -1788,7 +1877,16 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
         under = nullptr;
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
-    for (uint64_t y = 0; y < copyHeight; y++) {
+    if (format == kFormatBGRA && !under) {   // a video under the desktop goes row by row below
+        if (copyWidth == fVideo.v_width && rowBytes == fVideo.v_rowBytes) {
+            memcpy(fScanout, bytes + base, copyHeight * rowBytes);
+        } else {
+            const size_t span = copyWidth * 4;
+            for (uint64_t y = 0; y < copyHeight; y++)
+                memcpy(fScanout + y * fVideo.v_rowBytes, bytes + base + y * rowBytes, span);
+        }
+        lap(fWriteNs);
+    } else for (uint64_t y = 0; y < copyHeight; y++) {
         uint8_t *line = fScanout + y * fVideo.v_rowBytes;
         const uint8_t *source = bytes + base + y * rowBytes;
         if (format == kFormatBGRA) {
@@ -1840,6 +1938,7 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
     }
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+    linux64_fb_notify();
     fCopies++;
     fCopyNs += ns;
     if (ns > fCopyMaxNs)
@@ -2016,10 +2115,28 @@ IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
 
 // AppleParavirtDisplay's hooks with nothing to do on a CPU-copied scanout: the swap and its layers need no mapping, there is no
 // gamma or color hardware (the family's defaults are unsupported, AppleParavirtDisplay accepts them).
-IOReturn XnuDisplay::verify_swap(IOMFBSwapIORequest *)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
+IOReturn XnuDisplay::verify_swap(IOMFBSwapIORequest *swap)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
 {
     if (!fSubmitted++)
         IOLog("XnuDisplay: first swap submitted\n");
+    if (fNoYuvOverlay && swap) {
+        uint8_t layers = at<uint8_t>(swap, kSwapLayers);
+        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
+            if (!((layers >> layer) & 1))
+                continue;
+            IOSurface *candidate = at<IOSurface *>(swap, kSwapMainSurface + 8 * layer);
+            if (!candidate)
+                continue;
+            uint32_t fmt = ioSurfacePixelFormat(candidate);
+            if (fmt == kFormat420v && layer == 2)   // shown under the desktop by the copy (Underlay)
+                continue;
+            if (fmt == '420v' || fmt == '420f' || fmt == 'x420' || fmt == 'xf20' || fmt == 'y420' || fmt == 'v420') {
+                if (++fYuvRejected <= 5)
+                    IOLog("XnuDisplay: rejected detached YUV layer %u (%#x), forcing composite\n", layer, fmt);
+                return 0;
+            }
+        }
+    }
     return 1;
 }
 IOReturn XnuDisplay::swap_layer_map(IOMFBSwapIORequest *, unsigned int) {return kIOReturnSuccess;}
