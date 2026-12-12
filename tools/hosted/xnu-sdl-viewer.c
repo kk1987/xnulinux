@@ -583,16 +583,19 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 			if (py == py && py > -1000.0f && py < 1000.0f && (py != 0.0f || fy == 0.0f))
 				fy = py;
 		}
-		if (dir == SDL_MOUSEWHEEL_FLIPPED) {
-			fx = -fx;
-			fy = -fy;
-		}
+		/* The values already follow the host's scrolling direction (libinput applies natural scrolling, and
+		 * SDL_MOUSEWHEEL_FLIPPED only reports that it did): pass them on as they are, so the guest scrolls the way
+		 * the host does with its own natural scrolling off (com.apple.swipescrolldirection false). Undoing the flip
+		 * made a natural-scrolling host scroll the guest the traditional way. */
+		(void)dir;
 		if (vi->natural_scroll) {
 			fx = -fx;
 			fy = -fy;
 		}
-		/* XnuScroll expects Linux hi-res wheel units (3 units/pixel, 120 units = 40 px) bracketed by BTN_TOUCH. */
-		vi->wheel_acc_x += fx * 120.0f * vi->scroll_scale;
+		/* XnuScroll expects Linux hi-res wheel units (3 units/pixel, 120 units = 40 px) bracketed by BTN_TOUCH.
+		 * SDL's y is positive up and x positive right; XnuScroll (natural scrolling off in the guest) moves the view
+		 * up for a positive REL_WHEEL_HI_RES but left for a positive REL_HWHEEL_HI_RES, so x changes sign. */
+		vi->wheel_acc_x -= fx * 120.0f * vi->scroll_scale;
 		vi->wheel_acc_y += fy * 120.0f * vi->scroll_scale;
 		int32_t wx = (int32_t)vi->wheel_acc_x;
 		int32_t wy = (int32_t)vi->wheel_acc_y;
@@ -1010,15 +1013,30 @@ int main(int argc, char **argv)
 			fb_path = "/dev/xnu-fb";
 			is_dev_fb = 1;
 		} else {
-			fb_path = fallback_fb;
+			int wfd = open("/dev/xnu-fb", O_RDONLY | O_CLOEXEC);
+			if (wfd >= 0) {
+				/* fki.ko is loaded, guest hasn't exported the framebuffer yet: wait via poll() */
+				fb_fd = wfd;
+				fb_path = "/dev/xnu-fb";
+				is_dev_fb = 1;
+			} else {
+				fb_path = fallback_fb;
+			}
 		}
 	} else {
 		struct stat st;
 		if (!strcmp(fb_path, "/dev/xnu-fb") || !(stat(fb_path, &st) == 0 && S_ISREG(st.st_mode))) {
-			if (probe_dev_fb(fb_path, &fb_fd, &fb_info) == 0)
+			if (probe_dev_fb(fb_path, &fb_fd, &fb_info) == 0) {
 				is_dev_fb = 1;
-			else if (!strcmp(fb_path, "/dev/xnu-fb"))
-				fb_path = fallback_fb;
+			} else if (!strcmp(fb_path, "/dev/xnu-fb")) {
+				int wfd = open("/dev/xnu-fb", O_RDONLY | O_CLOEXEC);
+				if (wfd >= 0) {
+					fb_fd = wfd;
+					is_dev_fb = 1;
+				} else {
+					fb_path = fallback_fb;
+				}
+			}
 		}
 	}
 
@@ -1029,10 +1047,12 @@ int main(int argc, char **argv)
 			height = (int)fb_info.height;
 		fb_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 		fb_map_bytes = (size_t)fb_info.size;
-		fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
-		if (fb_map == MAP_FAILED) {
-			fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
-			fb_map = NULL;
+		if (fb_map_bytes > 0) {
+			fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
+			if (fb_map == MAP_FAILED) {
+				fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
+				fb_map = NULL;
+			}
 		}
 	} else {
 		fb_stride = (uint32_t)width * 4u;
@@ -1168,7 +1188,6 @@ int main(int argc, char **argv)
 	int fb_dirty_event = 1;
 	void *guest_cursor = NULL;
 	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
-	int cursor_scale_div = (width >= 2000) ? 2 : 1;
 	pthread_t watcher_tid;
 	int watcher_started = 0;
 	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent };
@@ -1275,7 +1294,8 @@ int main(int argc, char **argv)
 					if (fb_info.cursor_seq && fb_info.cursor_seq != last_cursor_seq) {
 						last_cursor_seq = fb_info.cursor_seq;
 						if (cursor_buf)
-							update_guest_cursor(&sdl, fb_fd, &guest_cursor, cursor_buf, cursor_scale_div);
+							update_guest_cursor(&sdl, fb_fd, &guest_cursor, cursor_buf,
+								    (int)fb_info.width >= 2000 ? 2 : 1);
 					}
 					uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 					if ((size_t)fb_info.size != fb_map_bytes) {
