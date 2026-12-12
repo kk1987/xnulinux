@@ -105,6 +105,8 @@ if [ -z "$FKI_BUILTIN" ]; then
   fi
   # (an fki.ko from before cpu_list has none: set -e must not stop here)
   CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
+  # When FKI_ARGS explicitly selects carve_mb= (e.g. carve_mb=0 for dynamic ZONE_MOVABLE DRAM), do not prepend defaults.
+  case " ${FKI_ARGS:-} " in *" carve_mb="*) CARVE=;; esac
   # srcversion is empty on both sides on a kernel without CONFIG_MODULE_SRCVERSION_ALL: not loaded is its own test
   SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
   if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
@@ -113,7 +115,8 @@ if [ -z "$FKI_BUILTIN" ]; then
     sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
   fi
 fi
-[ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
+HAS_MOVABLE=$(awk '/zone[[:space:]]+Movable/{m=1} m && /^[[:space:]]*present/{print $2; exit}' /proc/zoneinfo 2>/dev/null || echo 0)
+[ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] || [ "${HAS_MOVABLE:-0}" -gt 0 ] ||
   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
 bash scripts/vm-net-up.sh
 
@@ -228,7 +231,11 @@ NAMES=("serial=$SERIAL" "ecid=$ECID")
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
 for try in 1 2 3 4 5 6 7 8 9; do
   if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 0)" = 0 ]; then
-    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+    # With ZONE_MOVABLE (movablecore=), alloc_contig_range(GFP_HIGHUSER_MOVABLE) migrates/reclaims only the target
+    # window on try 1 without flushing Linux's whole desktop cache; only flush caches on retries or legacy CMA.
+    if [ "${HAS_MOVABLE:-0}" -eq 0 ] || [ "$try" -gt 1 ]; then
+      sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+    fi
   fi
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
@@ -243,7 +250,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   fi
   sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
   if [ $try = 9 ]; then
-    echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
+    echo "no contiguous memory for XNU (ZONE_MOVABLE present=${HAS_MOVABLE:-0} pages, CMA: $(grep CmaFree /proc/meminfo))" >&2
     sudo systemctl stop xnudrmd 2>/dev/null || true
     exit 1
   fi

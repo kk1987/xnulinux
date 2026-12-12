@@ -331,12 +331,32 @@ static struct page *resv_pg;
 static unsigned long resv_cnt;
 static bool resv_used, carve_used;
 
+#ifdef CONFIG_CONTIG_ALLOC
+static unsigned long fki_movable_mb(void)
+{
+	unsigned long pages = 0;
+	int nid;
+
+	for_each_online_node(nid) {
+		struct zone *zone = &NODE_DATA(nid)->node_zones[ZONE_MOVABLE];
+
+		if (populated_zone(zone))
+			pages += zone->present_pages;
+	}
+	return (pages << PAGE_SHIFT) >> 20;
+}
+#else
+static unsigned long fki_movable_mb(void) { return 0; }
+#endif
+
 static void fki_reserve(void)
 {
 	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
 
 	if (carve_mb)
 		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
+	else if (fki_movable_mb())
+		pr_info("fki: dynamic DRAM mode (%lu MiB ZONE_MOVABLE available)\n", fki_movable_mb());
 	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
 		return;
 	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
@@ -395,15 +415,34 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 static struct dev_pagemap carve_pgmap;
 static void *carve_va;
 static DEFINE_SPINLOCK(carve_lock);
-static unsigned long carve_live;	/* bytes of it a foreign kernel has now */
+static unsigned long foreign_base;	/* PA of the active foreign kernel DRAM region */
+static unsigned long foreign_live;	/* bytes of it a foreign kernel has now */
 
-/* The foreign kernel's page at pa, with a reference; NULL for an address outside the carve-out it has now. */
+static void fki_foreign_set(unsigned long base, unsigned long len)
+{
+	spin_lock(&carve_lock);
+	foreign_base = base;
+	foreign_live = len;
+	spin_unlock(&carve_lock);
+}
+
+static void fki_foreign_clear(unsigned long base)
+{
+	spin_lock(&carve_lock);
+	if (foreign_base == base) {
+		foreign_live = 0;
+		foreign_base = 0;
+	}
+	spin_unlock(&carve_lock);
+}
+
+/* The foreign kernel's page at pa, with a reference; NULL for an address outside the region it has now. */
 struct page *fki_foreign_page(unsigned long pa)
 {
 	struct page *pg = NULL;
 
 	spin_lock(&carve_lock);
-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live) {
+	if (!(pa & ~PAGE_MASK) && foreign_live && pa >= foreign_base && pa - foreign_base < foreign_live) {
 		pg = pfn_to_page(PHYS_PFN(pa));
 		get_page(pg);
 	}
@@ -417,11 +456,121 @@ int fki_foreign_held(unsigned long pa)
 	int held = -EFAULT;
 
 	spin_lock(&carve_lock);
-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live)
+	if (!(pa & ~PAGE_MASK) && foreign_live && pa >= foreign_base && pa - foreign_base < foreign_live)
 		held = page_count(pfn_to_page(PHYS_PFN(pa))) > 1;
 	spin_unlock(&carve_lock);
 	return held;
 }
+
+static void fki_zero_region(void *va, unsigned long bytes)
+{
+	unsigned long off;
+
+	for (off = 0; off < bytes; off += SZ_256M) {
+		memset((char *)va + off, 0, min_t(unsigned long, SZ_256M, bytes - off));
+		cond_resched();
+	}
+}
+
+static void fki_free_pages_refcounted(struct page *base_pg, unsigned long cnt)
+{
+	unsigned long pfn = page_to_pfn(base_pg);
+	unsigned long i, deferred = 0;
+
+	for (i = 0; i < cnt; i++) {
+		struct page *pg = pfn_to_page(pfn + i);
+
+		if (page_count(pg) > 1)
+			deferred++;
+		put_page(pg);
+		if ((i & 0xffffUL) == 0xffffUL)
+			cond_resched();
+	}
+	if (deferred)
+		pr_info("fki: released %lu MiB to Linux (%lu pages still pinned by host drivers, will return when unmapped)\n",
+			(cnt << PAGE_SHIFT) >> 20, deferred);
+	else
+		pr_info("fki: returned %lu MiB contiguous RAM to Linux\n", (cnt << PAGE_SHIFT) >> 20);
+}
+
+#ifdef CONFIG_CONTIG_ALLOC
+/*
+ * Scan [start, end) inside zone and return the first PFN that is not usable
+ * (invalid, wrong zone, reserved, or offline), or 0 if the entire span is valid.
+ */
+static unsigned long fki_movable_first_bad(struct zone *zone, unsigned long start, unsigned long end)
+{
+	unsigned long pfn;
+
+	for (pfn = start; pfn < end; pfn++) {
+		struct page *pg;
+
+		if (!pfn_valid(pfn))
+			return pfn;
+		pg = pfn_to_page(pfn);
+		if (page_zone(pg) != zone || PageReserved(pg) || PageOffline(pg))
+			return pfn;
+		if ((pfn & 0xffffUL) == 0)
+			cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * Dynamically allocate a 2 MiB- (and MAX_ORDER-) aligned contiguous block from
+ * ZONE_MOVABLE (configured via movablecore=). Unlike alloc_contig_pages(), this
+ * does not round up to a power of two and slides past reserved holes or busy
+ * pageblocks in 128 MiB steps.
+ */
+static int fki_alloc_movable(unsigned long size, struct fki_region *r)
+{
+	unsigned long align_bytes = max_t(unsigned long, SZ_2M, (unsigned long)MAX_ORDER_NR_PAGES << PAGE_SHIFT);
+	unsigned long align_pages = align_bytes >> PAGE_SHIFT;
+	unsigned long cnt = ALIGN(size, align_bytes) >> PAGE_SHIFT;
+	unsigned long step = max_t(unsigned long, align_pages, (128UL << 20) >> PAGE_SHIFT);
+	int nid;
+
+	for_each_online_node(nid) {
+		struct zone *zone = &NODE_DATA(nid)->node_zones[ZONE_MOVABLE];
+		unsigned long zstart, zend, pfn;
+
+		if (!populated_zone(zone) || zone->present_pages < cnt)
+			continue;
+		zstart = ALIGN(zone->zone_start_pfn, align_pages);
+		zend = zone_end_pfn(zone);
+		for (pfn = zstart; pfn + cnt <= zend; ) {
+			unsigned long bad = fki_movable_first_bad(zone, pfn, pfn + cnt);
+			int err;
+
+			if (bad) {
+				pfn = ALIGN(bad + 1, align_pages);
+				continue;
+			}
+#ifdef ACR_FLAGS_NONE
+			err = alloc_contig_range(pfn, pfn + cnt, ACR_FLAGS_NONE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN);
+#else
+			err = alloc_contig_range(pfn, pfn + cnt, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN);
+#endif
+			if (!err) {
+				struct page *pg = pfn_to_page(pfn);
+
+				r->va = page_address(pg);
+				r->pa = PFN_PHYS(pfn);
+				r->size = cnt << PAGE_SHIFT;
+				fki_zero_region(r->va, r->size);
+				r->handle = (void *)((unsigned long)pg | 8UL);	/* bit 3: ZONE_MOVABLE range */
+				fki_foreign_set(r->pa, r->size);
+				pr_info("fki: allocated %llu MiB contiguous RAM at %#llx (ZONE_MOVABLE)\n",
+					r->size >> 20, r->pa);
+				return 0;
+			}
+			pfn += step;
+			cond_resched();
+		}
+	}
+	return -ENOMEM;
+}
+#endif
 
 static bool fki_carve_held(void)
 {
@@ -474,12 +623,10 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			carve_used = true;
 			r->va = va;
 			r->size = clen;
-			memset(r->va, 0, r->size);
+			fki_zero_region(r->va, r->size);
 			r->pa = carve_base;
 			r->handle = (void *)4UL;	/* bit 2: the carve-out */
-			spin_lock(&carve_lock);
-			carve_live = min(clen, (unsigned long)range_len(&carve_pgmap.range));
-			spin_unlock(&carve_lock);
+			fki_foreign_set(carve_base, min(clen, (unsigned long)range_len(&carve_pgmap.range)));
 			return 0;
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
@@ -488,21 +635,29 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		resv_used = true;
 		r->va = page_address(resv_pg);
 		r->size = ALIGN(size, SZ_2M);
-		memset(r->va, 0, r->size);
+		fki_zero_region(r->va, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
+		if (size >= (64UL << 20))
+			fki_foreign_set(r->pa, r->size);
 		return 0;
 	}
+#ifdef CONFIG_CONTIG_ALLOC
+	if (size >= (64UL << 20) && !fki_alloc_movable(size, r))
+		return 0;
+#endif
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
 		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
 		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
 		if (pg) {
 			r->va = page_address(pg);
-			memset(r->va, 0, cnt << PAGE_SHIFT);
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
+			fki_zero_region(r->va, r->size);
 			r->handle = (void *)((unsigned long)pg | 1);
-				return 0;
+			fki_foreign_set(r->pa, r->size);
+			pr_info("fki: allocated %llu MiB contiguous RAM at %#llx (CMA)\n", r->size >> 20, r->pa);
+			return 0;
 		}
 	}
 	if (!p_alloc_contig)
@@ -513,21 +668,25 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	if (!pg)
 		return -ENOMEM;
 	r->va = page_address(pg);
-	memset(r->va, 0, n << PAGE_SHIFT);
 	r->pa = page_to_phys(pg);
 	r->size = n << PAGE_SHIFT;
+	fki_zero_region(r->va, r->size);
 	r->handle = pg;
+	if (size >= (64UL << 20))
+		fki_foreign_set(r->pa, r->size);
 	return 0;
 }
 EXPORT_SYMBOL(fki_contig_alloc);
 
 void fki_contig_free(struct fki_region *r)
 {
+	fki_foreign_clear(r->pa);
 	if ((unsigned long)r->handle == 4) {
-		spin_lock(&carve_lock);
-		carve_live = 0;
-		spin_unlock(&carve_lock);
 		carve_used = false;
+		return;
+	}
+	if ((unsigned long)r->handle & 8) {
+		fki_free_pages_refcounted((struct page *)((unsigned long)r->handle & ~8UL), r->size >> PAGE_SHIFT);
 		return;
 	}
 	if ((unsigned long)r->handle & 2) {
@@ -536,6 +695,10 @@ void fki_contig_free(struct fki_region *r)
 	}
 	if ((unsigned long)r->handle & 1) {
 		p_cma_release(*p_cma_area, (struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
+		return;
+	}
+	if (r->size >= (64UL << 20)) {
+		fki_free_pages_refcounted((struct page *)r->handle, r->size >> PAGE_SHIFT);
 		return;
 	}
 	if (p_free_contig)

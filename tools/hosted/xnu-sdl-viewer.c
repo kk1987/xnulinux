@@ -830,6 +830,7 @@ static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width
 struct fb_watcher_ctx {
 	int fb_fd;
 	int (*push_event)(union sdl_event *);
+	volatile sig_atomic_t remap_needed;
 };
 
 static void *fb_watcher_thread(void *arg)
@@ -838,7 +839,9 @@ static void *fb_watcher_thread(void *arg)
 	struct pollfd pfd = { .fd = ctx->fb_fd, .events = POLLIN };
 	while (!g_stop) {
 		int r = poll(&pfd, 1, 250);
-		if (r > 0 && (pfd.revents & POLLIN)) {
+		if (r > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+			if (pfd.revents & POLLHUP)
+				ctx->remap_needed = 1;
 			union sdl_event uev = {0};
 			uev.type = SDL_USEREVENT;
 			ctx->push_event(&uev);
@@ -1254,40 +1257,58 @@ int main(int argc, char **argv)
 				next_frame_ns = now + period_ns;
 
 			int seq_changed = 0;
-			if (is_dev_fb && fb_fd >= 0 && fb_get_info(fb_fd, &fb_info) == 0 && fb_info.size > 0) {
-				if (fb_info.seq != last_seq) {
-					last_seq = fb_info.seq;
-					seq_changed = 1;
-					hot_frames = HOT_FRAMES_AFTER_EVENT;
-				}
-				if (fb_info.cursor_seq && fb_info.cursor_seq != last_cursor_seq) {
-					last_cursor_seq = fb_info.cursor_seq;
-					if (cursor_buf)
-						update_guest_cursor(&sdl, fb_fd, &guest_cursor, cursor_buf, cursor_scale_div);
-				}
-				uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
-				if ((size_t)fb_info.size != fb_map_bytes) {
+			if (is_dev_fb && fb_fd >= 0) {
+				if (watcher_ctx.remap_needed) {
+					watcher_ctx.remap_needed = 0;
 					if (fb_map) {
 						munmap(fb_map, fb_map_bytes);
 						fb_map = NULL;
 					}
-					fb_map_bytes = (size_t)fb_info.size;
 					force_full = 1;
 				}
-				fb_stride = new_stride;
-				if (!user_width && !user_height && fb_info.width > 0 && fb_info.height > 0 &&
-				    ((int)fb_info.width != width || (int)fb_info.height != height)) {
-					width = (int)fb_info.width;
-					height = (int)fb_info.height;
-					void *new_tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
-									  SDL_TEXTUREACCESS_STREAMING, width, height);
-					if (new_tex) {
-						sdl.DestroyTexture(tex);
-						tex = new_tex;
-						sdl.RenderSetLogicalSize(ren, width, height);
-						need_coord_refresh = 1;
+				if (fb_get_info(fb_fd, &fb_info) == 0 && fb_info.size > 0) {
+					if (fb_info.seq != last_seq) {
+						last_seq = fb_info.seq;
+						seq_changed = 1;
+						hot_frames = HOT_FRAMES_AFTER_EVENT;
+					}
+					if (fb_info.cursor_seq && fb_info.cursor_seq != last_cursor_seq) {
+						last_cursor_seq = fb_info.cursor_seq;
+						if (cursor_buf)
+							update_guest_cursor(&sdl, fb_fd, &guest_cursor, cursor_buf, cursor_scale_div);
+					}
+					uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
+					if ((size_t)fb_info.size != fb_map_bytes) {
+						if (fb_map) {
+							munmap(fb_map, fb_map_bytes);
+							fb_map = NULL;
+						}
+						fb_map_bytes = (size_t)fb_info.size;
 						force_full = 1;
 					}
+					fb_stride = new_stride;
+					if (!user_width && !user_height && fb_info.width > 0 && fb_info.height > 0 &&
+					    ((int)fb_info.width != width || (int)fb_info.height != height)) {
+						width = (int)fb_info.width;
+						height = (int)fb_info.height;
+						void *new_tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+										  SDL_TEXTUREACCESS_STREAMING, width, height);
+						if (new_tex) {
+							sdl.DestroyTexture(tex);
+							tex = new_tex;
+							sdl.RenderSetLogicalSize(ren, width, height);
+							need_coord_refresh = 1;
+							force_full = 1;
+						}
+					}
+				} else {
+					/* Guest stopped / unexported: release refcounted framebuffer pages immediately. */
+					if (fb_map) {
+						munmap(fb_map, fb_map_bytes);
+						fb_map = NULL;
+					}
+					fb_map_bytes = 0;
+					force_full = 1;
 				}
 			}
 
