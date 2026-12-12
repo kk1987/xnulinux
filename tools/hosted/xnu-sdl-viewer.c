@@ -268,11 +268,18 @@ struct sdl_api {
 };
 
 static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_reopen_fki;
 
 static void on_sig(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+static void on_usr1(int sig)
+{
+	(void)sig;
+	g_reopen_fki = 1;
 }
 
 static int load_sdl(struct sdl_api *s)
@@ -834,14 +841,15 @@ struct fb_watcher_ctx {
 	int fb_fd;
 	int (*push_event)(union sdl_event *);
 	volatile sig_atomic_t remap_needed;
+	volatile sig_atomic_t stop_watcher;
 };
 
 static void *fb_watcher_thread(void *arg)
 {
 	struct fb_watcher_ctx *ctx = (struct fb_watcher_ctx *)arg;
 	struct pollfd pfd = { .fd = ctx->fb_fd, .events = POLLIN };
-	while (!g_stop) {
-		int r = poll(&pfd, 1, 250);
+	while (!g_stop && !ctx->stop_watcher) {
+		int r = poll(&pfd, 1, 200);
 		if (r > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
 			if (pfd.revents & POLLHUP)
 				ctx->remap_needed = 1;
@@ -1061,6 +1069,7 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
+	signal(SIGUSR1, on_usr1);
 
 	struct sdl_api sdl = {0};
 	if (load_sdl(&sdl) < 0)
@@ -1184,17 +1193,17 @@ int main(int argc, char **argv)
 	uint64_t next_frame_ns = monotonic_ns();
 	uint64_t last_seq = fb_info.seq;
 	uint64_t last_cursor_seq = 0;
-	int use_fb_events = (is_dev_fb && fb_fd >= 0 && fb_info.seq > 0 && sdl.PushEvent != NULL);
 	int fb_dirty_event = 1;
 	void *guest_cursor = NULL;
 	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
 	pthread_t watcher_tid;
 	int watcher_started = 0;
 	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent };
-	if (use_fb_events && pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
+	if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent &&
+	    pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
 		watcher_started = 1;
-	else
-		use_fb_events = 0;
+	/* Only enable pure event-driven idle once the guest actually increments fb_info.seq via fki_fb_notify(). */
+	int use_fb_events = (watcher_started && fb_info.seq > 0);
 	uint8_t *shadow = NULL;
 	size_t shadow_bytes = 0;
 	int force_full = 1;
@@ -1265,6 +1274,52 @@ int main(int argc, char **argv)
 			hot_frames = HOT_FRAMES_AFTER_EVENT;
 		if (g_stop)
 			break;
+		if (g_reopen_fki) {
+			/* SIGUSR1 from xnulinux-boot.sh: temporarily release /dev/xnu-fb & /dev/xnu-input so fki.ko can reload. */
+			g_reopen_fki = 0;
+			if (watcher_started) {
+				watcher_ctx.stop_watcher = 1;
+				pthread_join(watcher_tid, NULL);
+				watcher_started = 0;
+				watcher_ctx.stop_watcher = 0;
+			}
+			if (fb_map) {
+				munmap(fb_map, fb_map_bytes);
+				fb_map = NULL;
+			}
+			fb_map_bytes = 0;
+			if (fb_fd >= 0) {
+				close(fb_fd);
+				fb_fd = -1;
+			}
+			if (vi.in_fd >= 0) {
+				close(vi.in_fd);
+				vi.in_fd = -1;
+			}
+			use_fb_events = 0;
+			last_seq = 0;
+			for (int tries = 0; tries < 50 && !g_stop; tries++) {
+				struct timespec ts = { 0, 100000000 }; /* 100 ms */
+				nanosleep(&ts, NULL);
+				if (tries >= 5 && is_dev_fb) {
+					int nfd = open(fb_path, O_RDONLY | O_CLOEXEC);
+					if (nfd >= 0) {
+						fb_fd = nfd;
+						break;
+					}
+				}
+			}
+			vi.in_fd = open_input(vi.in_path);
+			if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent) {
+				watcher_ctx.fb_fd = fb_fd;
+				watcher_ctx.remap_needed = 1;
+				if (pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
+					watcher_started = 1;
+			}
+			force_full = 1;
+			fb_dirty_event = 1;
+			continue;
+		}
 
 		uint64_t now = monotonic_ns();
 		end_scroll_gesture_if_idle(&vi, now);
@@ -1286,6 +1341,8 @@ int main(int argc, char **argv)
 					force_full = 1;
 				}
 				if (fb_get_info(fb_fd, &fb_info) == 0 && fb_info.size > 0) {
+					if (watcher_started && fb_info.seq > 0)
+						use_fb_events = 1;
 					if (fb_info.seq != last_seq) {
 						last_seq = fb_info.seq;
 						seq_changed = 1;
@@ -1328,6 +1385,8 @@ int main(int argc, char **argv)
 						fb_map = NULL;
 					}
 					fb_map_bytes = 0;
+					use_fb_events = 0;
+					last_seq = 0;
 					force_full = 1;
 				}
 			}
