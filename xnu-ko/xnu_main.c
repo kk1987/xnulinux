@@ -40,6 +40,8 @@ static int quiet_line(const char *l, unsigned n)
 	}
 	for (unsigned k = 0; k + 18 <= n; k++)	/* "... triggered unnest of range ..." */
 		if (!x_strncmp(l + k, "triggered unnest", 16)) return 1;
+	for (unsigned k = 0; k + 28 <= n; k++)	/* AppleVPCredentialManager's noisy non-fatal accounting macro */
+		if (!x_strncmp(l + k, "AssertMacros: _allocatedMem.", 28)) return 1;
 	return 0;
 }
 /*
