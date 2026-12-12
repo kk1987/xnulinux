@@ -67,7 +67,7 @@ MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, 
 # --disk is said for this start: it is the disk whatever a configuration file or the environment has for DISK
 DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
-KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
+KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; NVRAM=${NVRAM:-/var/tmp/xnu-nvram.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
@@ -121,6 +121,7 @@ bash scripts/vm-net-up.sh
 # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
 : > "$INPUT_IN"; : > "$FB_DUMP"
 [ -s "$KEYSTORE" ] || truncate -s 1M "$KEYSTORE"	# persist keystore across boots (create once if missing)
+[ -s "$NVRAM" ] || truncate -s 64K "$NVRAM"		# persist CHRP NVRAM across boots (create once if missing)
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
 # for up to three minutes.
@@ -232,7 +233,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
+    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" nvram="$NVRAM" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry

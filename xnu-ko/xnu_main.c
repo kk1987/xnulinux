@@ -213,6 +213,9 @@ module_param(input_in, charp, 0444);
 static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
 module_param(keystore, charp, 0444);
 static void *ks_file;
+static char *nvram;		/* persistent 64 KiB CHRP NVRAM file (loaded into /chosen/nvram-proxy-data, written via LINUX64_CALL_NVRAM_RW) */
+module_param(nvram, charp, 0444);
+static void *nv_file;
 /* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
 static char *disk;
 module_param(disk, charp, 0444);
@@ -670,7 +673,7 @@ static void host_events_post(unsigned slot)
 
 	if (linux_cpu_of_slot[slot] != 0)
 		return;
-	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT | FKI_EVENT_DISK);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
 	if (!ev || !xnu_host_events)
 		return;
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
@@ -847,6 +850,44 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 	if (expected == val)
 		return stripped;
 	return (stripped & ~(3ULL << 61)) | (1ULL << 61);
+}
+
+static __attribute__((__noinline__)) void xnu_handle_disk_submit(struct linux64_disk_submit_req *q)
+{
+	struct fki_disk_seg host_segs[FKI_DISK_MAX_SEGS];
+	unsigned int i;
+
+	if (!q) return;
+	if (!dk_file || el0_mode || !img.region.va) { q->result = -95; return; }
+	if (!q->segs || q->nsegs == 0 || q->nsegs > FKI_DISK_MAX_SEGS) { q->result = -22; return; }
+	for (i = 0; i < q->nsegs; i++) {
+		u64_t pa = q->segs[i].pa, slen = q->segs[i].len;
+		if (!slen || pa < img.region.pa || pa >= img.region.pa + img.region.size ||
+		    slen > img.region.pa + img.region.size - pa) {
+			q->result = -22;
+			return;
+		}
+		host_segs[i].host_va = (char *)img.region.va + (pa - img.region.pa);
+		host_segs[i].len = (unsigned long)slen;
+	}
+	q->result = fki_disk_submit(dk_file, (int)q->write, q->off, q->tag, host_segs, q->nsegs);
+}
+
+static __attribute__((__noinline__)) void xnu_handle_disk_poll(struct linux64_disk_poll_req *q)
+{
+	struct fki_disk_cqe tmp[32];
+	unsigned int want, got, i;
+
+	if (!q || !q->cqes || !q->max) return;
+	want = q->max > 32 ? 32 : q->max;
+	got = fki_disk_poll(tmp, want);
+	for (i = 0; i < got; i++) {
+		q->cqes[i].tag = tmp[i].tag;
+		q->cqes[i].result = tmp[i].result;
+		if (tmp[i].result > 0) acct_disk_cpu[this_cpu()] += (unsigned long)tmp[i].result;
+	}
+	q->count = got;
+	q->result = (long long)got;
 }
 
 static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsigned long a2)
@@ -1074,10 +1115,18 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		}
 		return 0;
 	}
-	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {	/* XNU's Ethernet link: one frame each way */
+	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_SEND_BATCH ||
+	    call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_NET_RECV_BATCH) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = call == LINUX64_CALL_NET_SEND ? fki_net_send(q->buf, (unsigned long)q->len) : fki_net_recv(q->buf, (unsigned long)q->len);
+		if (call == LINUX64_CALL_NET_SEND)
+			q->result = fki_net_send(q->buf, (unsigned long)q->len);
+		else if (call == LINUX64_CALL_NET_SEND_BATCH)
+			q->result = fki_net_send_batch(q->buf, (unsigned long)q->len);
+		else if (call == LINUX64_CALL_NET_RECV)
+			q->result = fki_net_recv(q->buf, (unsigned long)q->len);
+		else
+			q->result = fki_net_recv_batch(q->buf, (unsigned long)q->len);
 		return 0;
 	}
 	if (call == LINUX64_CALL_WALLCLOCK) {		/* the host's wall clock for XNU's calendar: a1 -> u64[2] {seconds, nanoseconds} UTC */
@@ -1106,6 +1155,27 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	}
 	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
 		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_DISCARD) {	/* punch hole [off, off+len) on the system disk */
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (q) q->result = dk_file ? fki_file_discard(dk_file, q->off, (unsigned long)q->len) : -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SUBMIT) {		/* async zero-copy scatter-gather disk I/O */
+		xnu_handle_disk_submit((struct linux64_disk_submit_req *)a1);
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_POLL) {		/* drain async disk completions */
+		xnu_handle_disk_poll((struct linux64_disk_poll_req *)a1);
+		return 0;
+	}
+	if (call == LINUX64_CALL_NVRAM_RW) {		/* persistent host NVRAM file: write 0=read, 1=write, 2=sync/probe */
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (!q) return 0;
+		if (!nv_file) { q->result = -6; return 0; }
+		if (q->write == 2) q->result = fki_file_sync(nv_file);
+		else q->result = fki_file_rw(nv_file, (int)(q->write != 0), q->buf, (unsigned long)q->len, q->off);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -1465,12 +1535,61 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		adt_prop(&a, "boot-manifest-hash", zero48, sizeof(zero48));
 	}
 	{
-		/* NVRAM as iBoot hands it over: the bank size and the image (blank: IODTNVRAM formats it as a CHRP store) */
-		static unsigned char nvram[0x10000];
-		adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram));
+		/* NVRAM as iBoot hands it over: load from persistent nvram= file when valid, else format a valid blank CHRP v2 bank. */
+		static unsigned char nvram_buf[0x10000];
+		int valid = 0;
+		if (nv_file && fki_file_pread(nv_file, nvram_buf, sizeof(nvram_buf), 0) == (long)sizeof(nvram_buf)) {
+			unsigned int sum = nvram_buf[0], hdr_a, calc_a, low = 1, high = 0;
+			for (unsigned i = 2; i < 16; i++) sum += nvram_buf[i];
+			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
+			if ((x_strncmp((const char *)(nvram_buf + 4), "nvram", 5) == 0 ||
+			     x_strncmp((const char *)(nvram_buf + 4), "2nvram", 6) == 0) &&
+			    (unsigned char)(sum & 0xffU) == nvram_buf[1]) {
+				hdr_a = (unsigned int)nvram_buf[16] | ((unsigned int)nvram_buf[17] << 8) |
+					((unsigned int)nvram_buf[18] << 16) | ((unsigned int)nvram_buf[19] << 24);
+				for (unsigned long i = 20; i < sizeof(nvram_buf); i++) {
+					if (((i - 20) % 5000) == 0) { low %= 65521U; high %= 65521U; }
+					low += nvram_buf[i]; high += low;
+				}
+				calc_a = ((high % 65521U) << 16) | (low % 65521U);
+				valid = (hdr_a == calc_a);
+			}
+		}
+		if (!valid) {
+			unsigned short cblks = (unsigned short)((0xC000 - 0x20) / 16);
+			unsigned short sblks = (unsigned short)((sizeof(nvram_buf) - 0xC000) / 16);
+			unsigned int sum, low = 1, high = 0, adler;
+			for (unsigned long i = 0; i < sizeof(nvram_buf); i++) nvram_buf[i] = 0;
+			nvram_buf[0] = 0x5a; nvram_buf[2] = 2; nvram_buf[3] = 0;
+			x_memcpy(nvram_buf + 4, "2nvram", 6);
+			sum = nvram_buf[0]; for (unsigned i = 2; i < 16; i++) sum += nvram_buf[i];
+			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
+			nvram_buf[1] = (unsigned char)(sum & 0xffU);
+			nvram_buf[20] = 1;
+			nvram_buf[0x20] = 0x70; nvram_buf[0x22] = (unsigned char)(cblks & 0xff); nvram_buf[0x23] = (unsigned char)(cblks >> 8);
+			x_memcpy(nvram_buf + 0x24, "2common", 7);
+			sum = nvram_buf[0x20]; for (unsigned i = 2; i < 16; i++) sum += nvram_buf[0x20 + i];
+			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
+			nvram_buf[0x21] = (unsigned char)(sum & 0xffU);
+			nvram_buf[0xC000] = 0x70; nvram_buf[0xC002] = (unsigned char)(sblks & 0xff); nvram_buf[0xC003] = (unsigned char)(sblks >> 8);
+			x_memcpy(nvram_buf + 0xC004, "2system", 7);
+			sum = nvram_buf[0xC000]; for (unsigned i = 2; i < 16; i++) sum += nvram_buf[0xC000 + i];
+			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
+			nvram_buf[0xC001] = (unsigned char)(sum & 0xffU);
+			for (unsigned long i = 20; i < sizeof(nvram_buf); i++) {
+				if (((i - 20) % 5000) == 0) { low %= 65521U; high %= 65521U; }
+				low += nvram_buf[i]; high += low;
+			}
+			adler = ((high % 65521U) << 16) | (low % 65521U);
+			nvram_buf[16] = (unsigned char)(adler & 0xff); nvram_buf[17] = (unsigned char)((adler >> 8) & 0xff);
+			nvram_buf[18] = (unsigned char)((adler >> 16) & 0xff); nvram_buf[19] = (unsigned char)((adler >> 24) & 0xff);
+			if (nv_file)
+				(void)fki_file_pwrite(nv_file, nvram_buf, sizeof(nvram_buf), 0);
+		}
+		adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram_buf));
 		adt_prop_u32(&a, "nvram-bank-count", 1);
 		adt_prop_u32(&a, "nvram-current-bank", 0);
-		adt_prop(&a, "nvram-proxy-data", nvram, sizeof(nvram));
+		adt_prop(&a, "nvram-proxy-data", nvram_buf, sizeof(nvram_buf));
 	}
 	/*
 	 * The identity a bootloader states for the AP, which Image4 reads: Apple's VM platform (chip 0xFE00, board 0x20)
@@ -2672,6 +2791,8 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
+	/* Drain any in-flight async zero-copy disk workers before releasing guest DRAM or closing dk_file. */
+	fki_disk_drain();
 	for (int i = 0; i < XNU_MAX_CPUS; i++) {
 		if (cpu_hot[i].utcb) {
 			fki_utcb_destroy(cpu_hot[i].utcb);
@@ -2707,6 +2828,7 @@ static void xnu_cleanup(void)
 	if (tc_blob) { fki_blob_put(tc_blob); tc_blob = 0; }
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
+	if (nv_file) { fki_file_close(nv_file); nv_file = 0; }
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
@@ -2758,6 +2880,11 @@ static int __init xnu_init(void)
 		fki_u64 sz;
 		ks_file = fki_file_open(keystore, 1, &sz);
 		if (!ks_file) logs("xnu: cannot open the keystore file");
+	}
+	if (nvram) {
+		fki_u64 sz;
+		nv_file = fki_file_open(nvram, 1, &sz);
+		if (!nv_file) logs("xnu: cannot open the nvram file");
 	}
 	if (input_in) {
 		fki_u64 sz = 0;

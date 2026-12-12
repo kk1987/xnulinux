@@ -1,0 +1,125 @@
+Add linux64_net_send_batch, linux64_net_recv_batch, Jumbo MTU limit,
+linux64_disk_discard, linux64_disk_submit/poll, and linux64_nvram_rw upcall wrappers.
+
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -31,7 +31,7 @@
+ #include <os/atomic_private.h>
+ #include <linux64/linux64.h>
+ 
+-#define L64_FRAME_MAX   (ETHER_MAX_LEN + 64)
++#define L64_FRAME_MAX   (9000 + ETHER_HDR_LEN + 64)
+ #define L64_ENXIO       6       /* Linux's ENXIO: the host has no such device */
+ #define L64_ENODEV      19      /* Linux's ENODEV: the host has no such source */
+ #define L64_EINVAL      22      /* Linux's EINVAL */
+@@ -50,6 +50,20 @@
+ 	return q.result > 0 ? (long)length : 0;
+ }
+ 
++/* Multiple packed frames ([u32 len, bytes...] 4-byte aligned) to the host: frames sent, or negative errno. */
++long linux64_net_send_batch(const void *buffer, unsigned long size);
++long
++linux64_net_send_batch(const void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = (void *)(uintptr_t)buffer, .len = size, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0 || !buffer || size == 0) {
++		return -L64_EINVAL;
++	}
++	linux64_call(LINUX64_CALL_NET_SEND_BATCH, &q);
++	return (long)q.result;
++}
++
+ /* The next frame from the host into buffer: its length, 0 when none waits. */
+ long linux64_net_recv(void *buffer, unsigned long size);
+ long
+@@ -61,6 +75,20 @@
+ 		return 0;
+ 	}
+ 	linux64_call(LINUX64_CALL_NET_RECV, &q);
++	return q.result > 0 ? q.result : 0;
++}
++
++/* Multiple packed frames ([u32 len, bytes...] 4-byte aligned): total bytes written, or 0 when none wait. */
++long linux64_net_recv_batch(void *buffer, unsigned long size);
++long
++linux64_net_recv_batch(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_NET_RECV_BATCH, &q);
+ 	return q.result > 0 ? q.result : 0;
+ }
+ 
+@@ -132,6 +160,67 @@
+ 		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
+ 	}
+ 	return (long)result;
++}
++
++/* Discard [offset, offset + length) on the system disk (host punch-hole): 0, or a negative errno. */
++long linux64_disk_discard(unsigned long offset, unsigned long length);
++long
++linux64_disk_discard(unsigned long offset, unsigned long length)
++{
++	struct linux64_rw_req q = { .write = 0, .off = offset, .len = length, .buf = NULL, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_DISCARD, &q);
++	return (long)q.result;
++}
++
++/* Async zero-copy scatter-gather disk I/O submission: 0 when queued, or negative Linux errno. */
++long linux64_disk_submit(uint64_t tag, int write, uint64_t offset,
++    const struct linux64_disk_seg *segs, uint32_t nsegs);
++long
++linux64_disk_submit(uint64_t tag, int write, uint64_t offset,
++    const struct linux64_disk_seg *segs, uint32_t nsegs)
++{
++	struct linux64_disk_submit_req q = {
++		.tag = tag, .write = (uint64_t)write, .off = offset,
++		.nsegs = nsegs, .reserved = 0, .segs = segs, .result = -95,
++	};
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_DISK_SUBMIT, &q);
++	return (long)q.result;
++}
++
++/* Drain completed async disk I/O entries: count returned, or 0 when none wait. */
++long linux64_disk_poll(struct linux64_disk_cqe *cqes, uint32_t max);
++long
++linux64_disk_poll(struct linux64_disk_cqe *cqes, uint32_t max)
++{
++	struct linux64_disk_poll_req q = { .cqes = cqes, .max = max, .count = 0, .result = 0 };
++
++	if (linux64_hook == 0 || !cqes || !max) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_DISK_POLL, &q);
++	return q.result > 0 ? (long)q.result : 0;
++}
++
++/* Persistent host NVRAM file: op 0 read, 1 write, 2 sync/probe. */
++long linux64_nvram_rw(int op, void *buffer, unsigned long length, unsigned long offset);
++long
++linux64_nvram_rw(int op, void *buffer, unsigned long length, unsigned long offset)
++{
++	struct linux64_rw_req q = { .write = (uint64_t)op, .off = offset, .len = length, .buf = buffer, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_NVRAM_RW, &q);
++	return (long)q.result;
+ }
+ 
+ /*

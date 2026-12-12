@@ -433,6 +433,7 @@ static int frame_ok(const unsigned char *f, long len, unsigned int seq)
 	return 1;
 }
 
+#define NET_MAX (9000 + 14 + 4)	/* xnu0's largest MTU, an Ethernet header and a VLAN tag */
 struct link { long pending0, good, wrong, other, errs, empty, pending1, sent, short_r, long_r, min_r, max_r; };
 
 static long net_fn(void *p)
@@ -462,11 +463,11 @@ static long net_fn(void *p)
 		if (fki_net_send(fbuf, lens[i % 4]) == lens[i % 4])
 			s->sent++;
 	}
-	frame_fill(fbuf, TEST_PROTO + 1, 0, 1519);
+	frame_fill(fbuf, TEST_PROTO + 1, 0, NET_MAX + 1);
 	s->short_r = fki_net_send(fbuf, 13);
-	s->long_r = fki_net_send(fbuf, 1519);
+	s->long_r = fki_net_send(fbuf, NET_MAX + 1);
 	s->min_r = fki_net_send(fbuf, 14);
-	s->max_r = fki_net_send(fbuf, 1518);
+	s->max_r = fki_net_send(fbuf, NET_MAX);
 	return 0;
 }
 
@@ -480,8 +481,8 @@ static void t_net(void)
 	CHECK(s.pending0 == s.good + s.wrong + s.errs + s.other, "fki_net_pending() before them = %ld", s.pending0);
 	CHECK(!s.empty && !s.pending1, "with none left: fki_net_recv() = %ld, fki_net_pending() = %ld", s.empty, s.pending1);
 	CHECK(s.sent == send, "fki_net_send() took %ld of %lu frames (60 to 1514 bytes)", s.sent, send);
-	CHECK(s.short_r < 0 && s.long_r < 0 && s.min_r == 14 && s.max_r == 1518,
-	      "fki_net_send() of 13, 14, 1518 and 1519 bytes = %ld, %ld, %ld, %ld", s.short_r, s.min_r, s.max_r, s.long_r);
+	CHECK(s.short_r < 0 && s.long_r < 0 && s.min_r == 14 && s.max_r == NET_MAX,
+	      "fki_net_send() of 13, 14, %d and %d bytes = %ld, %ld, %ld, %ld", NET_MAX, NET_MAX + 1, s.short_r, s.min_r, s.max_r, s.long_r);
 }
 
 static struct net_device *xnu0;
@@ -525,6 +526,7 @@ static void t_netwake(void)
 		CHECK(0, "fki_bind_cpu(0) = %d", err);
 		goto out;
 	}
+	fki_events();	/* (what was pending before: not this frame's) */
 	th = fki_thread_start(xmit_fn, NULL, ncpu - 1, "ifacetest-xmit");
 	in_foreign(idle_fn, &i, NULL);
 	fki_thread_stop(th);
@@ -1024,7 +1026,7 @@ static int __init ifacetest_init(void)
 {
 	int i;
 
-	fbuf = kmalloc(2048, GFP_KERNEL);
+	fbuf = kmalloc(NET_MAX + 1, GFP_KERNEL);
 	stack_mem = vzalloc(4 * THREAD_SIZE);
 	if (!fbuf || !stack_mem) {
 		kfree(fbuf); vfree(stack_mem);

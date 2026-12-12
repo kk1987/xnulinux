@@ -111,12 +111,12 @@ for t in $all; do
     mod net pending=8 send=12
     wait "$peer" || fail; peer=
     grep -v '^listening$' "$W/peer.out" | sed 's/^/  Linux: /';;
-  netq)		# more frames than the link's queue holds (1024)
+  netq)		# more frames than the link's queue holds (4096)
     cur=none; load; up
-    $S "$W/netpeer" xnu0 send 1100 | sed 's/^/  Linux: /'
-    mod net pending=1024 send=0
+    $S "$W/netpeer" xnu0 send 4172 | sed 's/^/  Linux: /'
+    mod net pending=4096 send=0
     d=$(cat /sys/class/net/xnu0/statistics/tx_dropped); p=$(cat /sys/class/net/xnu0/statistics/tx_packets)
-    [ "$d" = 76 ] && [ "$p" = 1024 ]; line $? "xnu0's counters after 1100 frames nobody took: $p sent, $d dropped (the queue holds 1024)";;
+    [ "$d" = 76 ] && [ "$p" = 4096 ]; line $? "xnu0's counters after 4172 frames nobody took: $p sent, $d dropped (the queue holds 4096)";;
   netwake)
     load; up; mod netwake;;
   chan)		# byte channel 1: a Linux process on its device, the module at the foreign kernel's end
