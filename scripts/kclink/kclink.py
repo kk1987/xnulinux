@@ -23,6 +23,7 @@ directory kclink runs in), start, stop, libraries, personalities, plist (more In
 kernel or kept kext uses, first fit. Its symbols, as linked, are written to OUTPUT with suffix .natives.json."""
 import argparse
 import base64
+import bisect
 import json
 import os
 import plistlib
@@ -243,6 +244,8 @@ def main():
                 kexports[n] = ksyms[n] = v
             else:
                 ksyms.setdefault(n, v)
+    old_addrs = sorted(old_ksyms)
+    new_addrs = sorted(set(ksyms.values()))
 
     def in_old_kernel(va):
         return any(s.contains(va) for s in old_kernel.segments if s.name != '__LINKEDIT')
@@ -269,7 +272,7 @@ def main():
             fail(f'--rebind {r}: no {sym} in the kernel')
         rebinds[int(a, 0) - old_hdr] = ksyms[sym]
     old_fixups = kc_read_fixups(bbuf, old_hdr, None)
-    unbound, n_kept, to_kernel = {}, 0, 0
+    unbound, n_kept, to_kernel, into = {}, 0, 0, 0
     for loc, f in old_fixups.items():
         owner = kept_owner(old_hdr + loc)
         if owner is None:
@@ -282,22 +285,28 @@ def main():
             fixups[loc] = Fixup(u64(f.target + slide), f.key, f.div, f.addr_div)
             continue
         if in_old_kernel(f.target):
-            names = old_ksyms.get(f.target, [])
-            addend = 0
-            if not names and f.key is None:
-                # Obfuscated kexts (e.g. FairPlayIOKit) carry small addends on kernel data symbols.
-                for off in (4, 8):
-                    if (f.target - off) in old_ksyms:
-                        names = old_ksyms[f.target - off]
-                        addend = off
-                        break
+            names, addend = old_ksyms.get(f.target, []), 0
+            if not names:
+                # A pointer into a symbol rather than at it (FairPlayIOKit has kernel_map+4 and ipc_kernel_map+4):
+                # the symbol below it, the same distance into the new kernel's copy, if that copy is that long
+                i = bisect.bisect_right(old_addrs, f.target) - 1
+                if i >= 0 and in_old_kernel(old_addrs[i]):
+                    names, addend = old_ksyms[old_addrs[i]], f.target - old_addrs[i]
             new = next((kexports[n] for n in names if n in kexports), None)
             if new is None:
                 new = next((ksyms[n] for n in names if n in ksyms), None)
+            if new is not None and addend:
+                j = bisect.bisect_right(new_addrs, new)
+                if j < len(new_addrs) and new + addend >= new_addrs[j]:
+                    new = None	# past the symbol's end in the new kernel: not the same object
             if new is None:
-                unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"} ({f.target:#x})')
+                unbound.setdefault(owner, set()).add(
+                    f'{names[0] if names else "?"}{f"+{addend:#x}" if addend else ""} ({f.target:#x})')
                 continue
             to_kernel += 1
+            if addend:
+                into += 1
+                print(f'{owner}: {names[0]}+{addend:#x}')
             fixups[loc] = Fixup(new + addend, f.key, f.div, f.addr_div)
             continue
         unbound.setdefault(owner, set()).add(f'{f.target:#x}, in no kept kext')
@@ -308,7 +317,8 @@ def main():
             print(f'{owner}: pointers to nothing in the output: {", ".join(sorted(what)[:12])}'
                   f'{" ..." if len(what) > 12 else ""}', file=sys.stderr)
         fail('kept kexts point at what is not kept')
-    print(f'kept kexts: {n_kept} chained pointers ({to_kernel} into the kernel, by symbol)')
+    print(f'kept kexts: {n_kept} chained pointers ({to_kernel} into the kernel, by symbol'
+          f'{f"; {into} into a symbol, at an offset" if into else ""})')
 
     # native kexts: laid out, placed, then linked against the kernel, the kept kexts and each other
     specs = []
