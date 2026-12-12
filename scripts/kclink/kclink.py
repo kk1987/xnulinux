@@ -283,6 +283,14 @@ def main():
             continue
         if in_old_kernel(f.target):
             names = old_ksyms.get(f.target, [])
+            addend = 0
+            if not names and f.key is None:
+                # Obfuscated kexts (e.g. FairPlayIOKit) carry small addends on kernel data symbols.
+                for off in (4, 8):
+                    if (f.target - off) in old_ksyms:
+                        names = old_ksyms[f.target - off]
+                        addend = off
+                        break
             new = next((kexports[n] for n in names if n in kexports), None)
             if new is None:
                 new = next((ksyms[n] for n in names if n in ksyms), None)
@@ -290,7 +298,7 @@ def main():
                 unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"} ({f.target:#x})')
                 continue
             to_kernel += 1
-            fixups[loc] = Fixup(new, f.key, f.div, f.addr_div)
+            fixups[loc] = Fixup(new + addend, f.key, f.div, f.addr_div)
             continue
         unbound.setdefault(owner, set()).add(f'{f.target:#x}, in no kept kext')
     if rebinds:
