@@ -1010,15 +1010,30 @@ int main(int argc, char **argv)
 			fb_path = "/dev/xnu-fb";
 			is_dev_fb = 1;
 		} else {
-			fb_path = fallback_fb;
+			int wfd = open("/dev/xnu-fb", O_RDONLY | O_CLOEXEC);
+			if (wfd >= 0) {
+				/* fki.ko is loaded, guest hasn't exported the framebuffer yet: wait via poll() */
+				fb_fd = wfd;
+				fb_path = "/dev/xnu-fb";
+				is_dev_fb = 1;
+			} else {
+				fb_path = fallback_fb;
+			}
 		}
 	} else {
 		struct stat st;
 		if (!strcmp(fb_path, "/dev/xnu-fb") || !(stat(fb_path, &st) == 0 && S_ISREG(st.st_mode))) {
-			if (probe_dev_fb(fb_path, &fb_fd, &fb_info) == 0)
+			if (probe_dev_fb(fb_path, &fb_fd, &fb_info) == 0) {
 				is_dev_fb = 1;
-			else if (!strcmp(fb_path, "/dev/xnu-fb"))
-				fb_path = fallback_fb;
+			} else if (!strcmp(fb_path, "/dev/xnu-fb")) {
+				int wfd = open("/dev/xnu-fb", O_RDONLY | O_CLOEXEC);
+				if (wfd >= 0) {
+					fb_fd = wfd;
+					is_dev_fb = 1;
+				} else {
+					fb_path = fallback_fb;
+				}
+			}
 		}
 	}
 
@@ -1029,10 +1044,12 @@ int main(int argc, char **argv)
 			height = (int)fb_info.height;
 		fb_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 		fb_map_bytes = (size_t)fb_info.size;
-		fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
-		if (fb_map == MAP_FAILED) {
-			fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
-			fb_map = NULL;
+		if (fb_map_bytes > 0) {
+			fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
+			if (fb_map == MAP_FAILED) {
+				fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
+				fb_map = NULL;
+			}
 		}
 	} else {
 		fb_stride = (uint32_t)width * 4u;
