@@ -1,11 +1,16 @@
 # xnu-audio: the hosted macOS's sound on the Linux host
 
-The hosted system gets one output device, "xnulinux Speakers" (stereo, 48 kHz, volume and mute), and what it plays
-comes out of the Linux host's PipeWire:
+The hosted system gets two CoreAudio devices (both stereo, 48 kHz float32, with independent volume and mute controls),
+bridged to the Linux host's PipeWire over a single UDP socket:
+
+- **"xnulinux Speakers"** (default output): playback sent from macOS to the host's default PipeWire sink.
+- **"xnulinux Microphone"** (default input): on-demand capture from the host's default PipeWire source; the host's
+  PipeWire capture stream starts `PW_STREAM_FLAG_INACTIVE` and only activates while a macOS app is actively recording.
 
 ```
-applications → coreaudiod → XnuAudio.driver (a HAL plug-in) → UDP over the hosted Ethernet link
-  → 192.168.77.1:47130 → xnu-audio-sink (a user service on the host) → PipeWire
+Playback:  apps → coreaudiod → XnuAudio.driver → XAU1 UDP → 192.168.77.1:47130 → xnu-audio-sink → PipeWire sink
+Capture:   PipeWire source → xnu-audio-sink → XAM1 UDP (on XAC1 start/keepalive) → XnuAudio.driver → coreaudiod → apps
+Telemetry: xnu-audio-sink (pw_stream_get_time_n) → XAL1 UDP → XnuAudio.driver (dynamic kAudioDevicePropertyLatency)
 ```
 
 | File | What it is |
@@ -13,7 +18,7 @@ applications → coreaudiod → XnuAudio.driver (a HAL plug-in) → UDP over the
 | `XnuAudio.c`, `Info.plist` | the AudioServerPlugIn, arm64e (coreaudiod's driver service loads no other slice) |
 | `xnu-btaudio-stub.c`, `org.xnulinux.btaudio-stub.plist` | holds `com.apple.BTAudioHALPlugin.xpc` (below) |
 | `build-darwin.sh` | builds both into `dist/` (on macOS) |
-| `xnu-audio-sink.c`, `xnu-audio-sink.service` | the host side: a PipeWire playback stream, as a systemd user unit |
+| `xnu-audio-sink.c`, `xnu-audio-sink.service` | the host side: PipeWire playback + on-demand capture + latency telemetry, as a systemd user unit |
 
 ## Install
 
@@ -47,9 +52,19 @@ a line for each second with a stall, a lost datagram, an underrun or a drop (`jo
   bandwidth and within 500 ppm: at `SPA_DLL_BW_MAX` the queue's few milliseconds of jitter came out as pitch swings of
   0.2 to 0.5 %. A stall of the graph that piles up more than 15 ms over the target is dropped back to it at once, so
   the sound stays where the device's reported latency (50 ms) says it is.
-- **Realtime.** The sink's process callback runs in PipeWire's data thread, which needs realtime scheduling (rtkit)
-  to keep its deadline while the hosted system keeps the CPUs busy: on a host without rtkit, both PipeWire's own data
+- **Realtime.** The sink's process callbacks run in PipeWire's data thread, which needs realtime scheduling (rtkit)
+  to keep their deadline while the hosted system keeps the CPUs busy: on a host without rtkit, both PipeWire's own data
   thread and the sink's ran `SCHED_OTHER`, and every stall of 19 to 24 ms between cycles was a click.
+- **Real-time A/V sync latency calibration.** The sink reads live PipeWire + hardware delay via `pw_stream_get_time_n()`
+  on both playback and capture streams, adds the EMA-smoothed ring queue depth, and sends `XAL1` telemetry packets back to
+  `XnuAudio.driver` on stream activation and at 1 Hz. The plug-in snaps immediately on the first measurement and then
+  updates `kAudioDevicePropertyLatency` with a 5 ms (240-frame) hysteresis deadband, firing `PropertiesChanged` so
+  AVFoundation, Safari and QuickTime stay in sync across internal speakers, wired headphones and Bluetooth outputs.
+- **On-demand microphone capture.** The host creates a second PipeWire input stream (`macOS (xnulinux) Mic`) with
+  `PW_STREAM_FLAG_INACTIVE` so no microphone indicator or DSP wakeup occurs when idle. When a macOS client starts input
+  IO, `XnuAudio.driver` sends `XAC1` start/keepalive datagrams (every 500 ms) and receives 5 ms (240-frame) `XAM1` s16le
+  datagrams into a bounded-latency SPSC ring (20 ms target, 50 ms cap). Stopping input IO sends `XAC1` stop immediately
+  (with a 2.5 s timeout fallback if the guest crashes).
 
 ## coreaudiod and Bluetooth
 
@@ -72,7 +87,7 @@ and with Safari, had no click; the pitch stayed within about 520 ppm.
 
 ## Limits
 
-- Output only, 48 kHz only (other rates are converted by coreaudiod), 16-bit on the link.
+- 48 kHz only (other rates are converted by coreaudiod), 16-bit on the link.
 - The link is the hosted Ethernet's; the sink trusts any datagram that reaches its address and port.
 - If the sink is killed as soon as it gets realtime priority: libpipewire-module-rt asks the desktop portal through
   the session bus, and a portal that answers `RTTimeUSecMax` 0 sets `RLIMIT_RTTIME` to 0. A drop-in with
