@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,16 +38,18 @@ struct xnu_hostcall_foreign { uint64_t ranges, count; };
 #define MAX_CLIENTS 256
 #define MAX_MAPS 65536
 #define MAX_FENCES 65536
+#define WORKER_THREADS 8
 
 static const char *node = "/dev/dri/renderD128";
 static int hc = -1;
 int verbose;
 static int virgl;
+static pthread_mutex_t drm_lock = PTHREAD_MUTEX_INITIALIZER;
 static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free) */
 static struct map { int client; void *va; size_t len; } maps[MAX_MAPS];
 static struct fence { int client; int fd; } fences[MAX_FENCES];	/* fd + 1 */
+static uint8_t *msg __attribute__((unused)), *rep __attribute__((unused));	/* kept for test/virgl.c which includes xnudrmd.c directly */
 
-static uint8_t *msg, *rep;
 #define PAYLOAD(m) ((m) + 8 + sizeof(struct xnudrm_hdr))
 
 static int client_fd(uint32_t c) { return c && c < MAX_CLIENTS && clients[c] ? clients[c] - 1 : -1; }
@@ -124,10 +127,12 @@ static int do_ioctl(int fd, uint32_t client, uint32_t nr, uint8_t *p, uint32_t p
 		unptr_field(p, &a->bo_handles);
 		if (r == 0 && (a->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT)) {
 			int i;
+			pthread_mutex_lock(&drm_lock);
 			for (i = 1; i < MAX_FENCES && fences[i].fd; i++) ;
-			if (i == MAX_FENCES) { close(a->fence_fd); a->fence_fd = -1; return -EMFILE; }
+			if (i == MAX_FENCES) { pthread_mutex_unlock(&drm_lock); close(a->fence_fd); a->fence_fd = -1; return -EMFILE; }
 			fences[i].fd = a->fence_fd + 1;
 			fences[i].client = client;
+			pthread_mutex_unlock(&drm_lock);
 			a->fence_fd = i;	/* the fence's id */
 		}
 		break;
@@ -195,13 +200,15 @@ static int do_map(int fd, uint32_t client, struct xnudrm_hdr *h, uint8_t *out, u
 	void *va;
 
 	if (!len) return -EINVAL;
-	for (id = 1; id < MAX_MAPS && maps[id].va; id++) ;
-	if (id == MAX_MAPS) return -ENOMEM;
 	if (ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &m)) return -errno;
 	va = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
 	if (va == MAP_FAILED) return -errno;
 	if ((r = xnudrmd_ranges(va, len, rg, &nr))) { munmap(va, len); return r; }
+	pthread_mutex_lock(&drm_lock);
+	for (id = 1; id < MAX_MAPS && maps[id].va; id++) ;
+	if (id == MAX_MAPS) { pthread_mutex_unlock(&drm_lock); munmap(va, len); return -ENOMEM; }
 	maps[id] = (struct map){ client, va, len };
+	pthread_mutex_unlock(&drm_lock);
 	h->arg0 = id;
 	*outlen = nr * sizeof(*rg);
 	if (verbose) fprintf(stderr, "map %d: handle %u, %zu bytes, %u ranges, first pa %#llx\n", id, m.handle, len, nr, (unsigned long long)rg[0].pa);
@@ -239,23 +246,29 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 		goto out;
 	}
 #endif
+	pthread_mutex_lock(&drm_lock);
 	fd = client_fd(h->client);
+	pthread_mutex_unlock(&drm_lock);
 	switch (h->op) {
 	case XNUDRM_OPEN: {
 		int c, f;
 		if (h->arg0 != XNUDRM_VERSION) { st = -EPROTO; break; }
-		for (c = 1; c < MAX_CLIENTS && clients[c]; c++) ;
-		if (c == MAX_CLIENTS) { st = -EMFILE; break; }
 		f = open(node, O_RDWR | O_CLOEXEC);
 		if (f < 0) { st = -errno; break; }
+		pthread_mutex_lock(&drm_lock);
+		for (c = 1; c < MAX_CLIENTS && clients[c]; c++) ;
+		if (c == MAX_CLIENTS) { pthread_mutex_unlock(&drm_lock); close(f); st = -EMFILE; break; }
 		clients[c] = f + 1;
+		pthread_mutex_unlock(&drm_lock);
 		rh->client = c;
 		if (verbose) fprintf(stderr, "open: client %d\n", c);
 		break;
 	}
 	case XNUDRM_CLOSE:
-		if (fd < 0) { st = -EBADF; break; }
+		pthread_mutex_lock(&drm_lock);
+		if (client_fd(h->client) < 0) { pthread_mutex_unlock(&drm_lock); st = -EBADF; break; }
 		drop_client(h->client);
+		pthread_mutex_unlock(&drm_lock);
 		if (verbose) fprintf(stderr, "close: client %u\n", h->client);
 		break;
 	case XNUDRM_IOCTL:
@@ -269,17 +282,41 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 		if (fd < 0) { st = -EBADF; break; }
 		st = do_map(fd, h->client, rh, rpayload, &rlen);
 		break;
-	case XNUDRM_UNMAP:
-		if (h->arg0 == 0 || h->arg0 >= MAX_MAPS || !maps[h->arg0].va || maps[h->arg0].client != (int)h->client) { st = -EINVAL; break; }
-		munmap(maps[h->arg0].va, maps[h->arg0].len);
+	case XNUDRM_UNMAP: {
+		void *va = NULL;
+		size_t len = 0;
+		pthread_mutex_lock(&drm_lock);
+		if (h->arg0 == 0 || h->arg0 >= MAX_MAPS || !maps[h->arg0].va || maps[h->arg0].client != (int)h->client) {
+			pthread_mutex_unlock(&drm_lock);
+			st = -EINVAL;
+			break;
+		}
+		va = maps[h->arg0].va;
+		len = maps[h->arg0].len;
 		maps[h->arg0].va = NULL;
+		pthread_mutex_unlock(&drm_lock);
+		munmap(va, len);
 		break;
+	}
 	case XNUDRM_FENCE_WAIT:
 	case XNUDRM_FENCE_CLOSE: {
+		int ffd = -1;
+		pthread_mutex_lock(&drm_lock);
 		struct fence *f = h->arg0 && h->arg0 < MAX_FENCES ? &fences[h->arg0] : NULL;
-		if (!f || !f->fd || f->client != (int)h->client) { st = -EINVAL; break; }
-		if (h->op == XNUDRM_FENCE_CLOSE) { close(f->fd - 1); f->fd = 0; break; }
-		struct pollfd p = { .fd = f->fd - 1, .events = POLLIN };
+		if (!f || !f->fd || f->client != (int)h->client) {
+			pthread_mutex_unlock(&drm_lock);
+			st = -EINVAL;
+			break;
+		}
+		ffd = f->fd - 1;
+		if (h->op == XNUDRM_FENCE_CLOSE) {
+			f->fd = 0;
+			pthread_mutex_unlock(&drm_lock);
+			close(ffd);
+			break;
+		}
+		pthread_mutex_unlock(&drm_lock);
+		struct pollfd p = { .fd = ffd, .events = POLLIN };
 		int ms = h->arg1 ? (int)((h->arg1 + 999999) / 1000000) : 0;
 		int r = poll(&p, 1, ms > 50 ? 50 : ms);	/* never hold the hosted CPU in a host call longer than 50 ms */
 		st = r < 0 ? -errno : r == 0 ? -XNUDRM_ETIME : 0;
@@ -294,6 +331,39 @@ out:
 #endif
 	rh->payload_len = st == 0 || h->op == XNUDRM_IOCTL ? rlen : 0;
 	*outlen = 8 + sizeof(*rh) + rh->payload_len;
+}
+
+static void *worker_main(void *unused)
+{
+	(void)unused;
+	size_t bsz = 8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr);
+	uint8_t *msg = malloc(bsz);
+	uint8_t *rep = malloc(bsz);
+	if (!msg || !rep) {
+		perror("malloc");
+		exit(1);
+	}
+	for (;;) {
+		ssize_t n = read(hc, msg, bsz);
+		size_t rn;
+		if (n < 0) {
+			if (errno == EINTR || errno == EAGAIN) continue;
+			perror("read");
+			exit(1);
+		}
+		struct timespec t0, t1;
+		if (verbose) clock_gettime(CLOCK_MONOTONIC, &t0);
+		serve(msg, (size_t)n, rep, &rn);
+		if (verbose) {	/* the hosted CPU that made the call waits this long */
+			const struct xnudrm_hdr *h = (const void *)(msg + 8);
+			long ms;
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+			if (ms >= 20 && h->op != XNUDRM_FENCE_WAIT) fprintf(stderr, "slow: op %u arg0 %#llx of client %u took %ld ms\n", h->op, (unsigned long long)h->arg0, h->client, ms);
+		}
+		if (write(hc, rep, rn) < 0 && errno != ESTALE) perror("write");
+	}
+	return NULL;
 }
 
 int main(int argc, char **argv)
@@ -318,28 +388,14 @@ int main(int argc, char **argv)
 #endif
 	hc = open("/dev/xnu-hostcall", O_RDWR | O_CLOEXEC);
 	if (hc < 0) { perror("/dev/xnu-hostcall"); return 1; }
-	msg = malloc(8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
-	rep = malloc(8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
-	if (!msg || !rep) return 1;
-	fprintf(stderr, "xnudrmd: serving %s\n", virgl ? "virglrenderer (Venus)" : node);
-	for (;;) {
-		ssize_t n = read(hc, msg, 8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr));
-		size_t rn;
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN) continue;
-			perror("read");
+	fprintf(stderr, "xnudrmd: serving %s (%d workers)\n", virgl ? "virglrenderer (Venus)" : node, WORKER_THREADS);
+	pthread_t tid[WORKER_THREADS - 1];
+	for (int i = 0; i < WORKER_THREADS - 1; i++) {
+		if (pthread_create(&tid[i], NULL, worker_main, NULL)) {
+			perror("pthread_create");
 			return 1;
 		}
-		struct timespec t0, t1;
-		if (verbose) clock_gettime(CLOCK_MONOTONIC, &t0);
-		serve(msg, (size_t)n, rep, &rn);
-		if (verbose) {	/* the hosted CPU that made the call waits this long */
-			const struct xnudrm_hdr *h = (const void *)(msg + 8);
-			long ms;
-			clock_gettime(CLOCK_MONOTONIC, &t1);
-			ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-			if (ms >= 20 && h->op != XNUDRM_FENCE_WAIT) fprintf(stderr, "slow: op %u arg0 %#llx of client %u took %ld ms\n", h->op, (unsigned long long)h->arg0, h->client, ms);
-		}
-		if (write(hc, rep, rn) < 0 && errno != ESTALE) perror("write");
 	}
+	worker_main(NULL);
+	return 0;
 }

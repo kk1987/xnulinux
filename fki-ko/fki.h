@@ -156,11 +156,13 @@ void fki_yield(void);
 /* The host's wall clock (UTC): seconds and nanoseconds since 1970. */
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
 /*
- * A virtual Ethernet link to Linux (the netdev "xnu0"): send one frame (header included, no FCS); receive the next
- * frame Linux sent (its length, 0 when none waits); how many frames wait.
+ * A virtual Ethernet link to Linux (the netdev "xnu0"): send one frame or a packed batch (header included, no FCS);
+ * receive the next frame or packed batch Linux sent (its length, 0 when none waits); how many frames wait.
  */
 long fki_net_send(const void *frame, unsigned long len);
+long fki_net_send_batch(const void *buf, unsigned long len);
 long fki_net_recv(void *buf, unsigned long len);
+long fki_net_recv_batch(void *buf, unsigned long len);
 long fki_net_pending(void);
 /* Keep the calling task on one CPU (the hosted kernel sees that CPU's MPIDR). */
 int fki_bind_cpu(int cpu);
@@ -211,12 +213,32 @@ fki_u64 fki_phys_peek(fki_u64 pa);
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 /*
+ * Async zero-copy scatter-gather disk I/O directly into Linux linear-map guest DRAM addresses
+ * (workqueue-backed, raises FKI_EVENT_DISK on completion). Call fki_disk_drain() before freeing
+ * guest DRAM or closing the backing file.
+ */
+#define FKI_DISK_MAX_SEGS 32
+struct fki_disk_seg {
+	void *host_va;
+	unsigned long len;
+};
+struct fki_disk_cqe {
+	fki_u64 tag;
+	long result;
+};
+long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+		     const struct fki_disk_seg *segs, unsigned int nsegs);
+unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max);
+void fki_disk_drain(void);
+/*
  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
  * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
  */
 long fki_file_sync(void *file);
+long fki_file_discard(void *file, fki_u64 off, unsigned long len);
 void fki_file_close(void *file);
-/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
+/* Read/write a host file from ordinary Linux context (not inside fki_enter()); bytes moved or -errno. */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
@@ -318,6 +340,7 @@ void fki_shm_withdraw(void);
 #define FKI_EVENT_CHAN(n) (1U << (n))
 #define FKI_EVENT_NET     (1U << 8)
 #define FKI_EVENT_INPUT   (1U << 9)
+#define FKI_EVENT_DISK    (1U << 10)
 unsigned int fki_events(void);
 #ifdef __cplusplus
 }
