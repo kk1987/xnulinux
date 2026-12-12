@@ -2,6 +2,7 @@
 # The Linux end (xnudrmd); the macOS ends are kexts/XnuDrm and darwin/ (libxnudrm, built with Mesa).
 # With libvirglrenderer installed (pkg-config), xnudrmd also serves a render node that is not virtio-gpu.
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
+LDLIBS += -lpthread
 VIRGL ?= $(shell pkg-config --exists virglrenderer && echo 1)
 SRC = xnudrmd.c
 ifeq ($(VIRGL),1)
