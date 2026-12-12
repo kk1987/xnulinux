@@ -1,0 +1,91 @@
+Register a hosted IONVRAMController backed by LINUX64_CALL_NVRAM_RW so
+IODTNVRAM persists CHRP NVRAM changes to the host file across reboots.
+
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -65,6 +65,41 @@
+ #define kNVRAMSystemUsedKey    "SystemUsed"
+ 
+ #define kIONVRAMPrivilege       kIOClientPrivilegeAdministrator
++
++extern "C" unsigned long linux64_hook;
++extern "C" long linux64_nvram_rw(int op, void *buffer, unsigned long length, unsigned long offset);
++
++class Linux64NVRAMController : public IONVRAMController
++{
++	OSDeclareDefaultStructors(Linux64NVRAMController);
++
++public:
++	IOReturn select(uint32_t bank) APPLE_KEXT_OVERRIDE
++	{
++		(void)bank;
++		return kIOReturnSuccess;
++	}
++	IOReturn eraseBank(void) APPLE_KEXT_OVERRIDE
++	{
++		return kIOReturnSuccess;
++	}
++	void sync(void) APPLE_KEXT_OVERRIDE
++	{
++		(void)linux64_nvram_rw(2, nullptr, 0, 0);
++	}
++	IOReturn read(IOByteCount offset, UInt8 *buffer, IOByteCount length) APPLE_KEXT_OVERRIDE
++	{
++		long r = linux64_nvram_rw(0, buffer, (unsigned long)length, (unsigned long)offset);
++		return r == (long)length ? kIOReturnSuccess : kIOReturnIOError;
++	}
++	IOReturn write(IOByteCount offset, UInt8 *buffer, IOByteCount length) APPLE_KEXT_OVERRIDE
++	{
++		long r = linux64_nvram_rw(1, buffer, (unsigned long)length, (unsigned long)offset);
++		return r == (long)length ? kIOReturnSuccess : kIOReturnIOError;
++	}
++};
++
++OSDefineMetaClassAndStructors(Linux64NVRAMController, IONVRAMController)
+ 
+ #define MIN_SYNC_NOW_INTERVAL 15*60 /* Minimum 15 Minutes interval mandated */
+ 
+@@ -1618,6 +1653,14 @@
+ 
+ 	_lastDeviceSync = 0;
+ 	_freshInterval = true;
++
++	/* LINUX64 (xnulinux): persist CHRP NVRAM changes to the host file when backed by nvram= */
++	if (linux64_hook != 0 && linux64_nvram_rw(2, nullptr, 0, 0) == 0) {
++		Linux64NVRAMController *ctrl = new Linux64NVRAMController;
++		if (ctrl && ctrl->init()) {
++			registerNVRAMController(ctrl);
++		}
++	}
+ }
+ 
+ void
+@@ -1639,6 +1682,11 @@
+ 	UInt64       delta_ns;
+ 	SInt32       delta_secs;
+ 
++	/* LINUX64 (xnulinux): host backing file has no NOR flash wear; flush NVRAM immediately. */
++	if (linux64_hook != 0) {
++		return true;
++	}
++
+ 	// delta interval went by
+ 	clock_get_uptime(&delta);
+ 
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1810,6 +1810,11 @@
+ {
+ 	IOService *         nub;
+ 
++	/* LINUX64 (xnulinux): publishNVRAM() already replaced /options with IODTNVRAM; do not clobber it. */
++	if (OSDynamicCast(IODTNVRAM, from) != nullptr) {
++		return nullptr;
++	}
++
+ 	nub = new IOPlatformDevice;
+ 	if (nub) {
+ 		if (!nub->init( from, gIODTPlane )) {
