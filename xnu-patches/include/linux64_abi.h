@@ -59,6 +59,8 @@ enum linux64_call {
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
+	LINUX64_CALL_FB_NOTIFY      = 836,	/* XnuDisplay finished writing a frame into the boot framebuffer */
+	LINUX64_CALL_FB_CURSOR      = 826,	/* a1 = struct linux64_cursor_req: update host cursor image/visibility */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -240,6 +242,15 @@ struct linux64_shm_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+#define LINUX64_EVENT_NET     (1U << 8)
+#define LINUX64_EVENT_INPUT   (1U << 9)
+
+struct linux64_cursor_req {
+	__UINT32_TYPE__ width, height;
+	__INT32_TYPE__ hot_x, hot_y;
+	__UINT32_TYPE__ visible, has_pixels;
+	const void *pixels;
+};
 
 struct linux64_assert_info {
 	const char *file;

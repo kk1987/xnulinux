@@ -1,0 +1,110 @@
+Add host framebuffer notify/cursor calls and generic host event handlers.
+
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -148,6 +148,27 @@
+ 	return q.result;
+ }
+ 
++/* Notify the host that XnuDisplay has finished writing a frame to the boot framebuffer. */
++void linux64_fb_notify(void);
++void
++linux64_fb_notify(void)
++{
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_FB_NOTIFY, NULL);
++	}
++}
++
++/* Push cursor image/visibility to the host's /dev/xnu-fb device. */
++void linux64_fb_cursor(uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y, uint32_t visible, const void *pixels);
++void
++linux64_fb_cursor(uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y, uint32_t visible, const void *pixels)
++{
++	struct linux64_cursor_req q = { width, height, hot_x, hot_y, visible, pixels != NULL ? 1u : 0u, pixels };
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_FB_CURSOR, &q);
++	}
++}
++
+ /*
+  * Byte channels (linux64/linux64_abi.h): a stream of bytes each way to the process that has the channel's device open on
+  * the host. No call here waits. What its user may be waiting for (bytes to read after there were none, room to write
+@@ -166,6 +187,14 @@
+ 	void *arg;
+ } linux64_chans[LINUX64_CHANNELS];
+ 
++/* Generic host event callbacks (e.g. LINUX64_EVENT_NET = bit 8, LINUX64_EVENT_INPUT = bit 9). */
++#define L64_MAX_EVENTS 16
++static struct linux64_ev_slot {
++	thread_call_t call;
++	linux64_chan_handler_t handler;
++	void *arg;
++} linux64_ev_slots[L64_MAX_EVENTS];
++
+ static long
+ linux64_chan_op(struct linux64_chan_req *q)
+ {
+@@ -192,6 +221,22 @@
+ 	}
+ }
+ 
++static void
++linux64_ev_dispatch(thread_call_param_t param0, __unused thread_call_param_t param1)
++{
++	struct linux64_ev_slot *s = param0;
++	linux64_chan_handler_t handler;
++	void *arg;
++
++	lck_mtx_lock(&linux64_chan_mtx);
++	handler = s->handler;
++	arg = s->arg;
++	lck_mtx_unlock(&linux64_chan_mtx);
++	if (handler != NULL) {
++		handler(arg);
++	}
++}
++
+ /*
+  * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to its
+  * thread call. One that is pending or running already runs once more, not once for every event. (Any CPU: the exchange.)
+@@ -208,6 +253,38 @@
+ 			(void)thread_call_enter(call);
+ 		}
+ 	}
++	for (unsigned int bit = LINUX64_CHANNELS; bit < L64_MAX_EVENTS; bit++) {
++		if ((events & (1U << bit)) != 0) {
++			thread_call_t call = os_atomic_load(&linux64_ev_slots[bit].call, acquire);
++			if (call != NULL) {
++				(void)thread_call_enter(call);
++			}
++		}
++	}
++}
++
++/* Register a callback for a non-channel host event bit (LINUX64_EVENT_NET, LINUX64_EVENT_INPUT). */
++int linux64_event_register(unsigned int event_mask, linux64_chan_handler_t handler, void *arg);
++int
++linux64_event_register(unsigned int event_mask, linux64_chan_handler_t handler, void *arg)
++{
++	unsigned int bit = 0;
++	while (bit < L64_MAX_EVENTS && event_mask != (1U << bit)) {
++		bit++;
++	}
++	if (bit < LINUX64_CHANNELS || bit >= L64_MAX_EVENTS) {
++		return -L64_EINVAL;
++	}
++	struct linux64_ev_slot *s = &linux64_ev_slots[bit];
++	lck_mtx_lock(&linux64_chan_mtx);
++	if (s->call == NULL && handler != NULL) {
++		os_atomic_store(&s->call, thread_call_allocate_with_options(linux64_ev_dispatch, s,
++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE), release);
++	}
++	s->handler = handler;
++	s->arg = arg;
++	lck_mtx_unlock(&linux64_chan_mtx);
++	return 0;
+ }
+ 
+ /*

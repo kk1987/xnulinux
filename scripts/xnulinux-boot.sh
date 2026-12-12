@@ -120,7 +120,7 @@ bash scripts/vm-net-up.sh
 # the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
 # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
 : > "$INPUT_IN"; : > "$FB_DUMP"
-rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
+[ -s "$KEYSTORE" ] || truncate -s 1M "$KEYSTORE"	# persist keystore across boots (create once if missing)
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
 # for up to three minutes.
@@ -226,7 +226,9 @@ NAMES=("serial=$SERIAL" "ecid=$ECID")
 # insmod returns when the run ends: it runs detached, its output in /var/tmp/xnu-insmod.log.
 START=$(date +%s)	# the run's log (--wait) starts here, so a failure while xnu.ko loads is in it
 for try in 1 2 3 4 5 6 7 8 9; do
-  sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+  if [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 0)" = 0 ]; then
+    sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+  fi
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \

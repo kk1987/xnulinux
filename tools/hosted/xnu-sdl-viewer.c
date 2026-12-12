@@ -10,33 +10,53 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-/* /dev/xnu-fb (fki-ko/fki_fb.c): read() gives struct fki_fb_info, mmap the pixels. It has no change counter: seq stays 0. */
+/* /dev/xnu-fb (fki-ko/fki_fb.c): read() gives struct fki_fb_info (32 bytes legacy or 48 bytes with seq/cursor_seq),
+ * poll() sleeps until a new frame or cursor arrives, ioctl(FKI_FB_GET_CURSOR) fetches the guest cursor. */
 struct xnu_fb_info {
 	uint32_t width, height, stride, flags;
-	uint64_t size, seq;
+	uint64_t size, seq, cursor_seq;
 };
 struct fki_fb_info {
 	uint32_t magic, width, height, stride, format, reserved;
 	uint64_t size;
+	uint64_t seq;
+	uint64_t cursor_seq;
 };
 #define FKI_FB_MAGIC 0x62664b46u
+#define FKI_FB_CURSOR_MAX 128
+struct fki_fb_cursor_req {
+	uint32_t width, height;
+	int32_t hot_x, hot_y;
+	uint32_t visible, max_bytes;
+	uint64_t seq;
+	uint64_t pixels_ptr;
+};
+#define FKI_FB_GET_CURSOR _IOWR('F', 1, struct fki_fb_cursor_req)
 
 static int fb_get_info(int fd, struct xnu_fb_info *info)
 {
-	struct fki_fb_info fi;
-	if (pread(fd, &fi, sizeof(fi), 0) != (ssize_t)sizeof(fi) || fi.magic != FKI_FB_MAGIC)
+	struct fki_fb_info fi = {0};
+	ssize_t n = pread(fd, &fi, sizeof(fi), 0);
+	if (n < 32 || fi.magic != FKI_FB_MAGIC)
 		return -1;
-	*info = (struct xnu_fb_info){ fi.width, fi.height, fi.stride, 0, fi.size, 0 };
+	*info = (struct xnu_fb_info){
+		fi.width, fi.height, fi.stride, 0, fi.size,
+		n >= 40 ? fi.seq : 0,
+		n >= 48 ? fi.cursor_seq : 0,
+	};
 	return 0;
 }
 
@@ -61,6 +81,7 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define SDL_MOUSEBUTTONDOWN           0x401u
 #define SDL_MOUSEBUTTONUP             0x402u
 #define SDL_MOUSEWHEEL                0x403u
+#define SDL_USEREVENT                 0x8000u
 
 #define SDL_WINDOWEVENT_EXPOSED       3u
 #define SDL_WINDOWEVENT_RESIZED       5u
@@ -98,6 +119,8 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define REL_Y      1u
 #define REL_HWHEEL 6u
 #define REL_WHEEL  8u
+#define REL_WHEEL_HI_RES  0x0bu
+#define REL_HWHEEL_HI_RES 0x0cu
 #define ABS_X      0u
 #define ABS_Y      1u
 #define BTN_LEFT   0x110u
@@ -105,6 +128,7 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define BTN_MIDDLE 0x112u
 #define BTN_SIDE   0x113u
 #define BTN_EXTRA  0x114u
+#define BTN_TOUCH  0x14au
 
 #define MAX_DIRTY_BANDS        8
 #define DIRTY_BAND_MERGE_GAP   16
@@ -224,11 +248,18 @@ struct sdl_api {
 	void (*RenderPresent)(void *renderer);
 	int (*PollEvent)(union sdl_event *event);
 	int (*WaitEventTimeout)(union sdl_event *event, int timeout);
+	int (*PushEvent)(union sdl_event *event);
 	int (*SetRelativeMouseMode)(int enabled);
 	void (*SetWindowKeyboardGrab)(void *window, int grabbed);
 	void (*SetWindowTitle)(void *window, const char *title);
 	uint32_t (*GetWindowFlags)(void *window);
 	int (*ShowCursor)(int toggle);
+	void *(*CreateRGBSurfaceFrom)(void *pixels, int width, int height, int depth, int pitch,
+				      uint32_t rmask, uint32_t gmask, uint32_t bmask, uint32_t amask);
+	void (*FreeSurface)(void *surface);
+	void *(*CreateColorCursor)(void *surface, int hot_x, int hot_y);
+	void (*SetCursor)(void *cursor);
+	void (*FreeCursor)(void *cursor);
 	void (*EnableScreenSaver)(void);
 	void (*StopTextInput)(void);
 	uint32_t (*GetTicks)(void);
@@ -293,6 +324,12 @@ static int load_sdl(struct sdl_api *s)
 	*(void **)(&s->SetHint) = dlsym(s->lib, "SDL_SetHint");
 	*(void **)(&s->GetRendererOutputSize) = dlsym(s->lib, "SDL_GetRendererOutputSize");
 	*(void **)(&s->WaitEventTimeout) = dlsym(s->lib, "SDL_WaitEventTimeout");
+	*(void **)(&s->PushEvent) = dlsym(s->lib, "SDL_PushEvent");
+	*(void **)(&s->CreateRGBSurfaceFrom) = dlsym(s->lib, "SDL_CreateRGBSurfaceFrom");
+	*(void **)(&s->FreeSurface) = dlsym(s->lib, "SDL_FreeSurface");
+	*(void **)(&s->CreateColorCursor) = dlsym(s->lib, "SDL_CreateColorCursor");
+	*(void **)(&s->SetCursor) = dlsym(s->lib, "SDL_SetCursor");
+	*(void **)(&s->FreeCursor) = dlsym(s->lib, "SDL_FreeCursor");
 	*(void **)(&s->EnableScreenSaver) = dlsym(s->lib, "SDL_EnableScreenSaver");
 	*(void **)(&s->StopTextInput) = dlsym(s->lib, "SDL_StopTextInput");
 	*(void **)(&s->SetWindowKeyboardGrab) = dlsym(s->lib, "SDL_SetWindowKeyboardGrab");
@@ -310,6 +347,12 @@ static int load_sdl(struct sdl_api *s)
 
 static int open_input(const char *path)
 {
+	if (!path || !path[0]) {
+		int fd = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
+		if (fd >= 0)
+			return fd;
+		path = "/var/tmp/xnu-input";
+	}
 	int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
 	if (fd < 0)
 		fprintf(stderr, "warning: cannot open input %s: %s\n", path, strerror(errno));
@@ -321,7 +364,7 @@ static void write_events(int *in_fd, const char *in_path, const struct xnu_ev *e
 	if (!count)
 		return;
 	if (*in_fd < 0) {
-		*in_fd = open(in_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+		*in_fd = open_input(in_path);
 		if (*in_fd < 0)
 			return;
 	}
@@ -397,8 +440,24 @@ struct viewer_input {
 	float scroll_scale;
 	float wheel_acc_x;
 	float wheel_acc_y;
+	int scroll_touch_active;
+	uint64_t last_scroll_ns;
 	uint8_t held_mods; /* bits 0..7: LCTRL, LSHIFT, LALT, LGUI, RCTRL, RSHIFT, RALT, RGUI */
 };
+
+static void end_scroll_gesture_if_idle(struct viewer_input *vi, uint64_t now_ns)
+{
+	if (vi->scroll_touch_active && now_ns - vi->last_scroll_ns >= 80000000ULL) {
+		struct xnu_ev end_ev[2] = {
+			{ EV_KEY, BTN_TOUCH, 0 },
+			{ EV_SYN, SYN_REPORT, 0 },
+		};
+		write_events(&vi->in_fd, vi->in_path, end_ev, 2);
+		vi->scroll_touch_active = 0;
+		vi->wheel_acc_x = 0.0f;
+		vi->wheel_acc_y = 0.0f;
+	}
+}
 
 static uint8_t mod_bit(uint32_t sc)
 {
@@ -532,18 +591,24 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 			fx = -fx;
 			fy = -fy;
 		}
-		vi->wheel_acc_x += fx * vi->scroll_scale;
-		vi->wheel_acc_y += fy * vi->scroll_scale;
+		/* XnuScroll expects Linux hi-res wheel units (3 units/pixel, 120 units = 40 px) bracketed by BTN_TOUCH. */
+		vi->wheel_acc_x += fx * 120.0f * vi->scroll_scale;
+		vi->wheel_acc_y += fy * 120.0f * vi->scroll_scale;
 		int32_t wx = (int32_t)vi->wheel_acc_x;
 		int32_t wy = (int32_t)vi->wheel_acc_y;
 		vi->wheel_acc_x -= (float)wx;
 		vi->wheel_acc_y -= (float)wy;
 		if (!wx && !wy)
 			return;
+		if (!vi->scroll_touch_active) {
+			out[n++] = (struct xnu_ev){ EV_KEY, BTN_TOUCH, 1 };
+			vi->scroll_touch_active = 1;
+		}
+		vi->last_scroll_ns = monotonic_ns();
 		if (wy)
-			out[n++] = (struct xnu_ev){ EV_REL, REL_WHEEL, wy };
+			out[n++] = (struct xnu_ev){ EV_REL, REL_WHEEL_HI_RES, wy };
 		if (wx)
-			out[n++] = (struct xnu_ev){ EV_REL, REL_HWHEEL, wx };
+			out[n++] = (struct xnu_ev){ EV_REL, REL_HWHEEL_HI_RES, wx };
 		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
 		break;
 	}
@@ -762,6 +827,88 @@ static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width
 	return 0;
 }
 
+struct fb_watcher_ctx {
+	int fb_fd;
+	int (*push_event)(union sdl_event *);
+};
+
+static void *fb_watcher_thread(void *arg)
+{
+	struct fb_watcher_ctx *ctx = (struct fb_watcher_ctx *)arg;
+	struct pollfd pfd = { .fd = ctx->fb_fd, .events = POLLIN };
+	while (!g_stop) {
+		int r = poll(&pfd, 1, 250);
+		if (r > 0 && (pfd.revents & POLLIN)) {
+			union sdl_event uev = {0};
+			uev.type = SDL_USEREVENT;
+			ctx->push_event(&uev);
+			/* Wait briefly so the main thread's pread() clears the poll state before we re-poll. */
+			struct timespec ts = { 0, 2000000 }; /* 2 ms */
+			nanosleep(&ts, NULL);
+		}
+	}
+	return NULL;
+}
+
+static void update_guest_cursor(const struct sdl_api *sdl, int fb_fd, void **cur_handle,
+				uint8_t *cur_buf, int scale_div)
+{
+	static uint8_t raw_pixels[FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4];
+	struct fki_fb_cursor_req cur = {
+		.max_bytes = sizeof(raw_pixels),
+		.pixels_ptr = (uint64_t)(uintptr_t)raw_pixels,
+	};
+	if (!sdl->CreateRGBSurfaceFrom || !sdl->CreateColorCursor || !sdl->SetCursor)
+		return;
+	if (ioctl(fb_fd, FKI_FB_GET_CURSOR, &cur) < 0)
+		return;
+	if (!cur.visible || cur.width == 0 || cur.height == 0 ||
+	    cur.width > FKI_FB_CURSOR_MAX || cur.height > FKI_FB_CURSOR_MAX) {
+		if (sdl->ShowCursor)
+			sdl->ShowCursor(cur.visible ? 1 : 0);
+		return;
+	}
+	if (sdl->ShowCursor)
+		sdl->ShowCursor(1);
+	int w = (int)cur.width, h = (int)cur.height;
+	int hx = cur.hot_x, hy = cur.hot_y;
+	/* On HiDPI (2x) macOS desktop, the cursor surface is 2x pixels; downsample 2x if Wayland expects 1x cursor points. */
+	if (scale_div == 2 && w >= 4 && h >= 4) {
+		int dw = w / 2, dh = h / 2;
+		for (int y = 0; y < dh; y++) {
+			for (int x = 0; x < dw; x++) {
+				const uint8_t *p00 = raw_pixels + ((y * 2) * w + (x * 2)) * 4;
+				const uint8_t *p01 = raw_pixels + ((y * 2) * w + (x * 2 + 1)) * 4;
+				const uint8_t *p10 = raw_pixels + ((y * 2 + 1) * w + (x * 2)) * 4;
+				const uint8_t *p11 = raw_pixels + ((y * 2 + 1) * w + (x * 2 + 1)) * 4;
+				uint8_t *dst = cur_buf + (y * dw + x) * 4;
+				for (int c = 0; c < 4; c++)
+					dst[c] = (uint8_t)(((unsigned)p00[c] + p01[c] + p10[c] + p11[c] + 2u) >> 2);
+			}
+		}
+		w = dw; h = dh; hx /= 2; hy /= 2;
+	} else {
+		memcpy(cur_buf, raw_pixels, (size_t)w * (size_t)h * 4u);
+	}
+	if (hx < 0) hx = 0;
+	if (hx >= w) hx = w - 1;
+	if (hy < 0) hy = 0;
+	if (hy >= h) hy = h - 1;
+	/* Little-endian BGRA8888 masks: R=0x00ff0000, G=0x0000ff00, B=0x000000ff, A=0xff000000 */
+	void *surf = sdl->CreateRGBSurfaceFrom(cur_buf, w, h, 32, w * 4,
+					       0x00ff0000u, 0x0000ff00u, 0x000000ffu, 0xff000000u);
+	if (!surf)
+		return;
+	void *ncur = sdl->CreateColorCursor(surf, hx, hy);
+	sdl->FreeSurface(surf);
+	if (!ncur)
+		return;
+	sdl->SetCursor(ncur);
+	if (*cur_handle && sdl->FreeCursor)
+		sdl->FreeCursor(*cur_handle);
+	*cur_handle = ncur;
+}
+
 static int env_truthy(const char *name)
 {
 	const char *v = getenv(name);
@@ -795,14 +942,15 @@ int main(int argc, char **argv)
 	const char *in_path = getenv("INPUT_IN");
 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
-	int width = 1280, height = 800, fps = 60, fullscreen = 0;
+	int width = 1280, height = 800, fps = 120, fullscreen = 0;
 	int user_fb = 0, user_width = 0, user_height = 0;
 	int swap_alt_cmd = env_truthy("XNU_SWAP_ALT_CMD");
 	int natural_scroll = env_truthy("XNU_NATURAL_SCROLL");
 	float scroll_scale = (env_scroll && env_scroll[0]) ? (float)atof(env_scroll) : 1.0f;
 
-	if (!in_path || !in_path[0])
-		in_path = "/var/tmp/xnu-input";
+	/* Default: prefer /dev/xnu-input, fallback to /var/tmp/xnu-input (handled inside open_input). */
+	if (in_path && !in_path[0])
+		in_path = NULL;
 	if (!scale_quality || !scale_quality[0])
 		scale_quality = "1";
 
@@ -1012,6 +1160,19 @@ int main(int argc, char **argv)
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
 	uint64_t next_frame_ns = monotonic_ns();
 	uint64_t last_seq = fb_info.seq;
+	uint64_t last_cursor_seq = 0;
+	int use_fb_events = (is_dev_fb && fb_fd >= 0 && fb_info.seq > 0 && sdl.PushEvent != NULL);
+	int fb_dirty_event = 1;
+	void *guest_cursor = NULL;
+	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
+	int cursor_scale_div = (width >= 2000) ? 2 : 1;
+	pthread_t watcher_tid;
+	int watcher_started = 0;
+	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent };
+	if (use_fb_events && pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
+		watcher_started = 1;
+	else
+		use_fb_events = 0;
 	uint8_t *shadow = NULL;
 	size_t shadow_bytes = 0;
 	int force_full = 1;
@@ -1042,6 +1203,10 @@ int main(int argc, char **argv)
 			if (ev.type == SDL_QUIT) {
 				g_stop = 1;
 				break;
+			}
+			if (ev.type == SDL_USEREVENT) {
+				fb_dirty_event = 1;
+				continue;
 			}
 			if (ev.type == SDL_WINDOWEVENT) {
 				uint8_t wev = ev_u8(&ev, 12);
@@ -1080,7 +1245,10 @@ int main(int argc, char **argv)
 			break;
 
 		uint64_t now = monotonic_ns();
-		if (now >= next_frame_ns) {
+		end_scroll_gesture_if_idle(&vi, now);
+		int due = use_fb_events ? (fb_dirty_event || force_full) : (now >= next_frame_ns);
+		if (due && (!use_fb_events || now >= next_frame_ns || force_full)) {
+			fb_dirty_event = 0;
 			next_frame_ns += period_ns;
 			if (now >= next_frame_ns + period_ns)
 				next_frame_ns = now + period_ns;
@@ -1091,6 +1259,11 @@ int main(int argc, char **argv)
 					last_seq = fb_info.seq;
 					seq_changed = 1;
 					hot_frames = HOT_FRAMES_AFTER_EVENT;
+				}
+				if (fb_info.cursor_seq && fb_info.cursor_seq != last_cursor_seq) {
+					last_cursor_seq = fb_info.cursor_seq;
+					if (cursor_buf)
+						update_guest_cursor(&sdl, fb_fd, &guest_cursor, cursor_buf, cursor_scale_div);
 				}
 				uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 				if ((size_t)fb_info.size != fb_map_bytes) {
@@ -1140,6 +1313,9 @@ int main(int argc, char **argv)
 				if (force_full || !shadow) {
 					bands[0] = (struct dirty_band){ 0, height - 1, 0, width };
 					nbands = 1;
+				} else if (use_fb_events) {
+					if (seq_changed)
+						nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
 				} else if (hot_frames > 0 || seq_changed) {
 					nbands = scan_dirty_bands(src, shadow, width, height, fb_stride, bands);
 					if (nbands > 0)
@@ -1188,7 +1364,15 @@ int main(int argc, char **argv)
 		}
 
 		now = monotonic_ns();
-		if (now < next_frame_ns) {
+		if (use_fb_events && !fb_dirty_event && !force_full) {
+			int wait_ms = vi.scroll_touch_active ? 20 : 250;
+			if (sdl.WaitEventTimeout) {
+				if (sdl.WaitEventTimeout(&pending_ev, wait_ms))
+					has_pending_ev = 1;
+			} else {
+				sdl.Delay((uint32_t)wait_ms);
+			}
+		} else if (now < next_frame_ns) {
 			uint64_t rem_ns = next_frame_ns - now;
 			int rem_ms = (int)(rem_ns / 1000000ULL);
 			if (sdl.WaitEventTimeout && rem_ms > 0) {
@@ -1205,6 +1389,11 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (watcher_started)
+		pthread_join(watcher_tid, NULL);
+	if (guest_cursor && sdl.FreeCursor)
+		sdl.FreeCursor(guest_cursor);
+	free(cursor_buf);
 	release_held_mods(&vi);
 	free(shadow);
 
