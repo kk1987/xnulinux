@@ -269,6 +269,23 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 	return win_l1_err;
 }
 void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_set_calls++; }
+void fki_fb_export(unsigned long pa, unsigned long size, unsigned int w, unsigned int h, unsigned int s)
+{ (void)pa; (void)size; (void)w; (void)h; (void)s; }
+void fki_fb_unexport(void) {}
+void fki_fb_notify(void) {}
+void fki_fb_set_cursor(unsigned int w, unsigned int h, int hx, int hy, int v, const void *b)
+{ (void)w; (void)h; (void)hx; (void)hy; (void)v; (void)b; }
+long fki_input_read(void *buf, unsigned long len) { (void)buf; (void)len; return 0; }
+long fki_net_recv_batch(void *buf, unsigned long len) { (void)buf; (void)len; return 0; }
+long fki_net_send_batch(const void *buf, unsigned long len) { (void)buf; (void)len; return -95; }
+long fki_file_discard(void *file, fki_u64 off, unsigned long len) { (void)file; (void)off; (void)len; return -95; }
+long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+		     const struct fki_disk_seg *segs, unsigned int nsegs)
+{ (void)file; (void)write; (void)off; (void)tag; (void)segs; (void)nsegs; return -95; }
+unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max) { (void)out; (void)max; return 0; }
+void fki_disk_drain(void) {}
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{ (void)file; (void)buf; (void)len; (void)off; return -95; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
 int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
 void fki_kmem_free(struct fki_region *r) {}

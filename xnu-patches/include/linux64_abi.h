@@ -61,7 +61,13 @@ enum linux64_call {
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
 	LINUX64_CALL_FB_NOTIFY      = 836,	/* XnuDisplay finished writing a frame into the boot framebuffer */
 	LINUX64_CALL_FB_CURSOR      = 826,	/* a1 = struct linux64_cursor_req: update host cursor image/visibility */
+	LINUX64_CALL_DISK_DISCARD   = 827,	/* a1 = struct linux64_rw_req: punch hole [off, off+len) on the system disk */
+	LINUX64_CALL_NET_RECV_BATCH = 828,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames */
+	LINUX64_CALL_NET_SEND_BATCH = 829,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames to host */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
+	LINUX64_CALL_DISK_SUBMIT    = 831,	/* a1 = struct linux64_disk_submit_req: async zero-copy scatter-gather disk I/O */
+	LINUX64_CALL_DISK_POLL      = 832,	/* a1 = struct linux64_disk_poll_req: drain async disk completions */
+	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
@@ -178,6 +184,35 @@ struct linux64_rw_req {
 	__INT64_TYPE__ result;
 };
 
+#define LINUX64_DISK_MAX_SEGS 32
+
+struct linux64_disk_seg {
+	__UINT64_TYPE__ pa;
+	__UINT64_TYPE__ len;
+};
+
+struct linux64_disk_submit_req {
+	__UINT64_TYPE__ tag;
+	__UINT64_TYPE__ write;
+	__UINT64_TYPE__ off;
+	__UINT32_TYPE__ nsegs;
+	__UINT32_TYPE__ reserved;
+	const struct linux64_disk_seg *segs;
+	__INT64_TYPE__ result;
+};
+
+struct linux64_disk_cqe {
+	__UINT64_TYPE__ tag;
+	__INT64_TYPE__ result;
+};
+
+struct linux64_disk_poll_req {
+	struct linux64_disk_cqe *cqes;
+	__UINT32_TYPE__ max;
+	__UINT32_TYPE__ count;
+	__INT64_TYPE__ result;
+};
+
 /* A host call: request and reply in XNU memory. result: the reply's length or -errno. */
 struct linux64_hostcall_req {
 	const void *req;
@@ -244,6 +279,7 @@ struct linux64_shm_req {
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
 #define LINUX64_EVENT_NET     (1U << 8)
 #define LINUX64_EVENT_INPUT   (1U << 9)
+#define LINUX64_EVENT_DISK    (1U << 10)
 
 struct linux64_cursor_req {
 	__UINT32_TYPE__ width, height;

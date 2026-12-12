@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/etherdevice.h>
+#include <linux/falloc.h>
 #include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
@@ -32,6 +33,8 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/timekeeping.h>
+#include <linux/uio.h>
+#include <linux/workqueue.h>
 
 int fki_version(void)
 {
@@ -326,15 +329,15 @@ EXPORT_SYMBOL(fki_realtime);
  * A virtual Ethernet link to the foreign kernel: the Linux netdev "xnu0". What Linux transmits on xnu0 is queued for
  * the foreign kernel (fki_net_recv); what the foreign kernel sends (fki_net_send) arrives on xnu0 as received frames.
  */
-#define FKI_NET_QLEN 1024
+#define FKI_NET_QLEN 4096
+#define FKI_NET_MAX_MTU 9000
+#define FKI_NET_MAX_FRAME (FKI_NET_MAX_MTU + ETH_HLEN + 4)
 static struct net_device *fki_netdev;
 static struct sk_buff_head fki_net_rxq;	/* Linux -> foreign */
+static atomic_t fki_net_notified;
 
 static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 {
-	int first = fki_cpu_map(0);	/* the foreign kernel's first CPU: Linux's CPU 0, or the first of cpu_list */
-	struct task_struct *t;
-
 	if (skb_queue_len(&fki_net_rxq) >= FKI_NET_QLEN) {
 		dev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
@@ -343,9 +346,8 @@ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 	skb_queue_tail(&fki_net_rxq, skb);
-	t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
-	if (t)
-		wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
+	if (atomic_xchg(&fki_net_notified, 1) == 0)
+		fki_event_raise(FKI_EVENT_NET);
 	return NETDEV_TX_OK;
 }
 
@@ -368,7 +370,7 @@ static void fki_net_send_body(void *p)
 	struct sk_buff *skb;
 
 	io->result = -ENODEV;
-	if (!fki_netdev || io->len < ETH_HLEN || io->len > ETH_FRAME_LEN + 4)
+	if (!fki_netdev || io->len < ETH_HLEN || io->len > FKI_NET_MAX_FRAME)
 		return;
 	skb = netdev_alloc_skb(fki_netdev, io->len + NET_IP_ALIGN);
 	if (!skb) {
@@ -379,6 +381,7 @@ static void fki_net_send_body(void *p)
 	skb_reserve(skb, NET_IP_ALIGN);
 	skb_put_data(skb, io->in, io->len);
 	skb->protocol = eth_type_trans(skb, fki_netdev);
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
 	fki_netdev->stats.rx_packets++;
 	fki_netdev->stats.rx_bytes += io->len;
 	local_irq_enable();	/* netif_rx re-enables bottom halves, which must not happen with interrupts off */
@@ -395,6 +398,61 @@ long fki_net_send(const void *frame, unsigned long len)
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_send);
+
+/*
+ * Unpack and deliver a batch of Ethernet frames ([u32 length, bytes...] 4-byte aligned) in one host transition.
+ * Runs netif_rx() under a single BH-disabled burst so Linux processes the whole batch in one softirq pass.
+ * Returns number of frames delivered, or -ENODEV.
+ */
+static void fki_net_send_batch_body(void *p)
+{
+	struct fki_net_io *io = p;
+	unsigned long off = 0;
+	long sent = 0;
+
+	if (!fki_netdev) {
+		io->result = -ENODEV;
+		return;
+	}
+	local_irq_enable();
+	local_bh_disable();
+	while (off + 4 <= io->len) {
+		u32 flen;
+		struct sk_buff *skb;
+
+		memcpy(&flen, (const u8 *)io->in + off, 4);
+		off += 4;
+		if (flen < ETH_HLEN || flen > FKI_NET_MAX_FRAME || off + flen > io->len)
+			break;
+		skb = netdev_alloc_skb(fki_netdev, flen + NET_IP_ALIGN);
+		if (!skb) {
+			fki_netdev->stats.rx_dropped++;
+			off = (off + flen + 3UL) & ~3UL;
+			continue;
+		}
+		skb_reserve(skb, NET_IP_ALIGN);
+		skb_put_data(skb, (const u8 *)io->in + off, flen);
+		skb->protocol = eth_type_trans(skb, fki_netdev);
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+		fki_netdev->stats.rx_packets++;
+		fki_netdev->stats.rx_bytes += flen;
+		netif_rx(skb);
+		sent++;
+		off = (off + flen + 3UL) & ~3UL;
+	}
+	local_bh_enable();
+	local_irq_disable();
+	io->result = sent;
+}
+
+long fki_net_send_batch(const void *buf, unsigned long len)
+{
+	struct fki_net_io io = { .in = buf, .len = len };
+
+	fki_linux_runs(fki_net_send_batch_body, &io);
+	return io.result;
+}
+EXPORT_SYMBOL(fki_net_send_batch);
 
 static void fki_net_recv_body(void *p)
 {
@@ -423,6 +481,59 @@ long fki_net_recv(void *buf, unsigned long len)
 }
 EXPORT_SYMBOL(fki_net_recv);
 
+/*
+ * Pack up to 64 queued frames into buf in one host transition.
+ * Record format: u32 length followed by `length` bytes, padded to a 4-byte boundary.
+ * Returns total bytes written into buf, or 0 if no frame waits.
+ */
+static void fki_net_recv_batch_body(void *p)
+{
+	struct fki_net_io *io = p;
+	unsigned long done = 0;
+	unsigned int count = 0;
+	const unsigned long max_frame = FKI_NET_MAX_FRAME + 64;
+
+	while (count < 64 && done + 4 + max_frame <= io->len) {
+		struct sk_buff *skb = skb_dequeue(&fki_net_rxq);
+
+		if (!skb) {
+			atomic_set(&fki_net_notified, 0);
+			smp_mb();
+			skb = skb_dequeue(&fki_net_rxq);
+			if (!skb)
+				break;
+			atomic_set(&fki_net_notified, 1);
+		}
+		if (skb->len <= max_frame && done + 4 + skb->len <= io->len) {
+			u32 flen = skb->len;
+			u8 *dst = (u8 *)io->out + done;
+
+			memcpy(dst, &flen, 4);
+			if (skb_copy_bits(skb, 0, dst + 4, flen) == 0) {
+				done += (4 + (unsigned long)flen + 3UL) & ~3UL;
+				count++;
+			}
+		}
+		dev_consume_skb_any(skb);
+	}
+	if (skb_queue_empty(&fki_net_rxq)) {
+		atomic_set(&fki_net_notified, 0);
+		smp_mb();
+		if (!skb_queue_empty(&fki_net_rxq) && atomic_xchg(&fki_net_notified, 1) == 0)
+			fki_event_raise(FKI_EVENT_NET);
+	}
+	io->result = (long)done;
+}
+
+long fki_net_recv_batch(void *buf, unsigned long len)
+{
+	struct fki_net_io io = { .out = buf, .len = len };
+
+	fki_linux_runs(fki_net_recv_batch_body, &io);
+	return io.result;
+}
+EXPORT_SYMBOL(fki_net_recv_batch);
+
 long fki_net_pending(void)
 {
 	return skb_queue_len(&fki_net_rxq);
@@ -443,7 +554,46 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
 }
 EXPORT_SYMBOL(fki_file_open);
 
-#define FKI_FILE_CHUNK (256UL << 10)
+#define FKI_FILE_CHUNK (512UL << 10)
+#define FKI_FILE_POOL  16
+
+static void *fki_file_pool[FKI_FILE_POOL];
+static unsigned long fki_file_pool_free;
+static DEFINE_RAW_SPINLOCK(fki_file_pool_lock);
+
+static void *fki_bounce_get(unsigned long len, int *slot_out)
+{
+	unsigned long flags;
+	int slot = -1;
+
+	*slot_out = -1;
+	if (len <= FKI_FILE_CHUNK) {
+		raw_spin_lock_irqsave(&fki_file_pool_lock, flags);
+		if (fki_file_pool_free) {
+			slot = __ffs(fki_file_pool_free);
+			fki_file_pool_free &= ~(1UL << slot);
+		}
+		raw_spin_unlock_irqrestore(&fki_file_pool_lock, flags);
+		if (slot >= 0) {
+			*slot_out = slot;
+			return fki_file_pool[slot];
+		}
+	}
+	return kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
+}
+
+static void fki_bounce_put(void *bounce, int slot)
+{
+	unsigned long flags;
+
+	if (slot >= 0) {
+		raw_spin_lock_irqsave(&fki_file_pool_lock, flags);
+		fki_file_pool_free |= (1UL << slot);
+		raw_spin_unlock_irqrestore(&fki_file_pool_lock, flags);
+	} else if (bounce) {
+		kvfree(bounce);
+	}
+}
 
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 struct fki_file_args { void *file; int write; void *buf; unsigned long len; fki_u64 off; long ret; };
@@ -469,11 +619,12 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 	struct file *f = file;
 	unsigned long done = 0;
 	long ret = 0;
+	int slot = -1;
 	void *bounce;
 
 	local_irq_enable();
 	preempt_enable();
-	bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
+	bounce = fki_bounce_get(min(len, FKI_FILE_CHUNK), &slot);
 	if (!bounce)
 		ret = -ENOMEM;
 	while (bounce && done < len) {
@@ -502,11 +653,13 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 		if ((unsigned long)r < n)
 			break;
 	}
-	kvfree(bounce);
+	fki_bounce_put(bounce, slot);
 	preempt_disable();
 	local_irq_disable();
 	return ret < 0 && !done ? ret : (long)done;
 }
+
+static struct workqueue_struct *fki_disk_wq;
 
 /* The arguments are on the foreign stack: read before Linux runs and written after, with IRQs and preemption off. */
 static void fki_file_sync_thunk(void *p)
@@ -517,6 +670,8 @@ static void fki_file_sync_thunk(void *p)
 
 	local_irq_enable();
 	preempt_enable();
+	if (fki_disk_wq)
+		flush_workqueue(fki_disk_wq);
 	ret = vfs_fsync(f, 0);
 	preempt_disable();
 	local_irq_disable();
@@ -533,6 +688,225 @@ long fki_file_sync(void *file)
 	return a.ret;
 }
 EXPORT_SYMBOL(fki_file_sync);
+
+static void fki_file_discard_thunk(void *p)
+{
+	struct fki_file_args *a = p;
+	struct file *f = a->file;
+	loff_t off = (loff_t)a->off;
+	loff_t len = (loff_t)a->len;
+	long ret;
+
+	local_irq_enable();
+	preempt_enable();
+	if (fki_disk_wq)
+		flush_workqueue(fki_disk_wq);
+	ret = vfs_fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
+	if (ret == -ENOSYS || ret == -EROFS)
+		ret = -EOPNOTSUPP;
+	preempt_disable();
+	local_irq_disable();
+	a->ret = ret;
+}
+
+long fki_file_discard(void *file, fki_u64 off, unsigned long len)
+{
+	struct fki_file_args a = { .file = file, .off = off, .len = len, .ret = -EIO };
+
+	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
+		return -EOPNOTSUPP;
+	if (!len)
+		return 0;
+	fki_linux_runs(fki_file_discard_thunk, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_file_discard);
+
+/* ---- async zero-copy scatter-gather disk I/O (workqueue + completion ring) ---- */
+
+#define FKI_DISK_QUEUE_DEPTH 64
+#define FKI_DISK_CQ_SIZE     128	/* power of two */
+
+struct fki_disk_req {
+	struct work_struct work;
+	struct file *file;
+	int write;
+	int slot;
+	fki_u64 off;
+	fki_u64 tag;
+	unsigned int nsegs;
+	size_t total;
+	ssize_t nowait_res;
+	struct kvec kvec[FKI_DISK_MAX_SEGS];
+};
+
+static struct fki_disk_req fki_disk_pool[FKI_DISK_QUEUE_DEPTH];
+static u64 fki_disk_free_mask = ~0ULL;
+static DEFINE_RAW_SPINLOCK(fki_disk_pool_lock);
+static atomic_t fki_disk_writes_inflight;
+
+static struct fki_disk_cqe fki_disk_cq[FKI_DISK_CQ_SIZE];
+static u32 fki_disk_cq_head, fki_disk_cq_tail;
+static DEFINE_RAW_SPINLOCK(fki_disk_cq_lock);
+static atomic_t fki_disk_notified;
+
+static void fki_disk_nowait_thunk(void *p)
+{
+	struct fki_disk_req *req = p;
+	struct iov_iter iter;
+	loff_t pos = (loff_t)req->off;
+
+	local_irq_enable();
+	preempt_enable();
+	iov_iter_kvec(&iter, ITER_DEST, req->kvec, req->nsegs, req->total);
+	req->nowait_res = vfs_iter_read(req->file, &iter, &pos, RWF_NOWAIT);
+	preempt_disable();
+	local_irq_disable();
+}
+
+static void fki_disk_work_fn(struct work_struct *w)
+{
+	struct fki_disk_req *req = container_of(w, struct fki_disk_req, work);
+	struct iov_iter iter;
+	loff_t pos = (loff_t)req->off;
+	ssize_t res;
+	unsigned long flags;
+	fki_u64 tag = req->tag;
+	int slot = req->slot;
+
+	if (req->write) {
+		iov_iter_kvec(&iter, ITER_SOURCE, req->kvec, req->nsegs, req->total);
+		file_start_write(req->file);
+		res = vfs_iter_write(req->file, &iter, &pos, 0);
+		file_end_write(req->file);
+		atomic_dec(&fki_disk_writes_inflight);
+	} else {
+		iov_iter_kvec(&iter, ITER_DEST, req->kvec, req->nsegs, req->total);
+		res = vfs_iter_read(req->file, &iter, &pos, 0);
+	}
+
+	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
+	if (fki_disk_cq_head - fki_disk_cq_tail < FKI_DISK_CQ_SIZE) {
+		struct fki_disk_cqe *c = &fki_disk_cq[fki_disk_cq_head & (FKI_DISK_CQ_SIZE - 1)];
+
+		c->tag = tag;
+		c->result = (long)res;
+		fki_disk_cq_head++;
+	}
+	raw_spin_unlock_irqrestore(&fki_disk_cq_lock, flags);
+
+	raw_spin_lock_irqsave(&fki_disk_pool_lock, flags);
+	fki_disk_free_mask |= (1ULL << slot);
+	raw_spin_unlock_irqrestore(&fki_disk_pool_lock, flags);
+
+	if (atomic_xchg(&fki_disk_notified, 1) == 0)
+		fki_event_raise(FKI_EVENT_DISK);
+}
+
+long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+		     const struct fki_disk_seg *segs, unsigned int nsegs)
+{
+	struct file *f = file;
+	struct fki_disk_req *req;
+	unsigned long flags;
+	size_t total = 0;
+	unsigned int i;
+	int slot;
+
+	if (!fki_disk_wq)
+		return -EOPNOTSUPP;
+	if (!f || (write && !(f->f_mode & FMODE_WRITE)))
+		return -EBADF;
+	if (!segs || !nsegs || nsegs > FKI_DISK_MAX_SEGS)
+		return -EINVAL;
+
+	raw_spin_lock_irqsave(&fki_disk_pool_lock, flags);
+	if (!fki_disk_free_mask) {
+		raw_spin_unlock_irqrestore(&fki_disk_pool_lock, flags);
+		return -EAGAIN;
+	}
+	slot = __ffs64(fki_disk_free_mask);
+	fki_disk_free_mask &= ~(1ULL << slot);
+	raw_spin_unlock_irqrestore(&fki_disk_pool_lock, flags);
+
+	req = &fki_disk_pool[slot];
+	req->file = f;
+	req->write = write;
+	req->slot = slot;
+	req->off = off;
+	req->tag = tag;
+	req->nsegs = nsegs;
+	for (i = 0; i < nsegs; i++) {
+		req->kvec[i].iov_base = segs[i].host_va;
+		req->kvec[i].iov_len = segs[i].len;
+		total += segs[i].len;
+	}
+	req->total = total;
+	/*
+	 * Fast path: try an inline zero-copy RWF_NOWAIT read directly from the Linux page cache
+	 * when no async writes are in flight. Page-cache hits complete in ~1 us without kworker/IPI
+	 * hops (returns 1); cold NVMe misses (-EAGAIN) and all writes fall through to fki_disk_wq.
+	 */
+	if (!write && atomic_read(&fki_disk_writes_inflight) == 0) {
+		req->nowait_res = -EAGAIN;
+		fki_linux_runs(fki_disk_nowait_thunk, req);
+		if (req->nowait_res == (ssize_t)total) {
+			raw_spin_lock_irqsave(&fki_disk_pool_lock, flags);
+			fki_disk_free_mask |= (1ULL << slot);
+			raw_spin_unlock_irqrestore(&fki_disk_pool_lock, flags);
+			return 1;
+		}
+	}
+	if (write)
+		atomic_inc(&fki_disk_writes_inflight);
+	INIT_WORK(&req->work, fki_disk_work_fn);
+	queue_work(fki_disk_wq, &req->work);
+	return 0;
+}
+EXPORT_SYMBOL(fki_disk_submit);
+
+unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max)
+{
+	unsigned long flags;
+	unsigned int n = 0;
+
+	if (!out || !max)
+		return 0;
+	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
+	while (n < max && fki_disk_cq_tail != fki_disk_cq_head) {
+		out[n++] = fki_disk_cq[fki_disk_cq_tail & (FKI_DISK_CQ_SIZE - 1)];
+		fki_disk_cq_tail++;
+	}
+	if (fki_disk_cq_tail == fki_disk_cq_head)
+		atomic_set(&fki_disk_notified, 0);
+	raw_spin_unlock_irqrestore(&fki_disk_cq_lock, flags);
+	return n;
+}
+EXPORT_SYMBOL(fki_disk_poll);
+
+void fki_disk_drain(void)
+{
+	unsigned long flags;
+
+	if (fki_disk_wq)
+		flush_workqueue(fki_disk_wq);
+	atomic_set(&fki_disk_writes_inflight, 0);
+	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
+	fki_disk_cq_head = fki_disk_cq_tail = 0;
+	atomic_set(&fki_disk_notified, 0);
+	raw_spin_unlock_irqrestore(&fki_disk_cq_lock, flags);
+}
+EXPORT_SYMBOL(fki_disk_drain);
+
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	loff_t pos = off;
+
+	if (!file)
+		return -EBADF;
+	return kernel_read(file, buf, len, &pos);
+}
+EXPORT_SYMBOL(fki_file_pread);
 
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
@@ -644,12 +1018,33 @@ static int __init fki_init(void)
 
 	for_each_possible_cpu(cpu)
 		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
+	if (fki_disk_wq) {
+		destroy_workqueue(fki_disk_wq);
+		fki_disk_wq = NULL;
+	}
+	for (int i = 0; i < FKI_FILE_POOL; i++) {
+		fki_file_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
+		if (fki_file_pool[i])
+			fki_file_pool_free |= (1UL << i);
+	}
+	fki_disk_wq = alloc_workqueue("fki-disk", WQ_UNBOUND | WQ_HIGHPRI, 32);
+	if (!fki_disk_wq)
+		pr_warn("fki: no async disk workqueue; falling back to sync disk I/O\n");
 	err = fki_arch_init();
-	if (err)
+	if (err) {
+		if (fki_disk_wq) {
+			destroy_workqueue(fki_disk_wq);
+			fki_disk_wq = NULL;
+		}
 		return err;
+	}
 	err = fki_chan_init();
 	if (err) {
 		pr_err("fki: no byte channels (%d)\n", err);
+		if (fki_disk_wq) {
+			destroy_workqueue(fki_disk_wq);
+			fki_disk_wq = NULL;
+		}
 		fki_arch_exit();
 		return err;
 	}
@@ -679,7 +1074,7 @@ static int __init fki_init(void)
 	dev->netdev_ops = &fki_net_ops;
 	eth_hw_addr_random(dev);
 	dev->min_mtu = 68;
-	dev->max_mtu = ETH_DATA_LEN;
+	dev->max_mtu = FKI_NET_MAX_MTU;
 	err = register_netdev(dev);
 	if (err) {
 		free_netdev(dev);
@@ -706,6 +1101,15 @@ static void __exit fki_exit(void)
 		fki_netdev = NULL;
 	}
 	skb_queue_purge(&fki_net_rxq);
+	if (fki_disk_wq) {
+		destroy_workqueue(fki_disk_wq);
+		fki_disk_wq = NULL;
+	}
+	for (int i = 0; i < FKI_FILE_POOL; i++) {
+		kvfree(fki_file_pool[i]);
+		fki_file_pool[i] = NULL;
+	}
+	fki_file_pool_free = 0;
 	fki_arch_exit();
 }
 module_init(fki_init);

@@ -33,6 +33,8 @@
 #include <linux/wait.h>
 
 #define HC_MAX ((8UL << 20) + 4096)	/* largest request or reply: the DRM bridge's 8 MiB of payload and its header */
+#define HC_SLOTS 8			/* concurrent in-flight host calls across foreign CPUs */
+#define HC_FAST_CAP (64UL << 10)	/* per-slot fast buffer; grows to HC_MAX lazily when needed */
 #define HC_TIMEOUT (120 * HZ)		/* a service that does not answer: the call fails */
 
 struct xnu_hostcall_xlate {
@@ -57,77 +59,143 @@ struct xnu_hostcall_foreign {
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
 struct hc_file { struct mutex lock; struct list_head pins; };
 
+struct hc_slot {
+	wait_queue_head_t done_wait;
+	void *buf;
+	unsigned long cap;
+	unsigned long len;
+	u64 seq;
+	int state;			/* 0 free, -1 preparing, 1 waiting for read, 2 read by service, 3 replied */
+	int copying;			/* read() or write() is copying out of or into buf */
+	long result;
+};
+
 static DECLARE_WAIT_QUEUE_HEAD(hc_req_wait);
-static DECLARE_WAIT_QUEUE_HEAD(hc_done_wait);
+static DECLARE_WAIT_QUEUE_HEAD(hc_slot_wait);
 static DEFINE_SPINLOCK(hc_lock);
-static void *hc_buf;			/* request, then reply */
-static unsigned long hc_len;
-static u64 hc_seq;			/* the call in flight (0: none) */
-static int hc_state;			/* 0 idle, 1 request waiting, 2 read by the service, 3 replied */
-static long hc_result;
+static struct hc_slot hc_slots[HC_SLOTS];
+static u64 hc_seq_gen;
 static int hc_open;			/* the service's opens of /dev/xnu-hostcall (0: no service, calls fail at once) */
-static int hc_copying;			/* a read() or write() is copying out of or into hc_buf: the call does not end under it */
 
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
-static DEFINE_MUTEX(hc_mutex);		/* one call at a time through the single slot (several CPUs may call) */
+
+static int hc_slot_ensure_buf(struct hc_slot *s, unsigned long need)
+{
+	unsigned long want;
+	void *nbuf;
+
+	if (s->buf && s->cap >= need)
+		return 0;
+	want = need <= HC_FAST_CAP ? HC_FAST_CAP : HC_MAX;
+	nbuf = kvmalloc(want, GFP_KERNEL);
+	if (!nbuf)
+		return -ENOMEM;
+	kvfree(s->buf);
+	s->buf = nbuf;
+	s->cap = want;
+	return 0;
+}
+
+static int hc_has_free_slot(void)
+{
+	int i;
+
+	for (i = 0; i < HC_SLOTS; i++)
+		if (hc_slots[i].state == 0)
+			return i;
+	return -1;
+}
+
+static int hc_has_pending_slot(void)
+{
+	int i;
+
+	for (i = 0; i < HC_SLOTS; i++)
+		if (hc_slots[i].state == 1)
+			return i;
+	return -1;
+}
 
 static void hc_call_body(void *p)
 {
 	struct hc_call *c = p;
-	static u64 seq;
+	struct hc_slot *s = NULL;
 	long r;
+	int idx;
 
 	local_irq_enable();
 	preempt_enable();
-	mutex_lock(&hc_mutex);
-	if (!hc_buf)
-		hc_buf = kvmalloc(HC_MAX, GFP_KERNEL);
-	if (!hc_buf || c->len > HC_MAX) {
-		r = hc_buf ? -EMSGSIZE : -ENOMEM;
-		goto out;
+	if (c->len > HC_MAX) {
+		r = -EMSGSIZE;
+		goto out_noslot;
+	}
+	for (;;) {
+		spin_lock(&hc_lock);
+		if (!hc_open) {
+			spin_unlock(&hc_lock);
+			r = -ENODEV;
+			goto out_noslot;
+		}
+		idx = hc_has_free_slot();
+		if (idx >= 0) {
+			s = &hc_slots[idx];
+			s->state = -1;
+			spin_unlock(&hc_lock);
+			break;
+		}
+		spin_unlock(&hc_lock);
+		wait_event_timeout(hc_slot_wait, hc_has_free_slot() >= 0 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	}
+	if (hc_slot_ensure_buf(s, c->len)) {
+		r = -ENOMEM;
+		goto out_release;
 	}
 	preempt_disable(); local_irq_disable();
-	memcpy(hc_buf, c->req, c->len);		/* the foreign kernel's memory: read with interrupts off */
+	memcpy(s->buf, c->req, c->len);		/* the foreign kernel's memory: read with interrupts off */
 	local_irq_enable(); preempt_enable();
 	spin_lock(&hc_lock);
 	if (!hc_open) {
 		spin_unlock(&hc_lock);
 		r = -ENODEV;
-		goto out;
+		goto out_release;
 	}
-	hc_len = c->len;
-	hc_seq = ++seq;
-	hc_state = 1;
+	s->len = c->len;
+	s->seq = ++hc_seq_gen;
+	s->state = 1;
 	spin_unlock(&hc_lock);
 	wake_up_interruptible(&hc_req_wait);
 	/* until the reply, or the service closing its device with the call unanswered */
-	wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	wait_event_timeout(s->done_wait, READ_ONCE(s->state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
 	spin_lock(&hc_lock);
-	while (hc_copying) {	/* the next call would fill hc_buf under the service's copy, or its late reply would land on it */
+	while (s->copying) {	/* a read() or late write() is still touching s->buf */
 		spin_unlock(&hc_lock);
-		wait_event(hc_done_wait, !READ_ONCE(hc_copying));
+		wait_event(s->done_wait, !READ_ONCE(s->copying));
 		spin_lock(&hc_lock);
 	}
-	if (hc_state != 3) {
+	if (s->state != 3) {
 		r = hc_open ? -ETIMEDOUT : -ENODEV;
-		hc_state = 0; hc_seq = 0;
+		s->state = 0;
+		s->seq = 0;
 		spin_unlock(&hc_lock);
-		goto out;
+		wake_up(&hc_slot_wait);
+		goto out_noslot;
 	}
 	spin_unlock(&hc_lock);
-	r = hc_result;
+	r = s->result;
 	if (r >= 0) {
-		unsigned long n = min_t(unsigned long, hc_len, c->max);
+		unsigned long n = min_t(unsigned long, s->len, c->max);
 		preempt_disable(); local_irq_disable();
-		memcpy(c->reply, hc_buf, n);
+		memcpy(c->reply, s->buf, n);
 		local_irq_enable(); preempt_enable();
-		r = hc_len > c->max ? -EMSGSIZE : (long)n;
+		r = s->len > c->max ? -EMSGSIZE : (long)n;
 	}
+out_release:
 	spin_lock(&hc_lock);
-	hc_state = 0; hc_seq = 0;
+	s->state = 0;
+	s->seq = 0;
 	spin_unlock(&hc_lock);
-out:
-	mutex_unlock(&hc_mutex);
+	wake_up(&hc_slot_wait);
+out_noslot:
 	preempt_disable();
 	local_irq_disable();
 	c->result = r;
@@ -149,32 +217,38 @@ EXPORT_SYMBOL(fki_hostcall);
 /* The service: read() the next request, prefixed with its 8-byte sequence number. */
 static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
 {
+	struct hc_slot *s;
 	unsigned long len;
 	u64 seq;
-	int err;
+	int err, idx;
 
-	err = wait_event_interruptible(hc_req_wait, READ_ONCE(hc_state) == 1);
+	err = wait_event_interruptible_exclusive(hc_req_wait, hc_has_pending_slot() >= 0);
 	if (err)
 		return err;
 	spin_lock(&hc_lock);
-	if (hc_state != 1 || n < 8 + hc_len) {
-		err = hc_state != 1 ? -EAGAIN : -EMSGSIZE;	/* too small a buffer: the request stays, for a read() with room */
+	idx = hc_has_pending_slot();
+	if (idx < 0) {
 		spin_unlock(&hc_lock);
-		return err;
+		return -EAGAIN;
 	}
-	hc_state = 2;
-	seq = hc_seq;
-	len = hc_len;
-	hc_copying = 1;
+	s = &hc_slots[idx];
+	if (n < 8 + s->len) {
+		spin_unlock(&hc_lock);
+		return -EMSGSIZE;	/* too small a buffer: the request stays, for a read() with room */
+	}
+	s->state = 2;
+	seq = s->seq;
+	len = s->len;
+	s->copying = 1;
 	spin_unlock(&hc_lock);
-	if (copy_to_user(buf, &seq, 8) || copy_to_user(buf + 8, hc_buf, len))
+	if (copy_to_user(buf, &seq, 8) || copy_to_user(buf + 8, s->buf, len))
 		err = -EFAULT;
 	spin_lock(&hc_lock);
-	hc_copying = 0;
+	s->copying = 0;
 	if (err)
-		hc_state = 1;		/* not delivered: the next read() gets it */
+		s->state = 1;		/* not delivered: the next read() gets it */
 	spin_unlock(&hc_lock);
-	wake_up(&hc_done_wait);
+	wake_up(&s->done_wait);
 	if (err)
 		wake_up_interruptible(&hc_req_wait);
 	return err ? err : 8 + len;
@@ -183,31 +257,37 @@ static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
 /* The service: write() the reply, prefixed with the request's sequence number. */
 static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t *off)
 {
+	struct hc_slot *s = NULL;
 	u64 seq;
-	int err = 0;
+	int i, err = 0;
 
 	if (n < 8 || n - 8 > HC_MAX)
 		return -EINVAL;
 	if (copy_from_user(&seq, buf, 8))
 		return -EFAULT;
 	spin_lock(&hc_lock);
-	if (hc_state != 2 || seq != hc_seq || hc_copying) {
-		spin_unlock(&hc_lock);
-		return -ESTALE;		/* the call timed out meanwhile */
+	for (i = 0; i < HC_SLOTS; i++) {
+		if (hc_slots[i].state == 2 && hc_slots[i].seq == seq && !hc_slots[i].copying) {
+			s = &hc_slots[i];
+			s->copying = 1;
+			break;
+		}
 	}
-	hc_copying = 1;
 	spin_unlock(&hc_lock);
-	if (copy_from_user(hc_buf, buf + 8, n - 8))
+	if (!s)
+		return -ESTALE;		/* the call timed out meanwhile */
+	err = hc_slot_ensure_buf(s, n - 8);
+	if (!err && copy_from_user(s->buf, buf + 8, n - 8))
 		err = -EFAULT;		/* no reply yet: the service may write it again */
 	spin_lock(&hc_lock);
-	hc_copying = 0;
+	s->copying = 0;
 	if (!err) {
-		hc_len = n - 8;
-		hc_result = 0;
-		hc_state = 3;
+		s->len = n - 8;
+		s->result = 0;
+		s->state = 3;
 	}
 	spin_unlock(&hc_lock);
-	wake_up(&hc_done_wait);
+	wake_up(&s->done_wait);
 	return err ? err : n;
 }
 
@@ -515,6 +595,7 @@ static int hc_dev_release(struct inode *i, struct file *f)
 {
 	struct hc_file *hf = f->private_data;
 	struct hc_pin *p, *next;
+	int k;
 
 	list_for_each_entry_safe(p, next, &hf->pins, link)
 		hc_pin_free(p);
@@ -522,7 +603,9 @@ static int hc_dev_release(struct inode *i, struct file *f)
 	spin_lock(&hc_lock);
 	hc_open--;
 	spin_unlock(&hc_lock);
-	wake_up(&hc_done_wait);		/* a call waiting on this service fails now */
+	wake_up_all(&hc_slot_wait);
+	for (k = 0; k < HC_SLOTS; k++)
+		wake_up_all(&hc_slots[k].done_wait);	/* calls waiting on this service fail now */
 	return 0;
 }
 
@@ -545,12 +628,21 @@ static struct miscdevice hc_dev = {
 
 int fki_hostcall_init(void)
 {
+	int i;
+
+	for (i = 0; i < HC_SLOTS; i++)
+		init_waitqueue_head(&hc_slots[i].done_wait);
 	return misc_register(&hc_dev);
 }
 
 void fki_hostcall_exit(void)
 {
+	int i;
+
 	misc_deregister(&hc_dev);
-	kvfree(hc_buf);
-	hc_buf = NULL;
+	for (i = 0; i < HC_SLOTS; i++) {
+		kvfree(hc_slots[i].buf);
+		hc_slots[i].buf = NULL;
+		hc_slots[i].cap = 0;
+	}
 }

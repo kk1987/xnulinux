@@ -39,15 +39,58 @@ extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply
 extern "C" uint64_t linux64_alias_map(const uint64_t *frames, uint64_t groups);
 extern "C" void linux64_alias_unmap(uint64_t alias, uint64_t groups);
 
-static IOLock *gCallLock;	// one host call at a time (the bounce buffers are shared)
-static uint8_t *gIn, *gOut;	// XNUDRM_MAX_MSG + header each
+static constexpr unsigned kFastSlots = 8;
+static constexpr size_t kFastBufBytes = 64 * 1024;
+static IOLock *gCallLock;	// protects the 8 MiB large bounce slot (and XnuMetalCaps one-time init)
+static uint8_t *gIn, *gOut;	// XNUDRM_MAX_MSG + header each (large slot)
+static IOLock *gFastLock;	// protects the 8-slot 64 KiB concurrent fast call pool
+static uint8_t *gFastIn[kFastSlots], *gFastOut[kFastSlots];
+static uint32_t gFastFreeMask;
 
-// A message to xnudrmd and its reply (both in gIn/gOut, under gCallLock). Returns the reply's length or -errno.
+static int callAcquire(size_t needIn, size_t needOut, uint8_t **inBuf, uint8_t **outBuf, size_t *outCap)
+{
+	if (needIn <= kFastBufBytes && needOut <= kFastBufBytes) {
+		IOLockLock(gFastLock);
+		while (gFastFreeMask == 0)
+			IOLockSleep(gFastLock, &gFastFreeMask, THREAD_UNINT);
+		int slot = __builtin_ctz(gFastFreeMask);
+		gFastFreeMask &= ~(1u << slot);
+		IOLockUnlock(gFastLock);
+		*inBuf = gFastIn[slot];
+		*outBuf = gFastOut[slot];
+		*outCap = kFastBufBytes;
+		return slot;
+	}
+	IOLockLock(gCallLock);
+	*inBuf = gIn;
+	*outBuf = gOut;
+	*outCap = sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG;
+	return -1;
+}
+
+static void callRelease(int slot)
+{
+	if (slot >= 0) {
+		IOLockLock(gFastLock);
+		gFastFreeMask |= (1u << slot);
+		IOLockWakeup(gFastLock, &gFastFreeMask, true);
+		IOLockUnlock(gFastLock);
+	} else {
+		IOLockUnlock(gCallLock);
+	}
+}
+
+// A message to xnudrmd and its reply. Returns the reply's length or -errno.
+static long hostcallBuf(const uint8_t *inBuf, unsigned long len, uint8_t *outBuf, unsigned long outCap)
+{
+	long r = linux64_hostcall(inBuf, len, outBuf, outCap);
+	if (r >= 0 && ((size_t)r < sizeof(xnudrm_hdr) || ((const xnudrm_hdr *)outBuf)->magic != XNUDRM_MAGIC)) r = -EPROTO;
+	return r;
+}
+
 static long hostcall(unsigned long len)
 {
-	long r = linux64_hostcall(gIn, len, gOut, sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
-	if (r >= 0 && ((size_t)r < sizeof(xnudrm_hdr) || ((xnudrm_hdr *)gOut)->magic != XNUDRM_MAGIC)) r = -EPROTO;
-	return r;
+	return hostcallBuf(gIn, len, gOut, sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
 }
 
 // The physical ranges of md's `size` bytes into rg (at most `max`), their count in *nr.
@@ -108,14 +151,18 @@ static void wiringDrop(Wiring *w)
 
 static bool hostHolds(const Wiring *w)
 {
-	IOLockLock(gCallLock);
-	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
-	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_GUEST_BLOB_HELD, .payload_len = (uint32_t)(w->nr * sizeof(xnudrm_range)) };
-	memcpy(gIn + sizeof(*h), w->rg, h->payload_len);
-	long n = hostcall(sizeof(*h) + h->payload_len);
-	const xnudrm_hdr *r = (const xnudrm_hdr *)gOut;
+	size_t payLen = w->nr * sizeof(xnudrm_range);
+	size_t reqLen = sizeof(xnudrm_hdr) + payLen;
+	uint8_t *inBuf, *outBuf;
+	size_t outCap;
+	int slot = callAcquire(reqLen, sizeof(xnudrm_hdr), &inBuf, &outBuf, &outCap);
+	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
+	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_GUEST_BLOB_HELD, .payload_len = (uint32_t)payLen };
+	memcpy(inBuf + sizeof(*h), w->rg, payLen);
+	long n = hostcallBuf(inBuf, reqLen, outBuf, outCap);
+	const xnudrm_hdr *r = (const xnudrm_hdr *)outBuf;
 	bool held = n < 0 || r->status || r->arg0;	// no answer: held
-	IOLockUnlock(gCallLock);
+	callRelease(slot);
 	return held;
 }
 
@@ -200,9 +247,18 @@ static bool bridgeInit()
 	if (gCallLock) return true;
 	gIn = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
 	gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
+	gFastLock = IOLockAlloc();
 	gWiringLock = IOLockAlloc();
+	if (!gIn || !gOut || !gFastLock || !gWiringLock) return false;
+	gFastFreeMask = 0;
+	for (unsigned i = 0; i < kFastSlots; i++) {
+		gFastIn[i] = (uint8_t *)IOMallocData(kFastBufBytes);
+		gFastOut[i] = (uint8_t *)IOMallocData(kFastBufBytes);
+		if (!gFastIn[i] || !gFastOut[i]) return false;
+		gFastFreeMask |= (1u << i);
+	}
 	thread_t thread;
-	if (!gIn || !gOut || !gWiringLock || kernel_thread_start(wiringThread, nullptr, &thread) != KERN_SUCCESS) return false;
+	if (kernel_thread_start(wiringThread, nullptr, &thread) != KERN_SUCCESS) return false;
 	thread_deallocate(thread);
 	gCallLock = IOLockAlloc();
 	return gCallLock != nullptr;
@@ -239,12 +295,14 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
 // A message without payload; the reply's header into *reply.
 long AGXDeviceUserClient::simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
 {
-	IOLockLock(gCallLock);
-	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
+	uint8_t *inBuf, *outBuf;
+	size_t outCap;
+	int slot = callAcquire(sizeof(xnudrm_hdr), sizeof(xnudrm_hdr), &inBuf, &outBuf, &outCap);
+	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
 	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = fClient, .arg0 = a0, .arg1 = a1 };
-	long n = hostcall(sizeof(*h));
-	if (n >= 0) *reply = *(xnudrm_hdr *)gOut;
-	IOLockUnlock(gCallLock);
+	long n = hostcallBuf(inBuf, sizeof(*h), outBuf, outCap);
+	if (n >= 0) *reply = *(xnudrm_hdr *)outBuf;
+	callRelease(slot);
 	return n;
 }
 
@@ -253,25 +311,31 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
 	user_addr_t in = a->scalarInput[0], out = a->scalarInput[2];
 	uint64_t inlen = a->scalarInput[1], outmax = a->scalarInput[3];
 	if (inlen < sizeof(xnudrm_hdr) || inlen > sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) return kIOReturnBadArgument;
-	IOLockLock(gCallLock);
+	uint8_t *inBuf, *outBuf;
+	size_t outCap;
+	/* libxnudrm passes outmax = XNUDRM_MAX_MSG + hdr; replies for inlen <= 64 KiB fit in 64 KiB fast slots. */
+	size_t maxOut = outmax < (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) ? (size_t)outmax : (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
+	size_t wantOut = (inlen <= kFastBufBytes) ? (maxOut < kFastBufBytes ? maxOut : kFastBufBytes) : maxOut;
+	int slot = callAcquire((size_t)inlen, wantOut, &inBuf, &outBuf, &outCap);
+	if (outCap > maxOut) outCap = maxOut;
 	IOReturn ret = kIOReturnSuccess;
-	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
+	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
 	long n = -1;
 	uint64_t closed = 0;
-	if (copyin(in, gIn, inlen)) { ret = kIOReturnVMError; goto out; }
+	if (copyin(in, inBuf, inlen)) { ret = kIOReturnVMError; goto out; }
 	h->magic = XNUDRM_MAGIC;
 	h->client = fClient;
 	h->payload_len = (uint32_t)(inlen - sizeof(*h));
 	if (h->op != XNUDRM_IOCTL && h->op != XNUDRM_FENCE_WAIT && h->op != XNUDRM_FENCE_CLOSE) { ret = kIOReturnUnsupported; goto out; }
-	n = hostcall(inlen);
+	n = hostcallBuf(inBuf, inlen, outBuf, outCap);
 	if (n < 0) { IOLog("XnuDrm: host call failed (%ld)\n", n); ret = kIOReturnNotResponding; goto out; }
-	if (h->op == XNUDRM_IOCTL && (h->arg0 & 0xff) == 0x09 && h->payload_len >= 4 && !((xnudrm_hdr *)gOut)->status)
-		closed = *(uint32_t *)(gIn + sizeof(*h));	// DRM_IOCTL_GEM_CLOSE's handle
+	if (h->op == XNUDRM_IOCTL && (h->arg0 & 0xff) == 0x09 && h->payload_len >= 4 && !((xnudrm_hdr *)outBuf)->status)
+		closed = *(uint32_t *)(inBuf + sizeof(*h));	// DRM_IOCTL_GEM_CLOSE's handle
 	if ((uint64_t)n > outmax) { ret = kIOReturnNoSpace; goto out; }
-	if (copyout(gOut, out, n)) { ret = kIOReturnVMError; goto out; }
+	if (copyout(outBuf, out, n)) { ret = kIOReturnVMError; goto out; }
 	a->scalarOutput[0] = n;
 out:
-	IOLockUnlock(gCallLock);
+	callRelease(slot);
 	if (closed) {
 		Wiring *w = takeBlob(closed);
 		if (w) wiringDrop(w);
