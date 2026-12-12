@@ -219,6 +219,28 @@ p = D + "/Library/LaunchDaemons/xnulinux.preboot.plist"
 with open(p, "wb") as f:
     plistlib.dump(preboot, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
+# No mobileactivationd: the hosted kernel refuses to run it (posix_spawn: EPERM), and launchd keeps its job and tries
+# again, so its Mach service stays there with nothing behind it. akd asks it for the device's identity before every
+# Apple Account request and waits 60 s for an answer each time. Without the job the lookup fails at once and akd goes
+# on with an Anisette identity instead. disabled.plist does not keep launchd from loading this job, so it is booted out.
+nomact = {"Label": "xnulinux.nomobileactivation", "RunAtLoad": True,
+          "ProgramArguments": ["/bin/launchctl", "bootout", "system/com.apple.mobileactivationd"]}
+p = D + "/Library/LaunchDaemons/xnulinux.nomobileactivation.plist"
+with open(p, "wb") as f:
+    plistlib.dump(nomact, f)
+os.chown(p, 0, 0); os.chmod(p, 0o644)
+# The Apple Account's plain two-factor flow (AuthKit's AKDisablePiggy): its piggybacking one waits for a push from the
+# trusted device that never reaches this system, and akd takes the code typed in only after that times out (600 s)
+p = D + "/Library/Preferences/.GlobalPreferences.plist"
+os.makedirs(os.path.dirname(p), exist_ok=True)
+prefs = {}
+if os.path.exists(p):
+    with open(p, "rb") as f:
+        prefs = plistlib.load(f)
+prefs["AKDisablePiggy"] = True
+with open(p, "wb") as f:
+    plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
+os.chown(p, 0, 0); os.chmod(p, 0o644)
 # No screen saver either: after its idle time (no keyboard or pointer input: a hosted system with no one at it) it plays
 # the aerial wallpaper's video, which without the GPU bridge decodes in software and takes both of a two-CPU system's
 # CPUs, then locks the session. The setting is the user's, per host (ByHost, by IOPlatformUUID), so it is made at login.
@@ -254,7 +276,8 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 with open(p, "w") as f:
     f.write("kern.memorystatus_highwater_enabled=0\n")
 os.chown(p, 0, 0); os.chmod(p, 0o644)
-print("console shell job, no screen saver, %d daemons disabled, keyboard type, sysctl.conf" % len(disabled))
+print("console shell job, no screen saver, no mobileactivationd, AKDisablePiggy, %d daemons disabled, keyboard type, "
+      "sysctl.conf" % len(disabled))
 PY
 # The boot cryptexes' contents where dyld finds them without a graft: on a Mac, dyld in launchd grafts the OS and App
 # cryptexes (Preboot/<group>/cryptex1/current/{os,app}.dmg) onto Preboot/Cryptexes/{OS,App} from the ignition blob

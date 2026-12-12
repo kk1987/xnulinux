@@ -223,15 +223,19 @@ check "the user is set up on the Data volume from the system volume's template, 
   "^sudo -n python3 tools/hosted/gui-user.py $ST/data $ST/sys/System/Library/User Template\$"
 check 'the old keybag is gone, and the app of $APPS (taken beside the caller'"'"'s W, not the staging directory) is installed' eval \
   '[ ! -e "$T/vols/data/private/var/keybags/old.kb" ] && [ "$(cat "$T/vols/data/Applications/Example.app/marker")" = "an app" ]'
-check 'the console shell job, the other jobs, the disabled daemons, the keyboard type and sysctl.conf are on the disk' python3 - "$T/vols/data" <<'EOF'
+check 'the console shell job, the other jobs, the disabled daemons, AKDisablePiggy, the keyboard type and sysctl.conf are on the disk' python3 - "$T/vols/data" <<'EOF'
 import plistlib, sys
 D = sys.argv[1]
 load = lambda p: plistlib.load(open(f'{D}/{p}', 'rb'))
 shell = load('Library/LaunchDaemons/xnulinux.shell.plist')
 assert shell['Label'] == 'xnulinux.shell' and shell['ProgramArguments'] == ['/bin/bash', '-i'] and shell['StandardInPath'] == '/dev/console', shell
 for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'), ('Library/LaunchDaemons/xnulinux.preboot.plist', 'xnulinux.preboot'),
-                 ('Library/LaunchAgents/xnulinux.nosaver.plist', 'xnulinux.nosaver')):
+                 ('Library/LaunchAgents/xnulinux.nosaver.plist', 'xnulinux.nosaver'),
+                 ('Library/LaunchDaemons/xnulinux.nomobileactivation.plist', 'xnulinux.nomobileactivation')):
     assert load(p)['Label'] == label, p
+assert load('Library/LaunchDaemons/xnulinux.nomobileactivation.plist')['ProgramArguments'] == \
+    ['/bin/launchctl', 'bootout', 'system/com.apple.mobileactivationd']
+assert load('Library/Preferences/.GlobalPreferences.plist')['AKDisablePiggy'] is True
 dis = load('private/var/db/com.apple.xpc.launchd/disabled.plist')
 assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd') is True, dis
 assert dis.get('com.apple.audio.coreaudiod') is True and dis.get('com.apple.audiomxd') is True, dis	# no audio parts
