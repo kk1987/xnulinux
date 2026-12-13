@@ -341,7 +341,13 @@ private:
     bool fPresenter, fCopying;
     void pollPresenter();
     bool publish(IOSurface *surface);
-    void publishScanout(bool begin);
+    void publishScanout(bool begin, IOSurface *surface = nullptr);
+    // xnulinux: the size of the frame the host shows, which a scaled mode makes other than the timing's. The cursor's
+    // position and image come in the timing's pixels and go to the host in the frame's.
+    uint32_t fFrameW, fFrameH;
+    void takeFrameSize(uint64_t width, uint64_t height);
+    int32_t frameX(int32_t x) const {return fFrameW && fFrameW != fVideo.v_width ? static_cast<int32_t>(static_cast<int64_t>(x) * fFrameW / static_cast<int64_t>(fVideo.v_width)) : x;}
+    int32_t frameY(int32_t y) const {return fFrameH && fFrameH != fVideo.v_height ? static_cast<int32_t>(static_cast<int64_t>(y) * fFrameH / static_cast<int64_t>(fVideo.v_height)) : y;}
     void releasePublished(Published &slot);
     IOMemoryMap *fControlMap;
     volatile FramebufferControl *fControl;
@@ -721,17 +727,26 @@ void XnuDisplay::releasePublished(Published &slot)
     slot = {};
 }
 
-void XnuDisplay::publishScanout(bool begin)
+// xnulinux: the frame is the part of the scanout the copy fills. A scaled mode's desktop is smaller than the timing (a
+// 1504x940 point mode renders 3008x1880 for the 3840x2400 timing): the copy puts it in the top left corner, and the host
+// scales that part to its window, as the pointer's absolute coordinates expect.
+void XnuDisplay::publishScanout(bool begin, IOSurface *surface)
 {
     if (!fControl)
         return;
     if (begin) {
+        uint64_t width = surface ? ioSurfaceWidth(surface) : 0, height = surface ? ioSurfaceHeight(surface) : 0;
+        if (!width || width > fVideo.v_width)
+            width = fVideo.v_width;
+        if (!height || height > fVideo.v_height)
+            height = fVideo.v_height;
         fControl->frameSeq = fControl->frameSeq | 1;
         __sync_synchronize();
         fControl->frameID = 0;
-        fControl->frameWidth = static_cast<uint32_t>(fVideo.v_width);
-        fControl->frameHeight = static_cast<uint32_t>(fVideo.v_height);
+        fControl->frameWidth = static_cast<uint32_t>(width);
+        fControl->frameHeight = static_cast<uint32_t>(height);
         fControl->frameRowBytes = static_cast<uint32_t>(fVideo.v_rowBytes);
+        takeFrameSize(width, height);
         fControl->frameOffset = 0;
         fControl->frameRanges = 0;
         return;
@@ -740,7 +755,17 @@ void XnuDisplay::publishScanout(bool begin)
     fControl->frameSeq = (fControl->frameSeq | 1) + 1;
 }
 
-// Names the surface's own pages as the frame. False: this one is to be copied.
+void XnuDisplay::takeFrameSize(uint64_t width, uint64_t height)
+{
+    if (width == (fFrameW ? fFrameW : fVideo.v_width) && height == (fFrameH ? fFrameH : fVideo.v_height))
+        return;
+    fFrameW = static_cast<uint32_t>(width);
+    fFrameH = static_cast<uint32_t>(height);
+    fCursorSeed = 0;   // the cursor's image again, at the frame's scale, when WindowServer next shows it
+}
+
+// Names the surface's own pages as the frame. False: this one is to be copied. xnulinux: of any size, since in a scaled mode
+// WindowServer's desktop is smaller or larger than the timing, for the display to scale; the host scales it to its window.
 bool XnuDisplay::publish(IOSurface *surface)
 {
     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
@@ -754,7 +779,7 @@ bool XnuDisplay::publish(IOSurface *surface)
         rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
         format = kFormatBGRA;
     }
-    if (!fControl || !memory || format != kFormatBGRA || width != fVideo.v_width || height != fVideo.v_height || rowBytes < width * 4 ||
+    if (!fControl || !memory || format != kFormatBGRA || !width || !height || width > 16384 || height > 16384 || rowBytes < width * 4 ||
         (rowBytes & 3) || (base & 3))
         return false;
     Published *slot = nullptr, *oldest = &fPublished[0];
@@ -815,6 +840,7 @@ bool XnuDisplay::publish(IOSurface *surface)
               slot->id, length, count);
     }
     slot->used = ++fPublishedClock;
+    takeFrameSize(width, height);
     fControl->frameSeq = fControl->frameSeq | 1;
     __sync_synchronize();
     fControl->frameID = slot->id;
@@ -1023,7 +1049,7 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long 
     if (!fGpu.ready()) {
         int32_t cx = fCursorX + fCursorOffsetX + static_cast<int32_t>(fCursorCropX);
         int32_t cy = fCursorY + fCursorOffsetY + static_cast<int32_t>(fCursorCropY);
-        linux64_fb_cursor(0, 0, cx, cy, (fCursorVisible ? 1u : 0u) | 2u, nullptr);
+        linux64_fb_cursor(0, 0, frameX(cx), frameY(cy), (fCursorVisible ? 1u : 0u) | 2u, nullptr);
         return kIOReturnSuccess;
     }
     return moveCursor(changed);
@@ -1074,7 +1100,7 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
         if (!fGpu.ready()) {
             int32_t cx = fCursorX + fCursorOffsetX + static_cast<int32_t>(fCursorCropX);
             int32_t cy = fCursorY + fCursorOffsetY + static_cast<int32_t>(fCursorCropY);
-            linux64_fb_cursor(0, 0, cx, cy, 1u | 2u, nullptr);
+            linux64_fb_cursor(0, 0, frameX(cx), frameY(cy), 1u | 2u, nullptr);
             return;
         }
         moveCursor(hidden);
@@ -1109,15 +1135,25 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
             fCursorVisible = false;
             linux64_fb_cursor(0, 0, 0, 0, 0, nullptr);
         } else {
-            uint32_t cw = right - left + 1;
-            uint32_t ch = bottom - top + 1;
+            const uint32_t sw = right - left + 1, sh = bottom - top + 1;   // in the timing's pixels
+            uint32_t cw = static_cast<uint32_t>(frameX(static_cast<int32_t>(sw))), ch = static_cast<uint32_t>(frameY(static_cast<int32_t>(sh)));
+            if (!cw) cw = 1;
+            if (!ch) ch = 1;
             if (cw > kMaxCur) cw = kMaxCur;
             if (ch > kMaxCur) ch = kMaxCur;
-            for (uint32_t row = 0; row < ch; row++)
-                memcpy(fHostCursorBuf + row * cw * 4, source + (row + top) * stride + left * 4, cw * 4);
+            if (cw == sw && ch == sh) {
+                for (uint32_t row = 0; row < ch; row++)
+                    memcpy(fHostCursorBuf + row * cw * 4, source + (row + top) * stride + left * 4, cw * 4);
+            } else {   // a scaled mode: the frame's pixels, nearest sample
+                for (uint32_t row = 0; row < ch; row++) {
+                    const uint8_t *line = source + (top + row * sh / ch) * stride + left * 4;
+                    for (uint32_t col = 0; col < cw; col++)
+                        memcpy(fHostCursorBuf + (row * cw + col) * 4, line + (col * sw / cw) * 4, 4);
+                }
+            }
             map->release();
-            int32_t hotX = -x - static_cast<int32_t>(left);
-            int32_t hotY = -y - static_cast<int32_t>(top);
+            int32_t hotX = frameX(-x - static_cast<int32_t>(left));
+            int32_t hotY = frameY(-y - static_cast<int32_t>(top));
             if (hotX < 0) hotX = 0;
             if (hotX >= static_cast<int32_t>(cw)) hotX = static_cast<int32_t>(cw) - 1;
             if (hotY < 0) hotY = 0;
@@ -1129,8 +1165,8 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
             fCursorVisible = true;
             fCursorUpdates++;
             linux64_fb_cursor(cw, ch, hotX, hotY, 1, fHostCursorBuf);
-            linux64_fb_cursor(0, 0, fCursorX + fCursorOffsetX + static_cast<int32_t>(left),
-                              fCursorY + fCursorOffsetY + static_cast<int32_t>(top), 1u | 2u, nullptr);
+            linux64_fb_cursor(0, 0, frameX(fCursorX + fCursorOffsetX + static_cast<int32_t>(left)),
+                              frameY(fCursorY + fCursorOffsetY + static_cast<int32_t>(top)), 1u | 2u, nullptr);
         }
         reinterpret_cast<OSObject *>(surface)->retain();
         if (fCursorSurface)
@@ -1389,7 +1425,7 @@ void XnuDisplay::copyLoop()
         const bool composite = under.surface && composites(surface, under);
         if ((refresh ? !framePending(surface) : awaitFrame(surface)) &&
             (composite || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
-            publishScanout(true);
+            publishScanout(true, surface);
             copySurface(surface, refresh, composite ? &under : nullptr);
             publishScanout(false);
         }
