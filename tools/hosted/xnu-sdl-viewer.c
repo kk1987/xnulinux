@@ -27,12 +27,18 @@
 #include <unistd.h>
 
 /* /dev/xnu-fb (fki-ko/fki_fb.c): read() gives struct fki_fb_info (32 bytes legacy, 48 bytes with seq/cursor_seq,
- * or 72 bytes with live guest cursor position); poll() sleeps until a new frame or cursor arrives. */
+ * 72 bytes with live guest cursor position, or 88 bytes with zero-copy IOSurface slot info); poll() sleeps until a new
+ * frame, cursor change, or slot invalidation arrives. */
+#define FKI_FB_SLOTS 8
+#define FKI_FB_SLOT_STRIDE (64UL << 20)
 struct xnu_fb_info {
 	uint32_t width, height, stride, flags;
 	uint64_t size, seq, cursor_seq, cursor_pos_seq;
 	int32_t cursor_x, cursor_y;
 	uint32_t cursor_visible, has_cursor_pos;
+	int32_t active_slot;
+	uint32_t active_offset;
+	uint64_t active_gen;
 };
 struct fki_fb_info {
 	uint32_t magic, width, height, stride, format, reserved;
@@ -42,6 +48,9 @@ struct fki_fb_info {
 	uint64_t cursor_pos_seq;
 	int32_t cursor_x, cursor_y;
 	uint32_t cursor_visible, cursor_pad;
+	int32_t active_slot;
+	uint32_t active_offset;
+	uint64_t active_gen;
 };
 #define FKI_FB_MAGIC 0x62664b46u
 #define FKI_FB_CURSOR_MAX 128
@@ -53,6 +62,9 @@ struct fki_fb_cursor_req {
 	uint64_t pixels_ptr;
 };
 #define FKI_FB_GET_CURSOR _IOWR('F', 1, struct fki_fb_cursor_req)
+/* this program shows WindowServer's surfaces itself: counted at least every 200 ms, XnuDisplay names them instead of
+ * copying each frame into the framebuffer (fki_fb_export_ctl in fki-ko/fki.h) */
+#define FKI_FB_BEAT _IO('F', 2)
 
 static int fb_get_info(int fd, struct xnu_fb_info *info)
 {
@@ -73,8 +85,23 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 		.cursor_y = n >= 64 ? fi.cursor_y : 0,
 		.cursor_visible = n >= 68 ? fi.cursor_visible : 1u,
 		.has_cursor_pos = n >= 68 ? 1u : 0u,
+		.active_slot = n >= 88 ? fi.active_slot : -1,
+		.active_offset = n >= 88 ? fi.active_offset : 0u,
+		.active_gen = n >= 88 ? fi.active_gen : 0u,
 	};
 	return 0;
+}
+
+static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS], uint64_t gens[FKI_FB_SLOTS])
+{
+	for (int s = 0; s < FKI_FB_SLOTS; s++) {
+		if (maps[s]) {
+			munmap(maps[s], sizes[s]);
+			maps[s] = NULL;
+		}
+		sizes[s] = 0;
+		gens[s] = 0;
+	}
 }
 
 /* SDL2 ABI constants (from SDL2 2.x headers, stable across 2.0..2.30). */
@@ -1475,31 +1502,215 @@ static int probe_idle_slice(const uint8_t *src, const uint8_t *shadow, int width
 	return 0;
 }
 
+/*
+ * Zero-copy frames (fki_fb.c slots) are WindowServer's own IOSurfaces. XnuDisplay completes a swap before its pixels are
+ * drawn, so WindowServer may draw a later frame into a presented surface about one frame period after it is shown: a
+ * viewer that reads it late (waiting for its frame slot, a vsync'd present, three passes over 16 MB and the texture
+ * upload) shows a torn mix of two frames. The watcher thread therefore copies each new frame whole into a private
+ * snapshot the moment /dev/xnu-fb wakes it (one memcpy, about a millisecond), and the main thread draws from that.
+ * Two snapshot buffers: the main thread holds one (busy) while the watcher fills the other.
+ */
+struct fb_snapshots {
+	pthread_mutex_t lock;
+	uint8_t *buf[2];
+	size_t cap[2];
+	uint32_t width[2], height[2], stride[2];
+	uint64_t seq[2];
+	int ready;	/* the newest complete snapshot not yet taken by the main thread, or -1 */
+	int busy;	/* the snapshot the main thread is drawing from, or -1 */
+	/* statistics since the last report (fb_stats_report), under lock */
+	uint64_t guest_frames;		/* fki_fb_info.seq advanced by */
+	uint64_t taken;			/* snapshots made */
+	uint64_t missed;		/* guest frames never snapshotted (seq jumped by more than one) */
+	uint64_t replaced;		/* snapshots overwritten before the main thread drew them */
+	uint64_t rewritten;		/* surfaces already changing again right after the copy: a late read would tear */
+	uint64_t copy_ns, copy_max_ns;
+	uint64_t wake_ns, wake_max_ns;	/* from poll() waking to the snapshot being ready */
+	uint64_t last_seq;
+};
+
 struct fb_watcher_ctx {
 	int fb_fd;
 	int (*push_event)(union sdl_event *);
 	volatile sig_atomic_t remap_needed;
 	volatile sig_atomic_t stop_watcher;
+	int zerocopy;		/* snapshot zero-copy slots (0: XNU_FB_ZEROCOPY=0, the viewer reads the legacy copy) */
+	struct fb_snapshots *snaps;
+	void *maps[FKI_FB_SLOTS];	/* the watcher's own slot mappings */
+	size_t map_sizes[FKI_FB_SLOTS];
+	uint64_t map_gens[FKI_FB_SLOTS];
 };
+
+/* Copy the active slot's frame into a snapshot buffer. Returns 1 if a snapshot was published. */
+static int fb_snapshot_frame(struct fb_watcher_ctx *ctx, const struct xnu_fb_info *info, uint64_t woke_ns)
+{
+	struct fb_snapshots *sn = ctx->snaps;
+	int s = info->active_slot;
+	if (s < 0 || s >= FKI_FB_SLOTS || !info->size || !info->width || !info->height)
+		return 0;
+	uint32_t stride = info->stride ? info->stride : info->width * 4u;
+	size_t need = (size_t)stride * info->height;
+	if (!ctx->maps[s] || ctx->map_gens[s] != info->active_gen || ctx->map_sizes[s] != (size_t)info->size) {
+		if (ctx->maps[s])
+			munmap(ctx->maps[s], ctx->map_sizes[s]);
+		ctx->maps[s] = mmap(NULL, (size_t)info->size, PROT_READ, MAP_SHARED, ctx->fb_fd,
+				    (off_t)(s + 1) * (off_t)FKI_FB_SLOT_STRIDE);
+		if (ctx->maps[s] == MAP_FAILED) {
+			ctx->maps[s] = NULL;
+			ctx->map_sizes[s] = 0;
+			ctx->map_gens[s] = 0;
+			return 0;
+		}
+		ctx->map_sizes[s] = (size_t)info->size;
+		ctx->map_gens[s] = info->active_gen;
+	}
+	if ((size_t)info->active_offset + need > ctx->map_sizes[s])
+		return 0;
+	const uint8_t *src = (const uint8_t *)ctx->maps[s] + info->active_offset;
+
+	pthread_mutex_lock(&sn->lock);
+	int w = sn->busy == 0 ? 1 : sn->busy == 1 ? 0 : (sn->ready == 0 ? 1 : 0);
+	if (sn->ready == w) {
+		sn->ready = -1;
+		sn->replaced++;
+	}
+	pthread_mutex_unlock(&sn->lock);
+	if (sn->cap[w] < need) {
+		uint8_t *nb = realloc(sn->buf[w], need);
+		if (!nb)
+			return 0;
+		sn->buf[w] = nb;
+		sn->cap[w] = need;
+	}
+	uint64_t t0 = monotonic_ns();
+	memcpy(sn->buf[w], src, need);
+	uint64_t t1 = monotonic_ns();
+	/* Did WindowServer start drawing into the surface while we copied? Sample 32 rows, 256 bytes each. */
+	int changed = 0;
+	for (uint32_t k = 0; k < 32 && !changed; k++) {
+		uint32_t y = (uint32_t)(((uint64_t)k * info->height) / 32u);
+		size_t off = (size_t)y * stride + (size_t)((k * 997u) % (stride > 256 ? stride - 256 : 1)) / 4u * 4u;
+		if (memcmp(sn->buf[w] + off, src + off, 256) != 0)
+			changed = 1;
+	}
+
+	pthread_mutex_lock(&sn->lock);
+	sn->width[w] = info->width;
+	sn->height[w] = info->height;
+	sn->stride[w] = stride;
+	sn->seq[w] = info->seq;
+	sn->ready = w;
+	sn->taken++;
+	if (sn->last_seq && info->seq > sn->last_seq) {
+		sn->guest_frames += info->seq - sn->last_seq;
+		sn->missed += info->seq - sn->last_seq - 1;
+	}
+	sn->last_seq = info->seq;
+	sn->rewritten += (uint64_t)changed;
+	sn->copy_ns += t1 - t0;
+	if (t1 - t0 > sn->copy_max_ns)
+		sn->copy_max_ns = t1 - t0;
+	sn->wake_ns += t1 - woke_ns;
+	if (t1 - woke_ns > sn->wake_max_ns)
+		sn->wake_max_ns = t1 - woke_ns;
+	pthread_mutex_unlock(&sn->lock);
+	return 1;
+}
+
+static void fb_watcher_unmap(struct fb_watcher_ctx *ctx)
+{
+	for (int s = 0; s < FKI_FB_SLOTS; s++) {
+		if (ctx->maps[s])
+			munmap(ctx->maps[s], ctx->map_sizes[s]);
+		ctx->maps[s] = NULL;
+		ctx->map_sizes[s] = 0;
+		ctx->map_gens[s] = 0;
+	}
+}
 
 static void *fb_watcher_thread(void *arg)
 {
 	struct fb_watcher_ctx *ctx = (struct fb_watcher_ctx *)arg;
 	struct pollfd pfd = { .fd = ctx->fb_fd, .events = POLLIN };
+	uint64_t last_seq = 0;
 	while (!g_stop && !ctx->stop_watcher) {
 		int r = poll(&pfd, 1, 200);
+		if (ctx->zerocopy)
+			ioctl(ctx->fb_fd, FKI_FB_BEAT);
 		if (r > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
-			if (pfd.revents & POLLHUP)
+			uint64_t woke = monotonic_ns();
+			if (pfd.revents & POLLHUP) {
 				ctx->remap_needed = 1;
+				fb_watcher_unmap(ctx);
+			}
+			/* Reading the info clears the poll state for this file (fb_read), so no pause is needed before the
+			 * next poll() as long as the read works. */
+			struct xnu_fb_info info;
+			int read_ok = ctx->snaps && fb_get_info(ctx->fb_fd, &info) == 0;
+			if (read_ok && ctx->zerocopy && info.seq != last_seq && info.active_slot >= 0) {
+				if (fb_snapshot_frame(ctx, &info, woke))
+					last_seq = info.seq;
+			} else if (read_ok && info.active_slot < 0) {
+				last_seq = 0;
+			}
 			union sdl_event uev = {0};
 			uev.type = SDL_USEREVENT;
 			ctx->push_event(&uev);
-			/* Wait briefly so the main thread's pread() clears the poll state before we re-poll. */
-			struct timespec ts = { 0, 2000000 }; /* 2 ms */
-			nanosleep(&ts, NULL);
+			if (!read_ok) {
+				struct timespec ts = { 0, 2000000 }; /* 2 ms: let the main thread's read clear the poll state */
+				nanosleep(&ts, NULL);
+			}
 		}
 	}
+	fb_watcher_unmap(ctx);
 	return NULL;
+}
+
+/* Display statistics, logged every 10 s while frames arrive (or always with XNU_VIEWER_STATS=1). */
+struct fb_render_stats {
+	uint64_t presents, frames_drawn, upload_ns, upload_max_ns, present_ns, present_max_ns;
+	uint64_t second_start_ns, second_frames, peak_fps;
+	uint64_t report_ns;
+};
+
+static void fb_stats_report(struct fb_snapshots *sn, struct fb_render_stats *rs, uint64_t now, int always, int zerocopy)
+{
+	if (!rs->report_ns) {
+		rs->report_ns = now;
+		return;
+	}
+	if (now - rs->report_ns < 10000000000ULL)
+		return;
+	double secs = (double)(now - rs->report_ns) / 1e9;
+	rs->report_ns = now;
+	uint64_t taken = 0, missed = 0, replaced = 0, rewritten = 0, gframes = 0, cns = 0, cmax = 0, wns = 0, wmax = 0;
+	if (sn) {
+		pthread_mutex_lock(&sn->lock);
+		taken = sn->taken; missed = sn->missed; replaced = sn->replaced; rewritten = sn->rewritten;
+		gframes = sn->guest_frames; cns = sn->copy_ns; cmax = sn->copy_max_ns; wns = sn->wake_ns; wmax = sn->wake_max_ns;
+		sn->taken = sn->missed = sn->replaced = sn->rewritten = sn->guest_frames = 0;
+		sn->copy_ns = sn->copy_max_ns = sn->wake_ns = sn->wake_max_ns = 0;
+		pthread_mutex_unlock(&sn->lock);
+	}
+	if (rs->frames_drawn || taken || always)
+		fprintf(stderr,
+			"xnu-sdl-viewer: stats %.0fs (%s): guest frames %llu, snapshots %llu (missed %llu, replaced %llu, "
+			"surface rewritten right after copy %llu), copy mean %llu us max %llu us, wake-to-snapshot mean %llu us "
+			"max %llu us; drawn %llu (%.1f/s, peak %llu/s), presents %llu, scan+upload mean %llu us max %llu us, "
+			"present mean %llu us max %llu us\n",
+			secs, zerocopy ? "zero-copy snapshots" : "legacy copy",
+			(unsigned long long)gframes, (unsigned long long)taken, (unsigned long long)missed,
+			(unsigned long long)replaced, (unsigned long long)rewritten,
+			(unsigned long long)(taken ? cns / taken / 1000 : 0), (unsigned long long)(cmax / 1000),
+			(unsigned long long)(taken ? wns / taken / 1000 : 0), (unsigned long long)(wmax / 1000),
+			(unsigned long long)rs->frames_drawn, (double)rs->frames_drawn / secs, (unsigned long long)rs->peak_fps,
+			(unsigned long long)rs->presents,
+			(unsigned long long)(rs->frames_drawn ? rs->upload_ns / rs->frames_drawn / 1000 : 0),
+			(unsigned long long)(rs->upload_max_ns / 1000),
+			(unsigned long long)(rs->presents ? rs->present_ns / rs->presents / 1000 : 0),
+			(unsigned long long)(rs->present_max_ns / 1000));
+	rs->presents = rs->frames_drawn = rs->upload_ns = rs->upload_max_ns = rs->present_ns = rs->present_max_ns = 0;
+	rs->peak_fps = 0;
 }
 
 /*
@@ -1738,10 +1949,13 @@ int main(int argc, char **argv)
 
 	int fb_fd = -1;
 	int is_dev_fb = 0;
-	struct xnu_fb_info fb_info = {0};
+	struct xnu_fb_info fb_info = { .active_slot = -1 };
 	size_t fb_map_bytes = 0;
 	uint32_t fb_stride = 0;
 	void *fb_map = NULL;
+	void *slot_maps[FKI_FB_SLOTS] = {0};
+	size_t slot_sizes[FKI_FB_SLOTS] = {0};
+	uint64_t slot_gens[FKI_FB_SLOTS] = {0};
 
 	if (!user_fb) {
 		if (probe_dev_fb("/dev/xnu-fb", &fb_fd, &fb_info) == 0) {
@@ -1782,7 +1996,7 @@ int main(int argc, char **argv)
 			height = (int)fb_info.height;
 		fb_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 		fb_map_bytes = (size_t)fb_info.size;
-		if (fb_map_bytes > 0) {
+		if (fb_map_bytes > 0 && fb_info.active_slot < 0) {
 			fb_map = mmap(NULL, fb_map_bytes, PROT_READ, MAP_SHARED, fb_fd, 0);
 			if (fb_map == MAP_FAILED) {
 				fprintf(stderr, "mmap(%s): %s\n", fb_path, strerror(errno));
@@ -1958,7 +2172,13 @@ int main(int argc, char **argv)
 	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
 	pthread_t watcher_tid;
 	int watcher_started = 0;
-	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent };
+	const char *env_zc = getenv("XNU_FB_ZEROCOPY");
+	int fb_zerocopy = !(env_zc && env_zc[0] == '0');	/* 0: read the guest's legacy copy (A/B, or if snapshots tear) */
+	int stats_always = env_truthy("XNU_VIEWER_STATS");
+	static struct fb_snapshots snaps = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = -1, .busy = -1 };
+	struct fb_render_stats rstats = {0};
+	struct fb_watcher_ctx watcher_ctx = { .fb_fd = fb_fd, .push_event = sdl.PushEvent, .zerocopy = fb_zerocopy,
+					      .snaps = &snaps };
 	if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent &&
 	    pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
 		watcher_started = 1;
@@ -2067,6 +2287,11 @@ int main(int argc, char **argv)
 				watcher_started = 0;
 				watcher_ctx.stop_watcher = 0;
 			}
+			pthread_mutex_lock(&snaps.lock);
+			snaps.ready = -1;
+			snaps.last_seq = 0;
+			pthread_mutex_unlock(&snaps.lock);
+			unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
 			if (fb_map) {
 				munmap(fb_map, fb_map_bytes);
 				fb_map = NULL;
@@ -2139,6 +2364,7 @@ int main(int argc, char **argv)
 			if (is_dev_fb && fb_fd >= 0) {
 				if (watcher_ctx.remap_needed) {
 					watcher_ctx.remap_needed = 0;
+					unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
 					if (fb_map) {
 						munmap(fb_map, fb_map_bytes);
 						fb_map = NULL;
@@ -2177,6 +2403,7 @@ int main(int argc, char **argv)
 					fb_stride = new_stride;
 					if (!user_width && !user_height && fb_info.width > 0 && fb_info.height > 0 &&
 					    ((int)fb_info.width != width || (int)fb_info.height != height)) {
+						int old_scale_div = width >= 2000 ? 2 : 1;
 						width = (int)fb_info.width;
 						height = (int)fb_info.height;
 						void *new_tex = sdl.CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
@@ -2188,27 +2415,102 @@ int main(int argc, char **argv)
 							need_coord_refresh = 1;
 							force_full = 1;
 						}
+						if (cursor_buf && fb_info.cursor_seq && (width >= 2000 ? 2 : 1) != old_scale_div) {
+							update_guest_cursor(&sdl, ren, fb_fd, &guest_cursor, &cur_ov, cursor_buf,
+									    width >= 2000 ? 2 : 1, tp_grabbed);
+							cursor_overlay_dirty = 1;
+						}
 					}
 				} else {
 					/* Guest stopped / unexported: release refcounted framebuffer pages immediately. */
+					unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
 					if (fb_map) {
 						munmap(fb_map, fb_map_bytes);
 						fb_map = NULL;
 					}
 					fb_map_bytes = 0;
+					fb_info.active_slot = -1;
 					use_fb_events = 0;
 					last_seq = 0;
 					force_full = 1;
 				}
 			}
 
-			refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
-			if (fb_map && fb_map_bytes >= (size_t)height * (size_t)fb_stride) {
-				if (shadow_bytes != fb_map_bytes) {
-					uint8_t *ns = realloc(shadow, fb_map_bytes);
+			const uint8_t *src = NULL;
+			size_t src_bytes = 0;
+			int snap_idx = -1;
+			int zc_active = is_dev_fb && fb_fd >= 0 && fb_zerocopy && fb_info.active_slot >= 0 &&
+					fb_info.active_slot < FKI_FB_SLOTS && fb_info.size > 0;
+			if (zc_active && watcher_started) {
+				/* Draw from the watcher's snapshot (see struct fb_snapshots); with no new one, from the shadow,
+				 * which holds what the texture shows. */
+				if (fb_map) {
+					munmap(fb_map, fb_map_bytes);
+					fb_map = NULL;
+				}
+				unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
+				pthread_mutex_lock(&snaps.lock);
+				if (snaps.ready >= 0) {
+					int r = snaps.ready;
+					snaps.ready = -1;
+					if (snaps.width[r] == (uint32_t)width && snaps.height[r] == (uint32_t)height &&
+					    snaps.stride[r] == fb_stride) {
+						snaps.busy = r;
+						snap_idx = r;
+					}
+				}
+				pthread_mutex_unlock(&snaps.lock);
+				if (snap_idx >= 0) {
+					src = snaps.buf[snap_idx];
+					src_bytes = (size_t)fb_stride * (size_t)height;
+					seq_changed = 1;
+				} else if (shadow && shadow_bytes >= (size_t)fb_stride * (size_t)height) {
+					src = shadow;
+					src_bytes = shadow_bytes;
+					seq_changed = 0;
+				}
+			} else if (zc_active) {
+				/* Zero-copy IOSurface slot active: release legacy offset-0 mapping so guest skips copySurface(). */
+				if (fb_map) {
+					munmap(fb_map, fb_map_bytes);
+					fb_map = NULL;
+				}
+				int s = fb_info.active_slot;
+				if (!slot_maps[s] || slot_gens[s] != fb_info.active_gen || slot_sizes[s] != (size_t)fb_info.size) {
+					if (slot_maps[s]) {
+						munmap(slot_maps[s], slot_sizes[s]);
+						slot_maps[s] = NULL;
+					}
+					void *m = mmap(NULL, (size_t)fb_info.size, PROT_READ, MAP_SHARED, fb_fd,
+						       (off_t)(s + 1) * (off_t)FKI_FB_SLOT_STRIDE);
+					if (m != MAP_FAILED) {
+						slot_maps[s] = m;
+						slot_sizes[s] = (size_t)fb_info.size;
+						slot_gens[s] = fb_info.active_gen;
+					} else {
+						slot_sizes[s] = 0;
+						slot_gens[s] = 0;
+					}
+				}
+				if (slot_maps[s] && fb_info.active_offset < slot_sizes[s]) {
+					src = (const uint8_t *)slot_maps[s] + fb_info.active_offset;
+					src_bytes = slot_sizes[s] - fb_info.active_offset;
+				}
+			} else {
+				refresh_fb_map(fb_path, is_dev_fb, &fb_map_bytes, &fb_fd, &fb_map);
+				if (fb_map) {
+					src = (const uint8_t *)fb_map;
+					src_bytes = fb_map_bytes;
+				}
+			}
+
+			size_t frame_need = (size_t)height * (size_t)fb_stride;
+			if (src && src_bytes >= frame_need) {
+				if (shadow_bytes != frame_need) {
+					uint8_t *ns = realloc(shadow, frame_need);
 					if (ns) {
 						shadow = ns;
-						shadow_bytes = fb_map_bytes;
+						shadow_bytes = frame_need;
 					} else {
 						free(shadow);
 						shadow = NULL;
@@ -2217,7 +2519,6 @@ int main(int argc, char **argv)
 					force_full = 1;
 				}
 
-				const uint8_t *src = (const uint8_t *)fb_map;
 				struct dirty_band bands[MAX_DIRTY_BANDS];
 				int nbands = 0;
 
@@ -2247,6 +2548,7 @@ int main(int argc, char **argv)
 				}
 
 				if (nbands > 0 || cursor_overlay_dirty) {
+					uint64_t up0 = monotonic_ns();
 					for (int bi = 0; bi < nbands; bi++) {
 						int y0 = bands[bi].y0;
 						int y1 = bands[bi].y1;
@@ -2254,7 +2556,7 @@ int main(int argc, char **argv)
 						int x1 = bands[bi].x1;
 						size_t span_bytes = (size_t)(x1 - x0) * 4u;
 						size_t x_byte = (size_t)x0 * 4u;
-						if (shadow) {
+						if (shadow && src != shadow) {
 							for (int y = y0; y <= y1; y++) {
 								size_t off = (size_t)y * (size_t)fb_stride + x_byte;
 								memcpy(shadow + off, src + off, span_bytes);
@@ -2264,6 +2566,20 @@ int main(int argc, char **argv)
 						sdl.UpdateTexture(tex, &rect,
 								  src + (size_t)y0 * (size_t)fb_stride + x_byte,
 								  (int)fb_stride);
+					}
+					uint64_t up1 = monotonic_ns();
+					if (nbands > 0) {
+						rstats.frames_drawn++;
+						rstats.upload_ns += up1 - up0;
+						if (up1 - up0 > rstats.upload_max_ns)
+							rstats.upload_max_ns = up1 - up0;
+						if (up1 - rstats.second_start_ns >= 1000000000ULL) {
+							if (rstats.second_frames > rstats.peak_fps)
+								rstats.peak_fps = rstats.second_frames;
+							rstats.second_start_ns = up1;
+							rstats.second_frames = 0;
+						}
+						rstats.second_frames++;
 					}
 					if (force_full)
 						sdl.RenderClear(ren);
@@ -2277,11 +2593,24 @@ int main(int argc, char **argv)
 						};
 						sdl.RenderCopy(ren, cur_ov.tex, NULL, &cdst);
 					}
+					uint64_t pr0 = monotonic_ns();
 					sdl.RenderPresent(ren);
+					uint64_t pr1 = monotonic_ns();
+					rstats.presents++;
+					rstats.present_ns += pr1 - pr0;
+					if (pr1 - pr0 > rstats.present_max_ns)
+						rstats.present_max_ns = pr1 - pr0;
 					if (nbands > 0)
 						force_full = 0;
 				}
 			}
+			if (snap_idx >= 0) {
+				pthread_mutex_lock(&snaps.lock);
+				snaps.busy = -1;
+				pthread_mutex_unlock(&snaps.lock);
+			}
+			fb_stats_report(watcher_started && zc_active ? &snaps : NULL, &rstats, monotonic_ns(), stats_always,
+					zc_active);
 		}
 
 		now = monotonic_ns();
@@ -2330,6 +2659,7 @@ int main(int argc, char **argv)
 	release_held_mods(&vi);
 	free(shadow);
 
+	unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
 	if (fb_map)
 		munmap(fb_map, fb_map_bytes);
 	if (fb_fd >= 0)

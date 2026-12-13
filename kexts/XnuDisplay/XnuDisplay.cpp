@@ -813,6 +813,7 @@ bool XnuDisplay::publish(IOSurface *surface)
     __sync_synchronize();
     fControl->frameSeq = (fControl->frameSeq | 1) + 1;
     fPublishes++;
+    linux64_fb_notify();   // xnulinux: /dev/xnu-fb takes the frame from the control words now
     return true;
 }
 
