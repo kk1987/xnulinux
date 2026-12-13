@@ -11,6 +11,7 @@ bridged to the Linux host's PipeWire over a single UDP socket:
 Playback:  apps → coreaudiod → XnuAudio.driver → XAU1 UDP → 192.168.77.1:47130 → xnu-audio-sink → PipeWire sink
 Capture:   PipeWire source → xnu-audio-sink → XAM1 UDP (on XAC1 start/keepalive) → XnuAudio.driver → coreaudiod → apps
 Telemetry: xnu-audio-sink (pw_stream_get_time_n) → XAL1 UDP → XnuAudio.driver (dynamic kAudioDevicePropertyLatency)
+Controls:  PipeWire default sink/source (Route/Props) ↔ XAV1 UDP ↔ XnuAudio.driver (volume, speaker mute, mic mute)
 ```
 
 | File | What it is |
@@ -65,6 +66,15 @@ a line for each second with a stall, a lost datagram, an underrun or a drop (`jo
   IO, `XnuAudio.driver` sends `XAC1` start/keepalive datagrams (every 500 ms) and receives 5 ms (240-frame) `XAM1` s16le
   datagrams into a bounded-latency SPSC ring (20 ms target, 50 ms cap). Stopping input IO sends `XAC1` stop immediately
   (with a 2.5 s timeout fallback if the guest crashes).
+- **Bidirectional volume & mute sync (`XAV1`).** `xnu-audio-sink` shares a single `pw_core` and watches WirePlumber's
+  `"default"` metadata (`default.audio.sink` / `default.audio.source`) plus the active device's `SPA_PARAM_Route` and
+  node's `SPA_PARAM_Props`. `XnuAudio.driver` keeps a zero-CPU `poll()` control thread active even when idle so speaker
+  volume, speaker mute, microphone volume and microphone mute stay synchronized in both directions (matching PipeWire's
+  cubic UI taper `linear = scalar^3`). While host sync is active, `XnuAudio.driver` runs playback and capture at unity
+  gain (0 on mute) so PipeWire applies the synchronized volume once without double attenuation; a 1.5 s startup guard
+  prevents `coreaudiod`'s persisted `DeviceSettings.plist` from overwriting host speaker volume on boot/restart. Each
+  direction counts as synced only while the sink reports it: after 15 s without (the sink stopped, is an older build,
+  or the host has no default sink or source) the plug-in attenuates locally again, from the last synced level.
 
 ## coreaudiod and Bluetooth
 

@@ -13,6 +13,10 @@
 // notify coreaudiod via PropertiesChanged so AVFoundation/WebKit/QuickTime stay in sync across speakers, wired
 // headphones, and Bluetooth outputs.
 //
+// Bidirectional volume & mute sync (XAV1): a persistent idle-sleeping control thread synchronizes speaker volume/mute
+// and microphone volume/mute with the Linux host's default PipeWire sink/source. While host sync is active, playback
+// and capture run at unity gain (0 on mute) so PipeWire applies the synchronized volume once without double attenuation.
+//
 // The plug-in runs in coreaudiod's sandboxed driver service: AudioServerPlugIn_Network in Info.plist lets it use UDP.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <mach/mach_time.h>
@@ -22,6 +26,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -39,6 +44,13 @@
 #define MAGIC_MIC		0x314d4158u	/* "XAM1": host -> guest capture PCM */
 #define MAGIC_CTRL		0x31434158u	/* "XAC1": guest -> host mic start/keepalive/stop */
 #define MAGIC_LAT		0x314c4158u	/* "XAL1": host -> guest latency telemetry */
+#define MAGIC_VOL		0x31564158u	/* "XAV1": bidirectional volume & mute sync */
+#define VOL_FLAG_QUERY		(1u << 0)
+#define VOL_FLAG_OUT_VOL	(1u << 1)
+#define VOL_FLAG_OUT_MUTE	(1u << 2)
+#define VOL_FLAG_IN_VOL		(1u << 3)
+#define VOL_FLAG_IN_MUTE	(1u << 4)
+#define VOL_FLAG_REPLY		(1u << 5)
 #define PACKET_FRAMES		960		/* frames in one playback datagram, at most: 20 ms, 3840 bytes */
 #define MAX_MIC_PACKET_FRAMES	2048
 #define TICK_MS			5		/* how often the sender looks for frames that have come due */
@@ -51,11 +63,18 @@
 #define MIC_RING_FRAMES		RATE		/* 1 s capture ring */
 #define MIC_TARGET_FRAMES	960		/* 20 ms jitter buffer on guest input */
 #define MIC_TOO_MUCH_FRAMES	2400		/* 50 ms cap: trim excess back to MIC_TARGET_FRAMES to bound drift */
-#define MIN_DB			-64.0
+#define MIN_DB			-96.0
 
 struct packet_header { uint32_t magic, frames, seq, reserved; uint64_t sample; };
 struct ctrl_packet { uint32_t magic, cmd, seq, reserved; };
 struct latency_packet { uint32_t magic, out_latency_frames, in_latency_frames, flags; };
+struct vol_packet {
+	uint32_t magic, flags, seq, reserved;
+	float out_vol;
+	uint32_t out_mute;
+	float in_vol;
+	uint32_t in_mute;
+};
 
 enum {
 	OBJ_PLUGIN = kAudioObjectPlugInObject,
@@ -108,11 +127,191 @@ static pthread_t mic_thread;
 static _Atomic bool mic_stop;
 static bool mic_running;
 
-static Float64 db_of(Float64 scalar) { return scalar <= 0 ? MIN_DB : fmax(MIN_DB, 20.0 * log10(scalar * scalar)); }
-static Float64 scalar_of(Float64 db) { return db <= MIN_DB ? 0 : sqrt(pow(10.0, db / 20.0)); }	/* a squared taper */
+/* Persistent host volume/mute bidirectional sync state */
+static int ctrl_fd = -1;
+static struct sockaddr_in ctrl_to;
+static pthread_t ctrl_thread;
+static _Atomic bool host_out_synced, host_in_synced;	/* the host applies speaker / mic volume itself */
+static _Atomic uint64_t host_out_seen, host_in_seen;	/* when the host last reported each direction */
+static _Atomic uint32_t vol_seq;
+static _Atomic uint64_t guest_wrote[4];	/* when this side last sent out vol, out mute, in vol, in mute */
+static uint64_t init_time;
 
-static void set_gain(void) { atomic_store(&gain, muted ? 0.0f : (float)(volume * volume)); }
-static void set_mic_gain(void) { atomic_store(&mic_gain, mic_muted ? 0.0f : (float)(mic_volume * mic_volume)); }
+#define SYNC_TIMEOUT_S	15.0	/* three missed 5 s queries: the host no longer applies it, attenuate here again */
+#define ECHO_GUARD_S	0.5	/* the host's state for a field this side just sent may predate it */
+
+static uint64_t ticks_of(double seconds) { return (uint64_t)(seconds * RATE * ticks_per_frame); }
+
+static bool in_startup_guard(void)
+{
+	uint64_t now = mach_absolute_time();
+	return init_time && now >= init_time && (now - init_time) < ticks_of(1.5);
+}
+
+/* Cubic taper matches PipeWire / wpctl / KDE Plasma UI volume curve (linear = scalar^3, dB = 60 * log10(scalar)) */
+static Float64 db_of(Float64 scalar) { return scalar <= 0 ? MIN_DB : fmax(MIN_DB, 60.0 * log10(scalar)); }
+static Float64 scalar_of(Float64 db) { return db <= MIN_DB ? 0 : cbrt(pow(10.0, db / 20.0)); }
+
+/*
+ * When host PipeWire volume sync is active, PipeWire's default sink/source applies the synchronized volume once.
+ * Keeping guest gain at unity (0.0 on mute) avoids double attenuation and preserves full 16-bit PCM dynamic range.
+ * Each direction counts as synced only while the host reports it (an old sink, no default sink or source, or a sink
+ * that went away for SYNC_TIMEOUT_S): otherwise the plug-in attenuates locally with the same cubic taper.
+ * Called with `lock` held (or before any other thread runs).
+ */
+static void set_gain(void)
+{
+	bool synced = atomic_load_explicit(&host_out_synced, memory_order_relaxed);
+	atomic_store(&gain, muted ? 0.0f : (synced ? 1.0f : (float)(volume * volume * volume)));
+}
+
+static void set_mic_gain(void)
+{
+	bool synced = atomic_load_explicit(&host_in_synced, memory_order_relaxed);
+	atomic_store(&mic_gain, mic_muted ? 0.0f : (synced ? 1.0f : (float)(mic_volume * mic_volume * mic_volume)));
+}
+
+static int field_of(uint32_t flag) { return __builtin_ctz(flag) - 1; }	/* VOL_FLAG_OUT_VOL .. VOL_FLAG_IN_MUTE: 0..3 */
+
+static void send_vol_packet(uint32_t flags, Float64 ov, bool om, Float64 iv, bool im)
+{
+	if (ctrl_fd < 0) return;
+	struct vol_packet vp = {
+		.magic = MAGIC_VOL,
+		.flags = flags,
+		.seq = atomic_fetch_add_explicit(&vol_seq, 1, memory_order_relaxed) + 1,
+		.reserved = 0,
+		.out_vol = (float)fmin(1.0, fmax(0.0, ov)),
+		.out_mute = om ? 1u : 0u,
+		.in_vol = (float)fmin(1.0, fmax(0.0, iv)),
+		.in_mute = im ? 1u : 0u,
+	};
+	uint64_t now = mach_absolute_time();
+	for (uint32_t f = VOL_FLAG_OUT_VOL; f <= VOL_FLAG_IN_MUTE; f <<= 1)
+		if (flags & f) atomic_store_explicit(&guest_wrote[field_of(f)], now, memory_order_relaxed);
+	(void)sendto(ctrl_fd, &vp, sizeof vp, 0, (const struct sockaddr *)&ctrl_to, sizeof ctrl_to);
+}
+
+static bool recently_written(uint32_t flag, uint64_t now)
+{
+	uint64_t last = atomic_load_explicit(&guest_wrote[field_of(flag)], memory_order_relaxed);
+	return last && now >= last && now - last < ticks_of(ECHO_GUARD_S);
+}
+
+static void apply_vol_packet(const struct vol_packet *vp)
+{
+	if (vp->magic != MAGIC_VOL || (vp->flags & VOL_FLAG_QUERY)) return;
+	uint64_t now = mach_absolute_time();
+	bool has_out = vp->flags & (VOL_FLAG_OUT_VOL | VOL_FLAG_OUT_MUTE);
+	bool has_in = vp->flags & (VOL_FLAG_IN_VOL | VOL_FLAG_IN_MUTE);
+	if (has_out) atomic_store_explicit(&host_out_seen, now, memory_order_relaxed);
+	if (has_in) atomic_store_explicit(&host_in_seen, now, memory_order_relaxed);
+	/*
+	 * A field this side sent a moment ago may cross the host's older state on the wire (a reply, or a host change
+	 * made at the same time): keep ours, which the host applies. Should both have changed, the next reply settles it.
+	 */
+	uint32_t flags = vp->flags;
+	for (uint32_t f = VOL_FLAG_OUT_VOL; f <= VOL_FLAG_IN_MUTE; f <<= 1)
+		if ((flags & f) && recently_written(f, now)) flags &= ~f;
+
+	bool ch_ov = false, ch_om = false, ch_iv = false, ch_im = false;
+	pthread_mutex_lock(&lock);
+	bool out_became = has_out && !atomic_exchange_explicit(&host_out_synced, true, memory_order_relaxed);
+	bool in_became = has_in && !atomic_exchange_explicit(&host_in_synced, true, memory_order_relaxed);
+	if (flags & VOL_FLAG_OUT_VOL) {
+		Float64 v = fmin(1.0, fmax(0.0, (Float64)vp->out_vol));
+		if (fabs(v - volume) > 0.002) { volume = v; ch_ov = true; }
+	}
+	if (flags & VOL_FLAG_OUT_MUTE) {
+		bool m = vp->out_mute != 0;
+		if (m != muted) { muted = m; ch_om = true; }
+	}
+	if (flags & VOL_FLAG_IN_VOL) {
+		Float64 v = fmin(1.0, fmax(0.0, (Float64)vp->in_vol));
+		if (fabs(v - mic_volume) > 0.002) { mic_volume = v; ch_iv = true; }
+	}
+	if (flags & VOL_FLAG_IN_MUTE) {
+		bool m = vp->in_mute != 0;
+		if (m != mic_muted) { mic_muted = m; ch_im = true; }
+	}
+	if (out_became || ch_ov || ch_om) set_gain();
+	if (in_became || ch_iv || ch_im) set_mic_gain();
+	pthread_mutex_unlock(&lock);
+
+	if (!host) return;
+	if (ch_ov) {
+		AudioObjectPropertyAddress pa[2] = {
+			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+		};
+		host->PropertiesChanged(host, OBJ_VOLUME, 2, pa);
+	}
+	if (ch_om) {
+		AudioObjectPropertyAddress pa = {
+			kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+		};
+		host->PropertiesChanged(host, OBJ_MUTE, 1, &pa);
+	}
+	if (ch_iv) {
+		AudioObjectPropertyAddress pa[2] = {
+			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+			{ kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+		};
+		host->PropertiesChanged(host, OBJ_MIC_VOLUME, 2, pa);
+	}
+	if (ch_im) {
+		AudioObjectPropertyAddress pa = {
+			kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+		};
+		host->PropertiesChanged(host, OBJ_MIC_MUTE, 1, &pa);
+	}
+}
+
+/* the host stopped reporting a direction (its sink exited, or has no default sink or source): attenuate here again */
+static void expire_sync(_Atomic bool *synced, _Atomic uint64_t *seen, bool out, uint64_t now)
+{
+	if (!atomic_load_explicit(synced, memory_order_relaxed)) return;
+	uint64_t last = atomic_load_explicit(seen, memory_order_relaxed);
+	if (last && now > last && now - last < ticks_of(SYNC_TIMEOUT_S)) return;
+	pthread_mutex_lock(&lock);
+	atomic_store_explicit(synced, false, memory_order_relaxed);
+	if (out) set_gain(); else set_mic_gain();
+	pthread_mutex_unlock(&lock);
+	os_log_info(OS_LOG_DEFAULT, "XnuAudio: host %s volume sync lost, attenuating locally", out ? "speaker" : "mic");
+}
+
+static void *ctrl_loop(void *arg)
+{
+	(void)arg;
+	uint64_t next_query = 0;
+	bool post_startup_synced = false;
+	for (;;) {
+		uint64_t now = mach_absolute_time();
+		if (!post_startup_synced && !in_startup_guard()) {
+			post_startup_synced = true;
+			next_query = 0;	/* override any stale DeviceSettings.plist values coreaudiod restored at launch */
+		}
+		expire_sync(&host_out_synced, &host_out_seen, true, now);
+		expire_sync(&host_in_synced, &host_in_seen, false, now);
+		bool synced = atomic_load_explicit(&host_out_synced, memory_order_relaxed) ||
+			      atomic_load_explicit(&host_in_synced, memory_order_relaxed);
+		if (now >= next_query) {
+			send_vol_packet(VOL_FLAG_QUERY, 0, false, 0, false);
+			next_query = now + ticks_of(synced ? 5.0 : 0.5);
+		}
+		struct pollfd pfd = { .fd = ctrl_fd, .events = POLLIN };
+		int r = poll(&pfd, 1, synced && post_startup_synced ? 1000 : 250);
+		if (r <= 0 || !(pfd.revents & POLLIN)) continue;
+		for (;;) {
+			union { struct vol_packet vp; unsigned char raw[64]; } u;	/* larger: a longer datagram is not ours */
+			ssize_t n = recv(ctrl_fd, &u, sizeof u, MSG_DONTWAIT);
+			if (n < 0) break;
+			if (n == (ssize_t)sizeof u.vp && u.vp.magic == MAGIC_VOL)
+				apply_vol_packet(&u.vp);
+		}
+	}
+	return NULL;
+}
 
 static void apply_latency_packet(const struct latency_packet *lp, bool update_out, bool update_in)
 {
@@ -681,28 +880,40 @@ static OSStatus set_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t 
 		Float32 v = *(const Float32 *)data;
 		Float64 s = a->mSelector == kAudioLevelControlPropertyScalarValue ? fmin(1, fmax(0, v)) :
 			scalar_of(fmin(0, fmax(MIN_DB, v)));
+		Float64 ov, iv;
+		bool om, im;
+		uint32_t send_flag = 0;
 		pthread_mutex_lock(&lock);
 		Float64 *target = obj == OBJ_MIC_VOLUME ? &mic_volume : &volume;
-		if (s != *target) {
+		if (fabs(s - *target) > 1e-6) {
 			*target = s;
 			if (obj == OBJ_MIC_VOLUME) set_mic_gain(); else set_gain();
 			changed[nchanged++] = (AudioObjectPropertyAddress){ kAudioLevelControlPropertyScalarValue, a->mScope, a->mElement };
 			changed[nchanged++] = (AudioObjectPropertyAddress){ kAudioLevelControlPropertyDecibelValue, a->mScope, a->mElement };
+			send_flag = obj == OBJ_MIC_VOLUME ? VOL_FLAG_IN_VOL : VOL_FLAG_OUT_VOL;
 		}
+		ov = volume, om = muted, iv = mic_volume, im = mic_muted;
 		pthread_mutex_unlock(&lock);
+		if (send_flag && !in_startup_guard()) send_vol_packet(send_flag, ov, om, iv, im);
 		break;
 	}
 	case kAudioBooleanControlPropertyValue: {
 		if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
 		bool m = *(const UInt32 *)data != 0;
+		Float64 ov, iv;
+		bool om, im;
+		uint32_t send_flag = 0;
 		pthread_mutex_lock(&lock);
 		bool *target = obj == OBJ_MIC_MUTE ? &mic_muted : &muted;
 		if (m != *target) {
 			*target = m;
 			if (obj == OBJ_MIC_MUTE) set_mic_gain(); else set_gain();
 			changed[nchanged++] = (AudioObjectPropertyAddress){ kAudioBooleanControlPropertyValue, a->mScope, a->mElement };
+			send_flag = obj == OBJ_MIC_MUTE ? VOL_FLAG_IN_MUTE : VOL_FLAG_OUT_MUTE;
 		}
+		ov = volume, om = muted, iv = mic_volume, im = mic_muted;
 		pthread_mutex_unlock(&lock);
+		if (send_flag && !in_startup_guard()) send_vol_packet(send_flag, ov, om, iv, im);
 		break;
 	}
 	}
@@ -868,8 +1079,20 @@ static OSStatus initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
 	ticks_per_frame = 1e9 / RATE * tb.denom / tb.numer;
+	init_time = mach_absolute_time();
 	set_gain();
 	set_mic_gain();
+	ctrl_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (ctrl_fd >= 0) {
+		int fl = fcntl(ctrl_fd, F_GETFL, 0);
+		if (fl >= 0) fcntl(ctrl_fd, F_SETFL, fl | O_NONBLOCK);
+		ctrl_to = (struct sockaddr_in){
+			.sin_len = sizeof ctrl_to, .sin_family = AF_INET, .sin_port = htons(SINK_PORT),
+		};
+		inet_pton(AF_INET, SINK_ADDR, &ctrl_to.sin_addr);
+		if (pthread_create(&ctrl_thread, NULL, ctrl_loop, NULL) == 0)
+			pthread_detach(ctrl_thread);
+	}
 	return 0;
 }
 
