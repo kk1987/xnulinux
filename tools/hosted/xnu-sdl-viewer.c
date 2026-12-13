@@ -318,7 +318,8 @@ static void on_usr1(int sig)
 	g_reopen_fki = 1;
 }
 
-/* SIGUSR2: the touchpad thread logs its state (pkill -USR2 xnu-sdl-viewer). */
+/* SIGUSR2: the touchpad thread logs its state. Send it to the viewer only (pkill -USR2 -x xnu-sdl-viewer): mac-gui
+ * has no handler for it and dies. */
 static volatile sig_atomic_t g_tp_dump;
 static int g_tp_wake_fd = -1;
 
@@ -526,8 +527,47 @@ struct tp_slot {
 	int active;
 };
 
+/*
+ * Handing the touchpad back to the other evdev clients (libinput in KWin, InputActions' own fd) after a grab.
+ *
+ * The input core filters device-wide, grabbed or not (drivers/input/input.c, input_handle_abs_event): a per-slot MT
+ * value that equals the stored one is dropped, and ABS_MT_SLOT only goes out lazily, in front of the first value for
+ * another slot that passes that filter. While the viewer holds EVIOCGRAB only the viewer sees the events, yet the
+ * stored values move on; EVIOCGRAB 0 resynchronizes nobody (no SYN_DROPPED). Afterwards the other clients can hold a
+ * stale current slot (the next touch is filed under the wrong slot: 2 fingers count as 1) or a stale per-slot value
+ * that later touches never re-send because it now equals the stored one. The bad one is ABS_MT_TOOL_TYPE: a PALM left
+ * in libinput's slot (hid-multitouch reports low-confidence contacts as MT_TOOL_PALM) marks every later touch in that
+ * slot as a palm, so the KDE side is "one finger short" until libinput resyncs.
+ *
+ * The fix is a "peer resync kick" right after every ungrab, with no finger down: write v', v for every MT axis of every
+ * slot into our own evdev fd (input_inject_event). With no grab held both pass the filter and reach every client, which
+ * ends with the kernel's stored value; the slots go out in an order that forces an explicit ABS_MT_SLOT for each and
+ * ends at the device's emitted slot. TRACKING_ID and keys are never written (that would make phantom touches or
+ * clicks); both grab edges are gated on an idle touchpad, so every tracking id is -1 and every key 0 for the kernel and
+ * for the last frame each client got. It does not depend on what happened during the grab, so it also heals state left
+ * by a crashed or killed earlier instance (the kick also runs at open).
+ *
+ * The functions below take only the fd and this state so that a test can #include this file (with
+ * XNU_SDL_VIEWER_NO_MAIN defined) and drive them against a uinput device.
+ */
+#define TP_HO_MAX_SLOTS 64
+
+struct tp_handover {
+	int can_inject;		/* fd is O_RDWR and XNU_TOUCHPAD_PEER_RESYNC is not 0 */
+	int debug;		/* log grab-time vs release-time slot and TOOL_TYPE, and every kick */
+	int resync_pending;	/* a kick is owed (open, or a release with a finger down): run it once the touchpad is idle */
+	int ghost_watch;	/* we injected (open, kick): watch for a ghost contact until the touchpad is next idle */
+	uint64_t last_ev_ns;	/* ghost watch: when our fd last had events while not grabbed */
+	uint64_t ghost_arm_ns;	/* ghost watch: when it was armed (it stays armed at least TP_HO_GHOST_NS) */
+	int grab_slot;		/* debug: emitted ABS_MT_SLOT at grab time, -1 unknown */
+	int grab_nslots;	/* debug: slots in grab_tool[], 0 if the device has no ABS_MT_TOOL_TYPE */
+	int32_t grab_tool[TP_HO_MAX_SLOTS];	/* debug: ABS_MT_TOOL_TYPE per slot at grab time */
+};
+
 struct tp_ctx {
 	int tp_fd;		/* -1 while the device is gone (unplugged, driver rebound): the thread looks for it again */
+	struct tp_handover ho;	/* grab / release-with-resync state for tp_fd */
+	volatile sig_atomic_t exited;	/* set by the touchpad thread as its last action (the watchdog waits for it) */
 	const char *want_path;	/* --touchpad / $XNU_TOUCHPAD, or NULL: the first touchpad found */
 	char dev_path[128];
 	int wake_pipe[2];
@@ -541,6 +581,7 @@ struct tp_ctx {
 	 * thread on the next host pointer event in the window or focus change, which means KWin is done. */
 	volatile sig_atomic_t suspended;
 	int debug;		/* XNU_TOUCHPAD_DEBUG=1: log grabs, finger-count changes and what the guest is sent */
+	int peer_resync;	/* XNU_TOUCHPAD_PEER_RESYNC=0 turns the peer resync kick off (A/B testing) */
 	volatile sig_atomic_t stop;
 	int (*push_event)(union sdl_event *);
 };
@@ -548,6 +589,422 @@ struct tp_ctx {
 static inline int test_bit_u8(const uint8_t *bits, unsigned bit)
 {
 	return (bits[bit / 8u] & (1u << (bit % 8u))) != 0;
+}
+
+/* EVIOCGMTSLOTS for n slots (n <= TP_HO_MAX_SLOTS). */
+static int tp_ho_get_mt(int fd, unsigned code, int32_t *vals, int n)
+{
+	struct {
+		uint32_t code;
+		int32_t values[TP_HO_MAX_SLOTS];
+	} req;
+	memset(&req, 0, sizeof(req));
+	req.code = code;
+	if (ioctl(fd, EVIOCGMTSLOTS(sizeof(uint32_t) + (size_t)n * sizeof(int32_t)), &req) < 0)
+		return -1;
+	memcpy(vals, req.values, (size_t)n * sizeof(int32_t));
+	return 0;
+}
+
+/* Emitted ABS_MT_SLOT and the slot count (capped at TP_HO_MAX_SLOTS); -1 if the device has no MT slots. */
+static int tp_ho_slot_info(int fd, int *cur, int *n)
+{
+	struct input_absinfo si;
+	if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &si) < 0 || si.maximum < 0)
+		return -1;
+	*n = si.maximum + 1 > TP_HO_MAX_SLOTS ? TP_HO_MAX_SLOTS : si.maximum + 1;
+	*cur = si.value;
+	return 0;
+}
+
+/*
+ * Whether the touchpad is in use according to the kernel (grabbed or not): a finger or the button down, a BTN_TOOL_*
+ * set, or any slot with a tracking id. 1 = busy, 0 = idle, -1 = the ioctl failed (errno set; callers treat it as busy
+ * and check for ENODEV). An error must not read as "idle": that would let a grab edge fall in the middle of a touch.
+ */
+static int tp_ho_fingers_down(int fd)
+{
+	static const unsigned keys_busy[] = { BTN_TOUCH, BTN_LEFT, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP,
+					      BTN_TOOL_TRIPLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP };
+	uint8_t keys[(KEY_MAX + 7) / 8];
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
+		return -1;
+	for (size_t i = 0; i < sizeof(keys_busy) / sizeof(keys_busy[0]); i++)
+		if (test_bit_u8(keys, keys_busy[i]))
+			return 1;
+	int cur, n;
+	if (tp_ho_slot_info(fd, &cur, &n) < 0)
+		return 0;	/* no MT slots: the keys are all there is */
+	int32_t ids[TP_HO_MAX_SLOTS];
+	if (tp_ho_get_mt(fd, ABS_MT_TRACKING_ID, ids, n) < 0)
+		return -1;
+	for (int i = 0; i < n; i++)
+		if (ids[i] >= 0)
+			return 1;
+	return 0;
+}
+
+/* A value != v that the kernel's defuzz (input_defuzz_abs_event) passes unchanged, both v -> v' and back: a distance
+ * above 2*fuzz. Stay inside [min,max] when possible so libinput does not warn about out-of-range axis values. */
+static int32_t tp_ho_alt(int32_t v, const struct input_absinfo *ai)
+{
+	int64_t delta = 2 * (int64_t)(ai->fuzz > 0 ? ai->fuzz : 0) + 1;
+	if ((int64_t)v + delta <= ai->maximum)
+		return (int32_t)(v + delta);
+	if ((int64_t)v - delta >= ai->minimum)
+		return (int32_t)(v - delta);
+	return v > 0 ? (int32_t)(v - delta) : (int32_t)(v + delta);
+}
+
+/* write() all of evs, retrying on EINTR (evdev_write takes its mutex interruptibly). The caller keeps each call within
+ * evdev_write's 4096-byte cap, so a short count means something went wrong. */
+static int tp_ho_write(int fd, const struct input_event *evs, size_t n)
+{
+	size_t len = n * sizeof(evs[0]);
+	ssize_t w;
+	do
+		w = write(fd, evs, len);
+	while (w < 0 && errno == EINTR);
+	return w == (ssize_t)len ? 0 : -1;
+}
+
+static void tp_ho_log_tools(char *buf, size_t sz, const int32_t *tool, int n)
+{
+	int o = 0;
+	buf[0] = 0;
+	for (int i = 0; i < n && o < (int)sz - 16; i++)
+		o += snprintf(buf + o, sz - (size_t)o, " %d:%d", i, tool[i]);
+}
+
+/* A kick or a ghost cleanup has just written: from now until the touchpad is next idle, tp_ho_ghost_check() watches for
+ * a contact that only the kernel's slot table still holds. */
+static void tp_ho_ghost_arm(struct tp_handover *ho)
+{
+	ho->ghost_watch = 1;
+	ho->last_ev_ns = ho->ghost_arm_ns = monotonic_ns();
+}
+
+/*
+ * The peer resync kick (see struct tp_handover). Call only while this fd does not hold the grab: injected into a
+ * grabbed device the events reach the grabbing client alone (input_inject_event, evdev_pass_values). Returns 0 when the
+ * kick went out and read back clean, 1 when it was not run (injection disabled, or the touchpad is busy: then
+ * ho->resync_pending is set and the caller runs it again once the touchpad is idle), -1 when it failed.
+ *
+ * Limits: another evdev client holding EVIOCGRAB shares our input handle, so the kernel accepts and stores our events
+ * but delivers them only to that client; the read-back cannot tell (the stored values end where they started). And
+ * evdev_write injects event by event, so a hardware frame from a finger landing during the kick can slip in between:
+ * its input_mt_slot() moves the staged slot, the rest of the kick lands in that contact's slot and the slot the kick
+ * was on never gets its values sent (a stale PALM there survives). The read-back cannot see this either (the kick's own
+ * frame for the touched slot restores its stored values), so whenever a finger is down after the kick another kick is
+ * owed and runs once the touchpad is idle again. The reverse, the kick's ABS_MT_SLOT landing inside a driver frame,
+ * can leave a ghost contact in the kernel: see tp_ho_ghost_check(), which every kick arms.
+ */
+static int tp_resync_peers(int fd, struct tp_handover *ho, const char *why)
+{
+	enum { CHUNK = 4096 / sizeof(struct input_event) };	/* evdev_write injects at most 4096 bytes per call */
+	enum { NCODES = ABS_MT_TOOL_Y - ABS_MT_TOUCH_MAJOR + 1 };
+	if (!ho->can_inject) {
+		ho->resync_pending = 0;
+		return 1;
+	}
+	int busy = tp_ho_fingers_down(fd);
+	if (busy != 0) {
+		ho->resync_pending = 1;
+		if (ho->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) deferred: touchpad %s\n", why,
+				busy < 0 ? strerror(errno) : "busy");
+		return 1;
+	}
+
+	int d, n;
+	uint8_t abs_bits[(ABS_MAX + 7) / 8] = {0};
+	if (tp_ho_slot_info(fd, &d, &n) < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) < 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: no MT slot info: %s\n", why, strerror(errno));
+		ho->resync_pending = 0;
+		return -1;
+	}
+	if (d < 0 || d >= n)
+		d = 0;
+
+	/* Every per-slot axis the device has, except the slot itself and the tracking id: on this pad POSITION_X/Y and
+	 * TOOL_TYPE, elsewhere also PRESSURE, TOUCH_MAJOR and the like. */
+	unsigned codes[NCODES];
+	struct input_absinfo ai[NCODES];
+	int32_t vals[NCODES][TP_HO_MAX_SLOTS], after[TP_HO_MAX_SLOTS];
+	int nc = 0, tool_idx = -1;
+	for (unsigned c = ABS_MT_TOUCH_MAJOR; c <= ABS_MT_TOOL_Y; c++) {
+		if (c == ABS_MT_SLOT || c == ABS_MT_TRACKING_ID || !test_bit_u8(abs_bits, c))
+			continue;
+		if (ioctl(fd, EVIOCGABS(c), &ai[nc]) < 0 || tp_ho_get_mt(fd, c, vals[nc], n) < 0)
+			continue;
+		if (c == ABS_MT_TOOL_TYPE)
+			tool_idx = nc;
+		codes[nc++] = c;
+	}
+	if (nc == 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: no per-slot axes readable\n", why);
+		ho->resync_pending = 0;
+		return -1;
+	}
+
+	/* One frame per slot, starting at d+1 and ending at d: consecutive frames are for different slots and the first
+	 * differs from the emitted slot, so each frame carries an explicit ABS_MT_SLOT and every client ends on slot d,
+	 * the kernel's absinfo[ABS_MT_SLOT]. */
+	struct input_event buf[CHUNK];
+	size_t nb = 0;
+	int rc = 0;
+	const size_t frame_len = 1 + 2 * (size_t)nc + 1;
+	for (int j = 1; j <= n && rc == 0; j++) {
+		int k = (d + j) % n;
+		if (nb + frame_len > CHUNK) {
+			rc = tp_ho_write(fd, buf, nb);
+			nb = 0;
+		}
+		memset(buf + nb, 0, frame_len * sizeof(buf[0]));
+		buf[nb].type = EV_ABS, buf[nb].code = ABS_MT_SLOT, buf[nb].value = k, nb++;
+		for (int c = 0; c < nc; c++) {
+			buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)codes[c], buf[nb].value = tp_ho_alt(vals[c][k], &ai[c]);
+			nb++;
+			buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)codes[c], buf[nb].value = vals[c][k], nb++;
+		}
+		buf[nb].type = EV_SYN, buf[nb].code = SYN_REPORT, buf[nb].value = 0, nb++;
+	}
+	/* The single-touch emulation axes are filtered the same way against absinfo[].value. libinput ignores them on an
+	 * MT touchpad; other readers might not. */
+	static const unsigned st_codes[] = { ABS_X, ABS_Y, ABS_PRESSURE };
+	size_t st_start = nb;
+	if (rc == 0 && nb + 2 * 3 + 1 > CHUNK) {
+		rc = tp_ho_write(fd, buf, nb);
+		nb = st_start = 0;
+	}
+	for (size_t i = 0; i < sizeof(st_codes) / sizeof(st_codes[0]) && rc == 0; i++) {
+		struct input_absinfo sa;
+		if (!test_bit_u8(abs_bits, st_codes[i]) || ioctl(fd, EVIOCGABS(st_codes[i]), &sa) < 0)
+			continue;
+		memset(buf + nb, 0, 2 * sizeof(buf[0]));
+		buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)st_codes[i], buf[nb].value = tp_ho_alt(sa.value, &sa), nb++;
+		buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)st_codes[i], buf[nb].value = sa.value, nb++;
+	}
+	if (nb > st_start) {
+		memset(buf + nb, 0, sizeof(buf[0]));
+		buf[nb].type = EV_SYN, buf[nb].code = SYN_REPORT, buf[nb].value = 0, nb++;
+	}
+	if (rc == 0 && nb > 0)
+		rc = tp_ho_write(fd, buf, nb);
+	int werr = errno;
+	ho->resync_pending = 0;
+	tp_ho_ghost_arm(ho);	/* even a failed write may have put events in */
+
+	if (rc != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: write: %s\n", why, strerror(werr));
+		return -1;
+	}
+
+	/* Read back: the stored values must be where they were and the emitted slot must be d. A finger landing meanwhile
+	 * changes them legitimately; only an idle touchpad gives a verdict. */
+	int d2 = -1, n2 = 0, bad = 0;
+	if (tp_ho_slot_info(fd, &d2, &n2) < 0 || (n >= 2 && d2 != d))
+		bad = 1;
+	for (int c = 0; c < nc && !bad; c++)
+		if (tp_ho_get_mt(fd, codes[c], after, n) < 0 || memcmp(after, vals[c], (size_t)n * sizeof(int32_t)) != 0)
+			bad = 1;
+	if (bad && tp_ho_fingers_down(fd) == 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: read-back mismatch (slot %d -> %d)\n", why, d, d2);
+		return -1;
+	}
+	/* A finger is down now (bad implies it here): it may have cut into the kick, see Limits. Run it again when idle. */
+	if (bad || tp_ho_fingers_down(fd) != 0)
+		ho->resync_pending = 1;
+	if (ho->debug) {
+		char tools[TP_HO_MAX_SLOTS * 8];
+		if (tool_idx >= 0)
+			tp_ho_log_tools(tools, sizeof(tools), vals[tool_idx], n);
+		else
+			snprintf(tools, sizeof(tools), " n/a");
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s): %d slots, %d axes, slot %d; tool%s%s\n", why, n, nc, d,
+			tools, ho->resync_pending ? " (touch during kick: not verified, kick again when idle)" : "");
+	}
+	return 0;
+}
+
+/*
+ * Ghost contacts. The kick's ABS_MT_SLOT writes share the kernel's staged slot (mt->slot) with the driver, and every
+ * injected event takes dev->event_lock on its own. hid-multitouch sends a contact as input_mt_slot(s) followed by
+ * input_mt_report_slot_state(), two separate locked sections, and the latter reads and writes whatever slot is staged
+ * by then. A finger landing while the kick's write() runs can therefore get its TRACKING_ID filed under the kick's slot:
+ * the driver gives the contact a second id in its own slot on the next frame, clears only that one at lift-off, and
+ * the kick's slot keeps a tracking id forever (MT_CLS_WIN_8 has no INPUT_MT_DROP_UNUSED; hid-multitouch's sticky-finger
+ * timer only looks at its own active_slots). Every client then sees one finger too many, the pointer emulation keeps
+ * BTN_TOUCH set, and tp_ho_fingers_down() reports busy forever: no grab, no owed kick. The same can happen to the
+ * ghost cleanup below and, in principle, to a lift.
+ *
+ * It cannot be prevented from userspace, so it is detected and cleared. A real contact is never silent: the driver
+ * sends a frame with an advancing MSC_TIMESTAMP for every report, a Win8 precision touchpad reports continuously while
+ * a finger is on it, and hid-multitouch itself releases all contacts after 100 ms without a report (MT_QUIRK_STICKY_
+ * FINGERS). So when, after one of our writes, the kernel still says busy but our fd has had no event for
+ * TP_HO_GHOST_NS, every tracking id left is a ghost: inject TRACKING_ID -1 for each (as mt_release_contacts() does) and
+ * BTN_TOUCH/BTN_TOOL_* 0 for the keys the pointer emulation left set, then owe a kick. BTN_LEFT is never touched. Only
+ * devices that advertise MSC_TIMESTAMP are cleaned (without it a still finger could be silent).
+ *
+ * Call from the not-grabbed loop. Returns 1 while watching (poll again within ~50 ms), 0 when not watching, -1 on
+ * error (errno set).
+ */
+#define TP_HO_GHOST_NS 250000000ULL
+
+static int tp_ho_ghost_check(int fd, struct tp_handover *ho, uint64_t now_ns)
+{
+	if (!ho->ghost_watch)
+		return 0;
+	int busy = tp_ho_fingers_down(fd);
+	if (busy < 0)
+		return -1;
+	struct input_event drain[64];
+	ssize_t r;
+	int got = 0;
+	while ((r = read(fd, drain, sizeof(drain))) > 0)
+		got = 1;
+	if (got || busy == 0) {
+		ho->last_ev_ns = now_ns;
+		/* Idle ends the watch, but not right away: the driver half of a raced contact can trail our write(). */
+		if (busy == 0 && now_ns - ho->ghost_arm_ns >= TP_HO_GHOST_NS) {
+			ho->ghost_watch = 0;
+			return 0;
+		}
+		return 1;
+	}
+	if (now_ns - ho->last_ev_ns < TP_HO_GHOST_NS)
+		return 1;
+
+	uint8_t msc_bits[(MSC_MAX + 7) / 8] = {0};
+	if (ioctl(fd, EVIOCGBIT(EV_MSC, sizeof(msc_bits)), msc_bits) < 0 || !test_bit_u8(msc_bits, MSC_TIMESTAMP)) {
+		ho->ghost_watch = 0;	/* silence proves nothing here */
+		return 0;
+	}
+	static const unsigned keys_emu[] = { BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP,
+					     BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP };
+	uint8_t keys[(KEY_MAX + 7) / 8] = {0};
+	int32_t ids[TP_HO_MAX_SLOTS];
+	int d, n;
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0 || tp_ho_slot_info(fd, &d, &n) < 0 ||
+	    tp_ho_get_mt(fd, ABS_MT_TRACKING_ID, ids, n) < 0)
+		return -1;
+	struct input_event buf[2 * TP_HO_MAX_SLOTS + 8];
+	size_t nb = 0;
+	char list[TP_HO_MAX_SLOTS * 16];
+	int o = 0;
+	list[0] = 0;
+	memset(buf, 0, sizeof(buf));
+	for (int k = 0; k < n; k++) {
+		if (ids[k] < 0)
+			continue;
+		buf[nb].type = EV_ABS, buf[nb].code = ABS_MT_SLOT, buf[nb].value = k, nb++;
+		buf[nb].type = EV_ABS, buf[nb].code = ABS_MT_TRACKING_ID, buf[nb].value = -1, nb++;
+		if (o < (int)sizeof(list) - 24)
+			o += snprintf(list + o, sizeof(list) - (size_t)o, " %d:%d", k, ids[k]);
+	}
+	for (size_t i = 0; i < sizeof(keys_emu) / sizeof(keys_emu[0]); i++) {
+		if (!test_bit_u8(keys, keys_emu[i]))
+			continue;
+		buf[nb].type = EV_KEY, buf[nb].code = (uint16_t)keys_emu[i], buf[nb].value = 0, nb++;
+		if (o < (int)sizeof(list) - 24)
+			o += snprintf(list + o, sizeof(list) - (size_t)o, " key0x%x", keys_emu[i]);
+	}
+	if (nb == 0) {
+		/* Busy only through BTN_LEFT: not something an injection of ours can leave behind. */
+		ho->ghost_watch = 0;
+		return 0;
+	}
+	buf[nb].type = EV_SYN, buf[nb].code = SYN_REPORT, buf[nb].value = 0, nb++;
+	unsigned long long silent_ms = (unsigned long long)((now_ns - ho->last_ev_ns) / 1000000ULL);
+	int rc = tp_ho_write(fd, buf, nb);
+	int werr = errno;
+	tp_ho_ghost_arm(ho);		/* the cleanup can race a landing finger too: keep watching until idle */
+	ho->resync_pending = 1;		/* the slot values the ghost's frames carried were fine, but the kick it cut was not */
+	fprintf(stderr, "xnu-sdl-viewer: tp ghost contact: busy and silent for %llu ms, cleared%s%s%s\n", silent_ms,
+		list, rc ? ": write failed: " : "", rc ? strerror(werr) : "");
+	return 1;
+}
+
+/* Debug: remember the emitted slot and the per-slot TOOL_TYPE at grab time; the release log compares against them. */
+static void tp_ho_snapshot(int fd, struct tp_handover *ho)
+{
+	int n;
+	ho->grab_slot = -1;
+	ho->grab_nslots = 0;
+	if (tp_ho_slot_info(fd, &ho->grab_slot, &n) == 0 && tp_ho_get_mt(fd, ABS_MT_TOOL_TYPE, ho->grab_tool, n) == 0)
+		ho->grab_nslots = n;
+}
+
+/*
+ * Take the touchpad: only while it is idle (see tp_ho_fingers_down), after draining what queued up on our fd while it
+ * was not grabbed (including our own kicks). The idle check and EVIOCGRAB are two ioctls, so a finger can land in
+ * between; it is checked again under the grab, and if so the grab is undone at once (with a kick, deferred until the
+ * touchpad is idle). Returns 0 grabbed, 1 busy (not grabbed: retry soon), -1 on error with errno set (ENODEV: gone).
+ */
+static int tp_handover_grab(int fd, struct tp_handover *ho)
+{
+	int busy = tp_ho_fingers_down(fd);
+	if (busy != 0)
+		return busy < 0 && errno == ENODEV ? -1 : 1;
+	struct input_event drain[64];
+	while (read(fd, drain, sizeof(drain)) > 0)
+		;
+	if (ioctl(fd, EVIOCGRAB, 1) < 0)
+		return -1;
+	busy = tp_ho_fingers_down(fd);
+	if (busy != 0) {
+		int err = errno;
+		(void)ioctl(fd, EVIOCGRAB, 0);
+		if (ho->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp grab raced a touch: released again\n");
+		tp_resync_peers(fd, ho, "grab race");
+		if (busy < 0 && err == ENODEV) {
+			errno = ENODEV;
+			return -1;
+		}
+		return 1;
+	}
+	ho->ghost_watch = 0;	/* idle under the grab: nothing to watch for */
+	if (ho->debug)
+		tp_ho_snapshot(fd, ho);
+	return 0;
+}
+
+/*
+ * Give the touchpad back: EVIOCGRAB 0, then the peer resync kick, strictly in that order (evdev_ungrab has cleared the
+ * grab and waited out RCU readers before it returns). The caller makes sure the touchpad is idle first where it can;
+ * if it is not, the kick is deferred (ho->resync_pending). Returns 0 when released (EINVAL: was not grabbed), -1 when
+ * EVIOCGRAB 0 failed with errno set (ENODEV: gone).
+ */
+static int tp_handover_release(int fd, struct tp_handover *ho, const char *why)
+{
+	if (ho->debug) {
+		/* Evidence for which client-side state goes stale: what moved while the others saw nothing. */
+		int cur = -1, n = 0;
+		int32_t tool[TP_HO_MAX_SLOTS];
+		char now[TP_HO_MAX_SLOTS * 8] = "", changed[TP_HO_MAX_SLOTS * 8] = "";
+		int have_tool = tp_ho_slot_info(fd, &cur, &n) == 0 && tp_ho_get_mt(fd, ABS_MT_TOOL_TYPE, tool, n) == 0;
+		if (have_tool) {
+			tp_ho_log_tools(now, sizeof(now), tool, n);
+			int o = 0;
+			for (int i = 0; i < n && i < ho->grab_nslots && o < (int)sizeof(changed) - 24; i++)
+				if (tool[i] != ho->grab_tool[i])
+					o += snprintf(changed + o, sizeof(changed) - (size_t)o, " tool%d %d->%d", i,
+						      ho->grab_tool[i], tool[i]);
+		}
+		fprintf(stderr, "xnu-sdl-viewer: tp release (%s): slot %d (at grab %d); tool%s; changed during grab:%s%s\n",
+			why, cur, ho->grab_slot, have_tool ? now : " n/a", cur != ho->grab_slot ? " slot" : "",
+			changed[0] || cur != ho->grab_slot ? changed : " nothing");
+	}
+	if (ioctl(fd, EVIOCGRAB, 0) < 0 && errno != EINVAL) {
+		int err = errno;
+		fprintf(stderr, "xnu-sdl-viewer: tp release (%s): EVIOCGRAB 0: %s\n", why, strerror(err));
+		errno = err;
+		return -1;
+	}
+	tp_resync_peers(fd, ho, why);
+	return 0;
 }
 
 static int probe_touchpad_fd(int fd, int *min_x, int *max_x, int *min_y, int *max_y)
@@ -585,9 +1042,35 @@ static int probe_touchpad_fd(int fd, int *min_x, int *max_x, int *min_y, int *ma
 	return 0;
 }
 
-static int open_touchpad_device(const char *explicit_path, char *out_path, size_t out_sz,
-				int *min_x, int *max_x, int *min_y, int *max_y)
+/* The matched touchpad, opened read-only for the probe, again read-write: the peer resync kick writes events into it
+ * (a write() needs FMODE_WRITE). Only the touchpad is ever opened for writing, never the other devices scanned. Without
+ * write access (no seat ACL) keep the read-only fd and run without the kick, as before it existed. */
+static int tp_reopen_rw(const char *path, int ro_fd, int *writable)
 {
+	static int warned;
+	int min_x, max_x, min_y, max_y;
+	int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0 && probe_touchpad_fd(fd, &min_x, &max_x, &min_y, &max_y) == 0) {
+		close(ro_fd);
+		*writable = 1;
+		return fd;
+	}
+	int err = fd < 0 ? errno : ENODEV;
+	if (fd >= 0)
+		close(fd);
+	if (!warned) {
+		warned = 1;
+		fprintf(stderr, "xnu-sdl-viewer: touchpad %s not writable (%s): peer resync after release disabled\n", path,
+			strerror(err));
+	}
+	*writable = 0;
+	return ro_fd;
+}
+
+static int open_touchpad_device(const char *explicit_path, char *out_path, size_t out_sz,
+				int *min_x, int *max_x, int *min_y, int *max_y, int *writable)
+{
+	*writable = 0;
 	if (explicit_path && explicit_path[0]) {
 		int fd = open(explicit_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0)
@@ -597,7 +1080,7 @@ static int open_touchpad_device(const char *explicit_path, char *out_path, size_
 			return -1;
 		}
 		snprintf(out_path, out_sz, "%s", explicit_path);
-		return fd;
+		return tp_reopen_rw(explicit_path, fd, writable);
 	}
 	for (int i = 0; i < 64; i++) {
 		char path[64];
@@ -607,7 +1090,7 @@ static int open_touchpad_device(const char *explicit_path, char *out_path, size_
 			continue;
 		if (probe_touchpad_fd(fd, min_x, max_x, min_y, max_y) == 0) {
 			snprintf(out_path, out_sz, "%s", path);
-			return fd;
+			return tp_reopen_rw(path, fd, writable);
 		}
 		close(fd);
 	}
@@ -774,14 +1257,14 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 		*button = test_bit_u8(keys, BTN_LEFT);
 }
 
-/* Whether a finger is on the touchpad or its button is down, from the kernel's state (works grabbed or not). */
-static int tp_fingers_down(struct tp_ctx *tp)
+/* tp_fd was just opened (start-up or after it came back): kick the other clients once the touchpad is idle, which heals
+ * state left behind by an earlier instance that crashed, was killed or timed out holding the grab. */
+static void tp_opened(struct tp_ctx *tp, int writable)
 {
-	uint8_t keys[(KEY_MAX + 7) / 8];
-	memset(keys, 0, sizeof(keys));
-	if (ioctl(tp->tp_fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
-		return 0;
-	return test_bit_u8(keys, BTN_TOUCH) || test_bit_u8(keys, BTN_LEFT);
+	tp->ho.can_inject = writable && tp->peer_resync;
+	tp->ho.debug = tp->debug;
+	tp->ho.resync_pending = 1;
+	tp_ho_ghost_arm(&tp->ho);	/* an earlier instance may have left one */
 }
 
 /* The touchpad's fd failed (ENODEV, POLLERR/POLLHUP: the device went away, e.g. i2c-hid rebound it): give the guest its
@@ -830,10 +1313,13 @@ static void *touchpad_thread(void *arg)
 			uint64_t now_ns = monotonic_ns();
 			if (now_ns - last_open_try_ns >= 1000000000ULL) {
 				last_open_try_ns = now_ns;
+				int writable;
 				tp->tp_fd = open_touchpad_device(tp->want_path, tp->dev_path, sizeof(tp->dev_path),
-								 &tp->min_x, &tp->max_x, &tp->min_y, &tp->max_y);
-				if (tp->tp_fd >= 0)
+								 &tp->min_x, &tp->max_x, &tp->min_y, &tp->max_y, &writable);
+				if (tp->tp_fd >= 0) {
 					fprintf(stderr, "xnu-sdl-viewer: touchpad back on %s\n", tp->dev_path);
+					tp_opened(tp, writable);
+				}
 			}
 			if (tp->tp_fd < 0) {
 				struct pollfd wp = { .fd = tp->wake_pipe[0], .events = POLLIN };
@@ -847,24 +1333,36 @@ static void *touchpad_thread(void *arg)
 		}
 		int want = tp->want_grab ? 1 : 0;
 		int poll_ms = 200;
+		/* A kick owed from the open or from a release with a finger down: run it once the touchpad is idle. */
+		if (!grabbed && tp->ho.can_inject && tp_ho_ghost_check(tp->tp_fd, &tp->ho, monotonic_ns()) > 0)
+			poll_ms = 50;	/* a contact after one of our writes: make sure it is a real one (see Ghost contacts) */
+		if (!grabbed && tp->ho.resync_pending) {
+			tp_resync_peers(tp->tp_fd, &tp->ho, "open/deferred");
+			if (tp->ho.resync_pending)
+				poll_ms = poll_ms < 100 ? poll_ms : 100;
+		}
 		/* Take or give back the touchpad only while no finger is on it. A grab in the middle of a touch (focus
 		 * coming back at the end of a KWin 3-finger swipe) or a release in the middle of one leaves libinput and
 		 * KWin's gesture handlers with touches that never end or never began: InputActions (kwin_gestures)
 		 * crashed KWin in TouchpadTriggerHandler::touchMotion after one. */
-		if (want != grabbed && tp_fingers_down(tp)) {
+		int busy = want != grabbed ? tp_ho_fingers_down(tp->tp_fd) : 0;
+		if (busy < 0 && errno == ENODEV) {
+			tp_lost(tp, &grabbed, guest_active, &guest_button);
+			continue;
+		}
+		if (busy) {
 			if (!want)
 				tp_release_guest_touches(tp, guest_active, &guest_button);	/* macOS lets go now */
 			poll_ms = 20;
 		} else if (want != grabbed) {
 			if (want) {
-				struct input_event drain[64];
-				while (read(tp->tp_fd, drain, sizeof(drain)) > 0)
-					;
-				int grab_rc = ioctl(tp->tp_fd, EVIOCGRAB, 1);
+				int grab_rc = tp_handover_grab(tp->tp_fd, &tp->ho);
 				if (grab_rc < 0 && errno == ENODEV) {
 					tp_lost(tp, &grabbed, guest_active, &guest_button);
 					continue;
 				}
+				if (grab_rc == 1)
+					poll_ms = 20;	/* a finger landed just now: try again once it lifts */
 				if (grab_rc == 0) {
 					grabbed = 1;
 					tp->is_grabbed = 1;
@@ -889,11 +1387,17 @@ static void *touchpad_thread(void *arg)
 					}
 				}
 			} else {
+				/* Every release goes through here: focus loss, the KWin suspend after a 3-finger swipe,
+				 * Ctrl+Alt+arrows, SIGUSR1 and keyboard-grab changes all only clear want_grab. */
 				tp_release_guest_touches(tp, guest_active, &guest_button);
 				if (tp->debug)
 					tp_log_state(tp->suspended ? "released (KWin)" : "released", slots, button, guest_active,
 						     guest_button, 0);
-				(void)ioctl(tp->tp_fd, EVIOCGRAB, 0);
+				if (tp_handover_release(tp->tp_fd, &tp->ho, tp->suspended ? "release, KWin" : "release") < 0 &&
+				    errno == ENODEV) {
+					tp_lost(tp, &grabbed, guest_active, &guest_button);
+					continue;
+				}
 				grabbed = 0;
 				tp->is_grabbed = 0;
 				gstate = TP_PASS;
@@ -1086,10 +1590,31 @@ static void *touchpad_thread(void *arg)
 	}
 
 	if (grabbed) {
+		/* Exit (quit, SIGINT/SIGTERM, Ctrl+Alt+Q, the watchdog): give the fingers a moment to lift so the release
+		 * stays on an idle touchpad and the kick can run. If they stay down, release anyway: the pending lifts reach
+		 * everyone, and the next instance's open kick heals the per-slot values. */
 		tp_release_guest_touches(tp, guest_active, &guest_button);
-		(void)ioctl(tp->tp_fd, EVIOCGRAB, 0);
+		for (int i = 0; i < 25 && tp_ho_fingers_down(tp->tp_fd) > 0; i++) {
+			struct timespec ts = { 0, 20000000 };
+			nanosleep(&ts, NULL);
+		}
+		tp_handover_release(tp->tp_fd, &tp->ho, "exit");
 		tp->is_grabbed = 0;
 	}
+	/* A kick still owed (a finger or resting palm stayed down at the release, or one landed during the kick) would
+	 * otherwise never run: no later instance may come to do its open kick, and KDE would stay a finger short. Wait for
+	 * the touchpad to go idle, bounded (the main thread joins this one, the watchdog waits for exited). */
+	if (tp->tp_fd >= 0 && tp->ho.can_inject && tp->ho.resync_pending) {
+		for (int i = 0; i < 150 && tp->ho.resync_pending; i++) {
+			if (tp_ho_fingers_down(tp->tp_fd) == 0)
+				tp_resync_peers(tp->tp_fd, &tp->ho, "exit, pending");
+			if (tp->ho.resync_pending) {
+				struct timespec ts = { 0, 20000000 };
+				nanosleep(&ts, NULL);
+			}
+		}
+	}
+	tp->exited = 1;
 	return NULL;
 }
 
@@ -1759,6 +2284,19 @@ static void *watchdog_thread(void *arg)
 			continue;
 		fprintf(stderr, "xnu-sdl-viewer: main loop stuck for %llu s (compositor gone?): exiting\n",
 			(unsigned long long)((monotonic_ns() - beat) / 1000000000ULL));
+		/* The touchpad thread is not the stuck one (the main thread is, in EGL present): let it run its exit path, so
+		 * the touchpad goes back to KWin with the peer resync kick rather than by close() without one. Bounded: if it
+		 * does not finish, close at _exit still ungrabs and the next instance's open kick heals. */
+		struct tp_ctx *tpc = g_tp;
+		if (tpc) {
+			tpc->want_grab = 0;
+			tpc->stop = 1;
+			tp_wake(tpc);
+			for (int i = 0; i < 400 && !tpc->exited; i++) {	/* exit path: 0.5 s for lifts + up to 3 s owed kick */
+				struct timespec ws = { 0, 10000000 };
+				nanosleep(&ws, NULL);
+			}
+		}
 		struct xnu_ev out[TP_MAX_SLOTS * 2 + 8];
 		size_t n = 0;
 		for (int i = 0; i < TP_MAX_SLOTS; i++) {
@@ -1899,6 +2437,8 @@ static void usage(const char *argv0)
 	       argv0);
 }
 
+/* A test that #includes this file for the touchpad handover functions defines XNU_SDL_VIEWER_NO_MAIN. */
+#ifndef XNU_SDL_VIEWER_NO_MAIN
 int main(int argc, char **argv)
 {
 	const char *env_fb = getenv("FB_DUMP");
@@ -2156,14 +2696,19 @@ int main(int argc, char **argv)
 		.window_w = window_w,
 		.window_h = window_h,
 	};
+	const char *peer_resync_env = getenv("XNU_TOUCHPAD_PEER_RESYNC");
 	struct tp_ctx tp = { .tp_fd = -1, .want_path = tp_path, .wake_pipe = { -1, -1 }, .vi = &vi,
 			     .all_gestures = tp_all_gestures, .push_event = sdl.PushEvent,
-			     .debug = env_truthy("XNU_TOUCHPAD_DEBUG") };
+			     .debug = env_truthy("XNU_TOUCHPAD_DEBUG"),
+			     .peer_resync = !(peer_resync_env && peer_resync_env[0] == '0') };
 	pthread_t tp_tid;
 	int tp_started = 0;
 	if (!tp_disable) {
+		int tp_writable;
 		tp.tp_fd = open_touchpad_device(tp_path, tp.dev_path, sizeof(tp.dev_path),
-						&tp.min_x, &tp.max_x, &tp.min_y, &tp.max_y);
+						&tp.min_x, &tp.max_x, &tp.min_y, &tp.max_y, &tp_writable);
+		if (tp.tp_fd >= 0)
+			tp_opened(&tp, tp_writable);	/* the thread runs the open kick as soon as it starts */
 		if (tp.tp_fd >= 0 && pipe(tp.wake_pipe) == 0) {
 			fcntl(tp.wake_pipe[0], F_SETFL, O_NONBLOCK);
 			fcntl(tp.wake_pipe[1], F_SETFL, O_NONBLOCK);
@@ -2468,7 +3013,19 @@ int main(int argc, char **argv)
 			int snap_idx = -1;
 			int zc_active = is_dev_fb && fb_fd >= 0 && fb_zerocopy && fb_info.active_slot >= 0 &&
 					fb_info.active_slot < FKI_FB_SLOTS && fb_info.size > 0;
+			/* The watcher snapshots only frames it is woken for, and the file's poll state is shared with this thread's
+			 * own info reads (probe_dev_fb at start-up already marked the current frame seen). So right after start-up,
+			 * or after a remap, there may be neither a snapshot nor a shadow until the guest happens to draw again: an
+			 * idle macOS can take many seconds, and on Wayland the window stays unmapped until the first present. Read
+			 * the slot directly for that one frame instead. */
+			int zc_snap_ready = 0;
 			if (zc_active && watcher_started) {
+				pthread_mutex_lock(&snaps.lock);
+				zc_snap_ready = snaps.ready >= 0;
+				pthread_mutex_unlock(&snaps.lock);
+			}
+			int zc_have_shadow = shadow && shadow_bytes >= (size_t)fb_stride * (size_t)height;
+			if (zc_active && watcher_started && (zc_snap_ready || (zc_have_shadow && !force_full))) {
 				/* Draw from the watcher's snapshot (see struct fb_snapshots); with no new one, from the shadow,
 				 * which holds what the texture shows. */
 				if (fb_map) {
@@ -2491,7 +3048,7 @@ int main(int argc, char **argv)
 					src = snaps.buf[snap_idx];
 					src_bytes = (size_t)fb_stride * (size_t)height;
 					seq_changed = 1;
-				} else if (shadow && shadow_bytes >= (size_t)fb_stride * (size_t)height) {
+				} else if (zc_have_shadow) {
 					src = shadow;
 					src_bytes = shadow_bytes;
 					seq_changed = 0;
@@ -2700,3 +3257,4 @@ int main(int argc, char **argv)
 	dlclose(sdl.lib);
 	return 0;
 }
+#endif /* XNU_SDL_VIEWER_NO_MAIN */
