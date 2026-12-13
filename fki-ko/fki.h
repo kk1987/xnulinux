@@ -275,7 +275,10 @@ struct fki_fb_info {
 	unsigned int magic, width, height, stride, format, reserved;
 	unsigned long long size;
 	unsigned long long seq;		/* incremented each time XnuDisplay completes a frame */
-	unsigned long long cursor_seq;	/* incremented each time the guest cursor changes */
+	unsigned long long cursor_seq;	/* incremented each time the guest cursor image changes */
+	unsigned long long cursor_pos_seq;	/* incremented each time the guest cursor moves or toggles visibility */
+	int cursor_x, cursor_y;		/* guest cursor hotspot in framebuffer pixels */
+	unsigned int cursor_visible, cursor_pad;
 };
 struct fki_fb_cursor_req {
 	unsigned int width, height;
