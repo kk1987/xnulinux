@@ -1003,8 +1003,9 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long 
     fCursorVisible = !!values[3];
     fCursorMoves++;
     if (!fGpu.ready()) {
-        if (changed)
-            linux64_fb_cursor(0, 0, 0, 0, fCursorVisible ? 1u : 0u, nullptr);
+        int32_t cx = fCursorX + fCursorOffsetX + static_cast<int32_t>(fCursorCropX);
+        int32_t cy = fCursorY + fCursorOffsetY + static_cast<int32_t>(fCursorCropY);
+        linux64_fb_cursor(0, 0, cx, cy, (fCursorVisible ? 1u : 0u) | 2u, nullptr);
         return kIOReturnSuccess;
     }
     return moveCursor(changed);
@@ -1053,8 +1054,9 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
         fCursorVisible = true;
         fCursorMoves++;
         if (!fGpu.ready()) {
-            if (hidden)
-                linux64_fb_cursor(0, 0, 0, 0, 1, nullptr);
+            int32_t cx = fCursorX + fCursorOffsetX + static_cast<int32_t>(fCursorCropX);
+            int32_t cy = fCursorY + fCursorOffsetY + static_cast<int32_t>(fCursorCropY);
+            linux64_fb_cursor(0, 0, cx, cy, 1u | 2u, nullptr);
             return;
         }
         moveCursor(hidden);
@@ -1104,9 +1106,13 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
             if (hotY >= static_cast<int32_t>(ch)) hotY = static_cast<int32_t>(ch) - 1;
             fCursorWidth = cw;
             fCursorHeight = ch;
+            fCursorCropX = left;
+            fCursorCropY = top;
             fCursorVisible = true;
             fCursorUpdates++;
             linux64_fb_cursor(cw, ch, hotX, hotY, 1, fHostCursorBuf);
+            linux64_fb_cursor(0, 0, fCursorX + fCursorOffsetX + static_cast<int32_t>(left),
+                              fCursorY + fCursorOffsetY + static_cast<int32_t>(top), 1u | 2u, nullptr);
         }
         reinterpret_cast<OSObject *>(surface)->retain();
         if (fCursorSurface)

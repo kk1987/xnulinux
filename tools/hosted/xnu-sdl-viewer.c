@@ -7,9 +7,11 @@
  *   cc -O2 -Wall -Wextra -o xnu-sdl-viewer xnu-sdl-viewer.c -ldl
  */
 #define _POSIX_C_SOURCE 200809L
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -20,20 +22,26 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-/* /dev/xnu-fb (fki-ko/fki_fb.c): read() gives struct fki_fb_info (32 bytes legacy or 48 bytes with seq/cursor_seq),
- * poll() sleeps until a new frame or cursor arrives, ioctl(FKI_FB_GET_CURSOR) fetches the guest cursor. */
+/* /dev/xnu-fb (fki-ko/fki_fb.c): read() gives struct fki_fb_info (32 bytes legacy, 48 bytes with seq/cursor_seq,
+ * or 72 bytes with live guest cursor position); poll() sleeps until a new frame or cursor arrives. */
 struct xnu_fb_info {
 	uint32_t width, height, stride, flags;
-	uint64_t size, seq, cursor_seq;
+	uint64_t size, seq, cursor_seq, cursor_pos_seq;
+	int32_t cursor_x, cursor_y;
+	uint32_t cursor_visible, has_cursor_pos;
 };
 struct fki_fb_info {
 	uint32_t magic, width, height, stride, format, reserved;
 	uint64_t size;
 	uint64_t seq;
 	uint64_t cursor_seq;
+	uint64_t cursor_pos_seq;
+	int32_t cursor_x, cursor_y;
+	uint32_t cursor_visible, cursor_pad;
 };
 #define FKI_FB_MAGIC 0x62664b46u
 #define FKI_FB_CURSOR_MAX 128
@@ -53,9 +61,18 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 	if (n < 32 || fi.magic != FKI_FB_MAGIC)
 		return -1;
 	*info = (struct xnu_fb_info){
-		fi.width, fi.height, fi.stride, 0, fi.size,
-		n >= 40 ? fi.seq : 0,
-		n >= 48 ? fi.cursor_seq : 0,
+		.width = fi.width,
+		.height = fi.height,
+		.stride = fi.stride,
+		.flags = 0,
+		.size = fi.size,
+		.seq = n >= 40 ? fi.seq : 0,
+		.cursor_seq = n >= 48 ? fi.cursor_seq : 0,
+		.cursor_pos_seq = n >= 56 ? fi.cursor_pos_seq : 0,
+		.cursor_x = n >= 64 ? fi.cursor_x : 0,
+		.cursor_y = n >= 64 ? fi.cursor_y : 0,
+		.cursor_visible = n >= 68 ? fi.cursor_visible : 1u,
+		.has_cursor_pos = n >= 68 ? 1u : 0u,
 	};
 	return 0;
 }
@@ -66,12 +83,14 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define SDL_WINDOW_SHOWN              0x00000004u
 #define SDL_WINDOW_BORDERLESS         0x00000010u
 #define SDL_WINDOW_RESIZABLE          0x00000020u
+#define SDL_WINDOW_INPUT_FOCUS        0x00000200u
 #define SDL_WINDOW_FULLSCREEN_DESKTOP 0x00001001u
 #define SDL_WINDOW_ALLOW_HIGHDPI      0x00002000u
 #define SDL_RENDERER_ACCELERATED      0x00000002u
 #define SDL_RENDERER_PRESENTVSYNC     0x00000004u
 #define SDL_PIXELFORMAT_ARGB8888      0x16362004u /* little-endian [B, G, R, A] */
 #define SDL_TEXTUREACCESS_STREAMING   1
+#define SDL_BLENDMODE_BLEND           1
 
 #define SDL_QUIT                      0x100u
 #define SDL_WINDOWEVENT               0x200u
@@ -86,6 +105,7 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define SDL_WINDOWEVENT_EXPOSED       3u
 #define SDL_WINDOWEVENT_RESIZED       5u
 #define SDL_WINDOWEVENT_SIZE_CHANGED  6u
+#define SDL_WINDOWEVENT_FOCUS_GAINED  12u
 #define SDL_WINDOWEVENT_FOCUS_LOST    13u
 
 #define SDL_BUTTON_LEFT               1
@@ -109,26 +129,10 @@ static int fb_get_info(int fd, struct xnu_fb_info *info)
 #define KMOD_CTRL                     0x00c0u
 #define KMOD_ALT                      0x0300u
 
-/* Linux evdev constants and 8-byte XnuInput record layout. */
-#define EV_SYN     0u
-#define EV_KEY     1u
-#define EV_REL     2u
-#define EV_ABS     3u
-#define SYN_REPORT 0u
-#define REL_X      0u
-#define REL_Y      1u
-#define REL_HWHEEL 6u
-#define REL_WHEEL  8u
-#define REL_WHEEL_HI_RES  0x0bu
-#define REL_HWHEEL_HI_RES 0x0cu
-#define ABS_X      0u
-#define ABS_Y      1u
-#define BTN_LEFT   0x110u
-#define BTN_RIGHT  0x111u
-#define BTN_MIDDLE 0x112u
-#define BTN_SIDE   0x113u
-#define BTN_EXTRA  0x114u
-#define BTN_TOUCH  0x14au
+/* Trackpad MT2 logical range matching kexts/XnuInput/XnuInput.cpp. */
+#define XNU_MT2_MAX_X 8134
+#define XNU_MT2_MAX_Y 5206
+#define XNU_BTN_TRACKPAD 0x100u /* BTN_0: clickpad physical button */
 
 #define MAX_DIRTY_BANDS        8
 #define DIRTY_BAND_MERGE_GAP   16
@@ -242,6 +246,7 @@ struct sdl_api {
 	int (*GetRendererOutputSize)(void *renderer, int *w, int *h);
 	void *(*CreateTexture)(void *renderer, uint32_t format, int access, int w, int h);
 	void (*DestroyTexture)(void *texture);
+	int (*SetTextureBlendMode)(void *texture, int blendMode);
 	int (*UpdateTexture)(void *texture, const void *rect, const void *pixels, int pitch);
 	int (*RenderClear)(void *renderer);
 	int (*RenderCopy)(void *renderer, void *texture, const void *srcrect, const void *dstrect);
@@ -280,6 +285,21 @@ static void on_usr1(int sig)
 {
 	(void)sig;
 	g_reopen_fki = 1;
+}
+
+/* SIGUSR2: the touchpad thread logs its state (pkill -USR2 xnu-sdl-viewer). */
+static volatile sig_atomic_t g_tp_dump;
+static int g_tp_wake_fd = -1;
+
+static void on_usr2(int sig)
+{
+	(void)sig;
+	g_tp_dump = 1;
+	if (g_tp_wake_fd >= 0) {
+		char c = 2;
+		ssize_t r = write(g_tp_wake_fd, &c, 1);
+		(void)r;
+	}
 }
 
 static int load_sdl(struct sdl_api *s)
@@ -323,6 +343,7 @@ static int load_sdl(struct sdl_api *s)
 	LOAD_SYM(Delay);
 #undef LOAD_SYM
 	*(void **)(&s->GetVersion) = dlsym(s->lib, "SDL_GetVersion");
+	*(void **)(&s->SetTextureBlendMode) = dlsym(s->lib, "SDL_SetTextureBlendMode");
 	*(void **)(&s->ShowCursor) = dlsym(s->lib, "SDL_ShowCursor");
 	*(void **)(&s->GetDesktopDisplayMode) = dlsym(s->lib, "SDL_GetDesktopDisplayMode");
 	*(void **)(&s->SetWindowPosition) = dlsym(s->lib, "SDL_SetWindowPosition");
@@ -366,14 +387,19 @@ static int open_input(const char *path)
 	return fd;
 }
 
+static pthread_mutex_t g_in_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void write_events(int *in_fd, const char *in_path, const struct xnu_ev *evs, size_t count)
 {
 	if (!count)
 		return;
+	pthread_mutex_lock(&g_in_lock);
 	if (*in_fd < 0) {
 		*in_fd = open_input(in_path);
-		if (*in_fd < 0)
+		if (*in_fd < 0) {
+			pthread_mutex_unlock(&g_in_lock);
 			return;
+		}
 	}
 	const uint8_t *p = (const uint8_t *)evs;
 	size_t rem = count * sizeof(*evs);
@@ -387,6 +413,7 @@ static void write_events(int *in_fd, const char *in_path, const struct xnu_ev *e
 		p += (size_t)n;
 		rem -= (size_t)n;
 	}
+	pthread_mutex_unlock(&g_in_lock);
 }
 
 static int32_t scale_coord(int32_t v, int dim)
@@ -436,6 +463,7 @@ struct viewer_input {
 	const char *in_path;
 	void *win;
 	int fullscreen;
+	int win_focused;
 	int rel_grab;
 	int kbd_grab;
 	int window_w, window_h;	/* the window's size out of fullscreen, in points: one guest pixel per screen pixel */
@@ -450,7 +478,588 @@ struct viewer_input {
 	int scroll_touch_active;
 	uint64_t last_scroll_ns;
 	uint8_t held_mods; /* bits 0..7: LCTRL, LSHIFT, LALT, LGUI, RCTRL, RSHIFT, RALT, RGUI */
+	uint8_t held_buttons; /* bits 0..2: BTN_LEFT, BTN_RIGHT, BTN_MIDDLE sent down to the guest through SDL */
 };
+
+/* ---- Raw evdev touchpad passthrough (Linux MT Protocol B -> XnuInput MT2) ---- */
+
+#define TP_MAX_SLOTS 10
+
+enum tp_gesture_state { TP_PASS = 0, TP_3F_PEND = 1, TP_3F_CONSUMED = 2 };
+
+struct tp_slot {
+	int32_t tracking_id;
+	int32_t x, y;
+	int32_t major, minor, pressure;
+	int active;
+};
+
+struct tp_ctx {
+	int tp_fd;		/* -1 while the device is gone (unplugged, driver rebound): the thread looks for it again */
+	const char *want_path;	/* --touchpad / $XNU_TOUCHPAD, or NULL: the first touchpad found */
+	char dev_path[128];
+	int wake_pipe[2];
+	struct viewer_input *vi;
+	int all_gestures;		/* 1 = forward 3-finger swipes to macOS too; 0 = 3-finger KWin escape */
+	int min_x, max_x, min_y, max_y;
+	volatile sig_atomic_t want_grab;
+	volatile sig_atomic_t is_grabbed;
+	/* Set by the touchpad thread after a 3-finger swipe ran a KWin shortcut (Overview, Grid View, another desktop):
+	 * the touchpad is released to KWin, which shows its own UI while the viewer keeps the focus. Cleared by the main
+	 * thread on the next host pointer event in the window or focus change, which means KWin is done. */
+	volatile sig_atomic_t suspended;
+	int debug;		/* XNU_TOUCHPAD_DEBUG=1: log grabs, finger-count changes and what the guest is sent */
+	volatile sig_atomic_t stop;
+	int (*push_event)(union sdl_event *);
+};
+
+static inline int test_bit_u8(const uint8_t *bits, unsigned bit)
+{
+	return (bits[bit / 8u] & (1u << (bit % 8u))) != 0;
+}
+
+static int probe_touchpad_fd(int fd, int *min_x, int *max_x, int *min_y, int *max_y)
+{
+	uint8_t ev_bits[(EV_MAX + 7) / 8] = {0};
+	uint8_t abs_bits[(ABS_MAX + 7) / 8] = {0};
+	uint8_t prop_bits[(INPUT_PROP_MAX + 7) / 8] = {0};
+
+	if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0)
+		return -1;
+	if (!test_bit_u8(ev_bits, EV_ABS) || !test_bit_u8(ev_bits, EV_KEY))
+		return -1;
+	if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) < 0)
+		return -1;
+	if (!test_bit_u8(abs_bits, ABS_MT_POSITION_X) ||
+	    !test_bit_u8(abs_bits, ABS_MT_POSITION_Y) ||
+	    !test_bit_u8(abs_bits, ABS_MT_TRACKING_ID))
+		return -1;
+	if (ioctl(fd, EVIOCGPROP(sizeof(prop_bits)), prop_bits) >= 0) {
+		if (test_bit_u8(prop_bits, INPUT_PROP_DIRECT))
+			return -1; /* skip touchscreens */
+		if (!test_bit_u8(prop_bits, INPUT_PROP_POINTER) && !test_bit_u8(prop_bits, INPUT_PROP_BUTTONPAD))
+			return -1;
+	}
+	struct input_absinfo ax = {0}, ay = {0};
+	if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 ||
+	    ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0)
+		return -1;
+	if (ax.maximum <= ax.minimum || ay.maximum <= ay.minimum)
+		return -1;
+	*min_x = ax.minimum;
+	*max_x = ax.maximum;
+	*min_y = ay.minimum;
+	*max_y = ay.maximum;
+	return 0;
+}
+
+static int open_touchpad_device(const char *explicit_path, char *out_path, size_t out_sz,
+				int *min_x, int *max_x, int *min_y, int *max_y)
+{
+	if (explicit_path && explicit_path[0]) {
+		int fd = open(explicit_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			return -1;
+		if (probe_touchpad_fd(fd, min_x, max_x, min_y, max_y) < 0) {
+			close(fd);
+			return -1;
+		}
+		snprintf(out_path, out_sz, "%s", explicit_path);
+		return fd;
+	}
+	for (int i = 0; i < 64; i++) {
+		char path[64];
+		snprintf(path, sizeof(path), "/dev/input/event%d", i);
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		if (probe_touchpad_fd(fd, min_x, max_x, min_y, max_y) == 0) {
+			snprintf(out_path, out_sz, "%s", path);
+			return fd;
+		}
+		close(fd);
+	}
+	return -1;
+}
+
+static int32_t tp_scale(int32_t v, int lo, int hi, int dst_max)
+{
+	if (hi <= lo)
+		return 0;
+	if (v < lo) v = lo;
+	if (v > hi) v = hi;
+	return (int32_t)(((int64_t)(v - lo) * dst_max) / (hi - lo));
+}
+
+static void tp_invoke_kwin_shortcut(const char *shortcut)
+{
+	pid_t p = fork();
+	if (p == 0) {
+		pid_t p2 = fork();
+		if (p2 == 0) {
+			int devnull = open("/dev/null", O_RDWR);
+			if (devnull >= 0) {
+				dup2(devnull, 0);
+				dup2(devnull, 1);
+				dup2(devnull, 2);
+				if (devnull > 2)
+					close(devnull);
+			}
+			execlp("qdbus6", "qdbus6", "org.kde.kglobalaccel", "/component/kwin",
+			       "org.kde.kglobalaccel.Component.invokeShortcut", shortcut, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	} else if (p > 0) {
+		waitpid(p, NULL, 0);
+	}
+}
+
+static void tp_wake(struct tp_ctx *tp)
+{
+	if (tp->wake_pipe[1] >= 0) {
+		char c = 1;
+		ssize_t r = write(tp->wake_pipe[1], &c, 1);
+		(void)r;
+	}
+}
+
+static void tp_set_want_grab(struct tp_ctx *tp, int want)
+{
+	if (!tp)
+		return;
+	if (tp->want_grab != want) {
+		tp->want_grab = want;
+		tp_wake(tp);
+	}
+}
+
+static void tp_log_state(const char *what, const struct tp_slot slots[TP_MAX_SLOTS], int button,
+			 const int guest_active[TP_MAX_SLOTS], int guest_button, int extra)
+{
+	char buf[512];
+	int o = snprintf(buf, sizeof(buf), "xnu-sdl-viewer: tp %s (%d): touchpad", what, extra);
+	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 40; i++)
+		if (slots[i].active)
+			o += snprintf(buf + o, sizeof(buf) - (size_t)o, " %d:%d@%d,%d", i, slots[i].tracking_id,
+				      slots[i].x, slots[i].y);
+	o += snprintf(buf + o, sizeof(buf) - (size_t)o, " btn %d; guest", button);
+	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 12; i++)
+		if (guest_active[i])
+			o += snprintf(buf + o, sizeof(buf) - (size_t)o, " %d", i);
+	snprintf(buf + o, sizeof(buf) - (size_t)o, " btn %d", guest_button);
+	fprintf(stderr, "%s\n", buf);
+}
+
+static void tp_emit_guest_sync(struct tp_ctx *tp, const struct tp_slot slots[TP_MAX_SLOTS], int button,
+			       int guest_active[TP_MAX_SLOTS], int *guest_button)
+{
+	struct xnu_ev out[TP_MAX_SLOTS * 7 + 4];
+	size_t n = 0;
+
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		if (slots[i].active) {
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_SLOT, i };
+			if (!guest_active[i]) {
+				out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TRACKING_ID, slots[i].tracking_id >= 0 ? slots[i].tracking_id : i + 1 };
+				guest_active[i] = 1;
+				if (tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp guest slot %d down (id %d)\n", i, slots[i].tracking_id);
+			}
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_POSITION_X, slots[i].x };
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_POSITION_Y, slots[i].y };
+			if (slots[i].major > 0)
+				out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TOUCH_MAJOR, slots[i].major };
+			if (slots[i].minor > 0)
+				out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TOUCH_MINOR, slots[i].minor };
+			if (slots[i].pressure > 0)
+				out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_PRESSURE, slots[i].pressure };
+		} else if (guest_active[i]) {
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_SLOT, i };
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TRACKING_ID, -1 };
+			guest_active[i] = 0;
+			if (tp->debug)
+				fprintf(stderr, "xnu-sdl-viewer: tp guest slot %d up\n", i);
+		}
+	}
+	if (button != *guest_button) {
+		out[n++] = (struct xnu_ev){ EV_KEY, XNU_BTN_TRACKPAD, button ? 1 : 0 };
+		*guest_button = button;
+		if (tp->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp guest button %d\n", button);
+	}
+	if (n > 0) {
+		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		write_events(&tp->vi->in_fd, tp->vi->in_path, out, n);
+	}
+}
+
+static void tp_release_guest_touches(struct tp_ctx *tp, int guest_active[TP_MAX_SLOTS], int *guest_button)
+{
+	struct tp_slot empty[TP_MAX_SLOTS];
+	memset(empty, 0, sizeof(empty));
+	tp_emit_guest_sync(tp, empty, 0, guest_active, guest_button);
+}
+
+/* Read the touchpad's whole state back from the kernel: after SYN_DROPPED (the evdev buffer overflowed and the events
+ * since are lost, see Documentation/input/event-codes.rst) and after the grab (fingers already down). */
+static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int *cur_slot, int *button)
+{
+	struct {
+		uint32_t code;
+		int32_t values[TP_MAX_SLOTS];
+	} req;
+	static const uint32_t codes[] = { ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y,
+					  ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_PRESSURE };
+	int32_t vals[6][TP_MAX_SLOTS];
+
+	for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); c++) {
+		memset(&req, 0, sizeof(req));
+		req.code = codes[c];
+		for (int i = 0; i < TP_MAX_SLOTS; i++)
+			req.values[i] = codes[c] == ABS_MT_TRACKING_ID ? -1 : 0;
+		if (ioctl(tp->tp_fd, EVIOCGMTSLOTS(sizeof(req)), &req) < 0 && codes[c] == ABS_MT_TRACKING_ID)
+			return; /* keep the current state rather than drop every finger */
+		memcpy(vals[c], req.values, sizeof(vals[c]));
+	}
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		struct tp_slot *s = &slots[i];
+		s->tracking_id = vals[0][i];
+		s->active = vals[0][i] >= 0;
+		s->x = tp_scale(vals[1][i], tp->min_x, tp->max_x, XNU_MT2_MAX_X);
+		s->y = tp_scale(vals[2][i], tp->min_y, tp->max_y, XNU_MT2_MAX_Y);
+		s->major = vals[3][i];
+		s->minor = vals[4][i];
+		s->pressure = vals[5][i];
+	}
+	struct input_absinfo slot_info;
+	if (ioctl(tp->tp_fd, EVIOCGABS(ABS_MT_SLOT), &slot_info) == 0 &&
+	    slot_info.value >= 0 && slot_info.value < TP_MAX_SLOTS)
+		*cur_slot = slot_info.value;
+	uint8_t keys[(KEY_MAX + 7) / 8];
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(tp->tp_fd, EVIOCGKEY(sizeof(keys)), keys) >= 0)
+		*button = test_bit_u8(keys, BTN_LEFT);
+}
+
+/* Whether a finger is on the touchpad or its button is down, from the kernel's state (works grabbed or not). */
+static int tp_fingers_down(struct tp_ctx *tp)
+{
+	uint8_t keys[(KEY_MAX + 7) / 8];
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(tp->tp_fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
+		return 0;
+	return test_bit_u8(keys, BTN_TOUCH) || test_bit_u8(keys, BTN_LEFT);
+}
+
+/* The touchpad's fd failed (ENODEV, POLLERR/POLLHUP: the device went away, e.g. i2c-hid rebound it): give the guest its
+ * fingers back and close it; the thread opens it again when it reappears. */
+static void tp_lost(struct tp_ctx *tp, int *grabbed, int guest_active[TP_MAX_SLOTS], int *guest_button)
+{
+	fprintf(stderr, "xnu-sdl-viewer: touchpad %s went away; waiting for it to come back\n", tp->dev_path);
+	tp_release_guest_touches(tp, guest_active, guest_button);
+	close(tp->tp_fd);
+	tp->tp_fd = -1;
+	*grabbed = 0;
+	tp->is_grabbed = 0;
+	if (tp->push_event) {
+		union sdl_event uev = {0};
+		uev.type = SDL_USEREVENT;
+		tp->push_event(&uev);
+	}
+}
+
+static void *touchpad_thread(void *arg)
+{
+	struct tp_ctx *tp = (struct tp_ctx *)arg;
+	struct tp_slot slots[TP_MAX_SLOTS];
+	struct tp_slot tap_snapshot[TP_MAX_SLOTS];
+	int guest_active[TP_MAX_SLOTS] = {0};
+	int guest_button = 0;
+	int cur_slot = 0;
+	int button = 0;
+	int grabbed = 0;
+	int dropped = 0;	/* SYN_DROPPED seen: ignore events up to the next SYN_REPORT, then resync */
+	int prev_active = 0;	/* fingers down at the previous SYN_REPORT */
+	enum tp_gesture_state gstate = TP_PASS;
+	int32_t start_cx = 0, start_cy = 0;
+	uint64_t start_3f_ns = 0;
+	int ran_shortcut = 0;	/* the 3-finger swipe ran a KWin shortcut: release the touchpad once the fingers lift */
+
+	memset(slots, 0, sizeof(slots));
+	memset(tap_snapshot, 0, sizeof(tap_snapshot));
+	for (int i = 0; i < TP_MAX_SLOTS; i++)
+		slots[i].tracking_id = -1;
+
+	uint64_t last_open_try_ns = 0;
+
+	while (!g_stop && !tp->stop) {
+		if (tp->tp_fd < 0) {
+			uint64_t now_ns = monotonic_ns();
+			if (now_ns - last_open_try_ns >= 1000000000ULL) {
+				last_open_try_ns = now_ns;
+				tp->tp_fd = open_touchpad_device(tp->want_path, tp->dev_path, sizeof(tp->dev_path),
+								 &tp->min_x, &tp->max_x, &tp->min_y, &tp->max_y);
+				if (tp->tp_fd >= 0)
+					fprintf(stderr, "xnu-sdl-viewer: touchpad back on %s\n", tp->dev_path);
+			}
+			if (tp->tp_fd < 0) {
+				struct pollfd wp = { .fd = tp->wake_pipe[0], .events = POLLIN };
+				if (poll(&wp, 1, 1000) > 0) {
+					char cbuf[32];
+					while (read(tp->wake_pipe[0], cbuf, sizeof(cbuf)) > 0)
+						;
+				}
+				continue;
+			}
+		}
+		int want = tp->want_grab ? 1 : 0;
+		int poll_ms = 200;
+		/* Take or give back the touchpad only while no finger is on it. A grab in the middle of a touch (focus
+		 * coming back at the end of a KWin 3-finger swipe) or a release in the middle of one leaves libinput and
+		 * KWin's gesture handlers with touches that never end or never began: InputActions (kwin_gestures)
+		 * crashed KWin in TouchpadTriggerHandler::touchMotion after one. */
+		if (want != grabbed && tp_fingers_down(tp)) {
+			if (!want)
+				tp_release_guest_touches(tp, guest_active, &guest_button);	/* macOS lets go now */
+			poll_ms = 20;
+		} else if (want != grabbed) {
+			if (want) {
+				struct input_event drain[64];
+				while (read(tp->tp_fd, drain, sizeof(drain)) > 0)
+					;
+				int grab_rc = ioctl(tp->tp_fd, EVIOCGRAB, 1);
+				if (grab_rc < 0 && errno == ENODEV) {
+					tp_lost(tp, &grabbed, guest_active, &guest_button);
+					continue;
+				}
+				if (grab_rc == 0) {
+					grabbed = 1;
+					tp->is_grabbed = 1;
+					cur_slot = 0;
+					button = 0;
+					gstate = TP_PASS;
+					ran_shortcut = 0;
+					dropped = 0;
+					memset(slots, 0, sizeof(slots));
+					for (int i = 0; i < TP_MAX_SLOTS; i++)
+						slots[i].tracking_id = -1;
+					tp_resync(tp, slots, &cur_slot, &button);
+					prev_active = 0;
+					for (int i = 0; i < TP_MAX_SLOTS; i++)
+						prev_active += slots[i].active;
+					if (tp->debug)
+						tp_log_state("grabbed", slots, button, guest_active, guest_button, prev_active);
+					if (tp->push_event) {
+						union sdl_event uev = {0};
+						uev.type = SDL_USEREVENT;
+						tp->push_event(&uev);
+					}
+				}
+			} else {
+				tp_release_guest_touches(tp, guest_active, &guest_button);
+				if (tp->debug)
+					tp_log_state(tp->suspended ? "released (KWin)" : "released", slots, button, guest_active,
+						     guest_button, 0);
+				(void)ioctl(tp->tp_fd, EVIOCGRAB, 0);
+				grabbed = 0;
+				tp->is_grabbed = 0;
+				gstate = TP_PASS;
+				ran_shortcut = 0;
+				if (tp->push_event) {
+					union sdl_event uev = {0};
+					uev.type = SDL_USEREVENT;
+					tp->push_event(&uev);
+				}
+			}
+		}
+
+		struct pollfd pfds[2];
+		pfds[0] = (struct pollfd){ .fd = tp->wake_pipe[0], .events = POLLIN };
+		pfds[1] = (struct pollfd){ .fd = tp->tp_fd, .events = grabbed ? POLLIN : 0 };
+		int nfds = grabbed ? 2 : 1;
+		int r = poll(pfds, (nfds_t)nfds, poll_ms);
+		if (r <= 0)
+			continue;
+		if (pfds[0].revents & POLLIN) {
+			char cbuf[32];
+			while (read(tp->wake_pipe[0], cbuf, sizeof(cbuf)) > 0)
+				;
+		}
+		if (g_tp_dump) {
+			g_tp_dump = 0;
+			tp_log_state(grabbed ? "state, grabbed" : "state, not grabbed", slots, button, guest_active, guest_button,
+				     (int)gstate);
+		}
+		if (grabbed && (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			tp_lost(tp, &grabbed, guest_active, &guest_button);
+			continue;
+		}
+		if (!grabbed || !(pfds[1].revents & POLLIN))
+			continue;
+
+		struct input_event evs[64];
+		ssize_t nbytes;
+		while ((nbytes = read(tp->tp_fd, evs, sizeof(evs))) > 0) {
+			size_t count = (size_t)nbytes / sizeof(evs[0]);
+			for (size_t i = 0; i < count; i++) {
+				const struct input_event *e = &evs[i];
+				if (e->type == EV_SYN && e->code == SYN_DROPPED) {
+					dropped = 1;
+					continue;
+				}
+				if (dropped) {
+					if (e->type != EV_SYN || e->code != SYN_REPORT)
+						continue;
+					/* The frame after the drop: take the state from the kernel, then handle it as a frame. */
+					dropped = 0;
+					tp_resync(tp, slots, &cur_slot, &button);
+				}
+				if (e->type == EV_ABS) {
+					switch (e->code) {
+					case ABS_MT_SLOT:
+						if (e->value >= 0 && e->value < TP_MAX_SLOTS)
+							cur_slot = e->value;
+						break;
+					case ABS_MT_TRACKING_ID:
+						if (e->value >= 0) {
+							slots[cur_slot].tracking_id = e->value;
+							slots[cur_slot].active = 1;
+							slots[cur_slot].major = 0;
+							slots[cur_slot].minor = 0;
+							slots[cur_slot].pressure = 0;
+						} else {
+							slots[cur_slot].tracking_id = -1;
+							slots[cur_slot].active = 0;
+						}
+						break;
+					case ABS_MT_POSITION_X:
+						slots[cur_slot].x = tp_scale(e->value, tp->min_x, tp->max_x, XNU_MT2_MAX_X);
+						break;
+					case ABS_MT_POSITION_Y:
+						slots[cur_slot].y = tp_scale(e->value, tp->min_y, tp->max_y, XNU_MT2_MAX_Y);
+						break;
+					case ABS_MT_TOUCH_MAJOR:
+						slots[cur_slot].major = e->value;
+						break;
+					case ABS_MT_TOUCH_MINOR:
+						slots[cur_slot].minor = e->value;
+						break;
+					case ABS_MT_PRESSURE:
+						slots[cur_slot].pressure = e->value;
+						break;
+					default:
+						break;
+					}
+				} else if (e->type == EV_KEY && e->code == BTN_LEFT) {
+					button = e->value ? 1 : 0;
+				} else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+					int active = 0;
+					int64_t sum_x = 0, sum_y = 0;
+					for (int s = 0; s < TP_MAX_SLOTS; s++) {
+						if (slots[s].active) {
+							active++;
+							sum_x += slots[s].x;
+							sum_y += slots[s].y;
+						}
+					}
+					int32_t cx = active ? (int32_t)(sum_x / active) : 0;
+					int32_t cy = active ? (int32_t)(sum_y / active) : 0;
+					int was_active = prev_active;
+					prev_active = active;
+					if (!tp->want_grab)
+						continue;	/* waiting for the fingers to lift before releasing the touchpad */
+					if (tp->debug && active != was_active)
+						tp_log_state("fingers", slots, button, guest_active, guest_button, (int)gstate);
+
+					if (tp->all_gestures) {
+						tp_emit_guest_sync(tp, slots, button, guest_active, &guest_button);
+						continue;
+					}
+
+					if (gstate == TP_3F_CONSUMED) {
+						if (active == 0 && !button) {
+							gstate = TP_PASS;
+							if (ran_shortcut) {
+								/* KWin's Overview or Grid View is up, or another desktop: it needs the touchpad
+								 * and the viewer may still have the focus. */
+								ran_shortcut = 0;
+								tp->suspended = 1;
+								tp->want_grab = 0;
+								break;
+							}
+						}
+						continue;
+					}
+
+					/* Only a third finger landing starts a possible 3-finger swipe or tap: lifting one finger of
+					 * four (the end of a 4-finger gesture) must not, or a quick lift of the other three becomes
+					 * a 3-finger tap (Look Up) in macOS. */
+					if (gstate == TP_PASS && active == 3 && was_active < 3 && !button) {
+						gstate = TP_3F_PEND;
+						start_cx = cx;
+						start_cy = cy;
+						start_3f_ns = monotonic_ns();
+						memcpy(tap_snapshot, slots, sizeof(tap_snapshot));
+						continue;
+					}
+
+					if (gstate == TP_3F_PEND) {
+						if (active >= 4) {
+							/* 4-finger macOS gesture (Mission Control / App Exposé / Spaces). */
+							gstate = TP_PASS;
+							tp_emit_guest_sync(tp, slots, button, guest_active, &guest_button);
+						} else if (active == 3 && !button) {
+							int32_t dx = cx - start_cx;
+							int32_t dy = cy - start_cy;
+							int32_t adx = dx < 0 ? -dx : dx;
+							int32_t ady = dy < 0 ? -dy : dy;
+							if (adx >= 520 || ady >= 390) {
+								tp_release_guest_touches(tp, guest_active, &guest_button);
+								const char *sc;
+								if (adx >= ady)
+									sc = (dx > 0) ? "Switch One Desktop to the Left"
+										      : "Switch One Desktop to the Right";
+								else
+									sc = (dy < 0) ? "Overview" : "Grid View";
+								tp_invoke_kwin_shortcut(sc);
+								ran_shortcut = 1;
+								gstate = TP_3F_CONSUMED;
+							}
+						} else if (active == 0 && !button) {
+							uint64_t dt_ns = monotonic_ns() - start_3f_ns;
+							if (dt_ns < 280000000ULL) {
+								/* Quick 3-finger tap -> pass to macOS for Look Up. */
+								tp_emit_guest_sync(tp, tap_snapshot, 0, guest_active, &guest_button);
+								struct timespec ts = { 0, 12000000 };
+								nanosleep(&ts, NULL);
+								tp_release_guest_touches(tp, guest_active, &guest_button);
+							} else {
+								tp_release_guest_touches(tp, guest_active, &guest_button);
+							}
+							gstate = TP_PASS;
+						} else {
+							gstate = TP_PASS;
+							tp_emit_guest_sync(tp, slots, button, guest_active, &guest_button);
+						}
+						continue;
+					}
+
+					tp_emit_guest_sync(tp, slots, button, guest_active, &guest_button);
+				}
+			}
+			if (!tp->want_grab)
+				break;	/* released (suspended above): leave the rest to KWin */
+		}
+	}
+
+	if (grabbed) {
+		tp_release_guest_touches(tp, guest_active, &guest_button);
+		(void)ioctl(tp->tp_fd, EVIOCGRAB, 0);
+		tp->is_grabbed = 0;
+	}
+	return NULL;
+}
 
 static void end_scroll_gesture_if_idle(struct viewer_input *vi, uint64_t now_ns)
 {
@@ -491,6 +1100,25 @@ static void release_held_mods(struct viewer_input *vi)
 	vi->held_mods = 0;
 }
 
+/* Buttons the guest got pressed through SDL, released: when the touchpad is grabbed (its button's release then comes
+ * through evdev to the touchpad thread, never as an SDL event) or the window loses the focus. A click that focuses the
+ * window and so starts the grab left the guest's tablet button down. */
+static void release_held_buttons(struct viewer_input *vi)
+{
+	static const uint16_t codes[3] = { BTN_LEFT, BTN_RIGHT, BTN_MIDDLE };
+	struct xnu_ev out[8];
+	size_t n = 0;
+
+	for (int b = 0; b < 3; b++)
+		if (vi->held_buttons & (1u << b))
+			out[n++] = (struct xnu_ev){ EV_KEY, codes[b], 0 };
+	vi->held_buttons = 0;
+	if (n) {
+		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		write_events(&vi->in_fd, vi->in_path, out, n);
+	}
+}
+
 static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
 			 int *has_abs, int abs_x, int abs_y,
 			 int32_t *rel_dx, int32_t *rel_dy)
@@ -518,13 +1146,17 @@ static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
 	}
 }
 
-/* The keyboard is captured in fullscreen always, in a window when Ctrl+Alt+G asked for it (kbd_grab, kept across
- * fullscreen). Applied again on every window event: a fullscreen change, by us or by the window manager, and a focus
- * change can each leave the compositor's shortcuts inhibitor off. */
+static struct tp_ctx *g_tp;
+
+/* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
+ * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
 static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
 {
-	if (sdl->GetWindowFlags)
-		vi->fullscreen = (sdl->GetWindowFlags(vi->win) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+	if (sdl->GetWindowFlags) {
+		uint32_t fl = sdl->GetWindowFlags(vi->win);
+		vi->fullscreen = (fl & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+		vi->win_focused = (fl & SDL_WINDOW_INPUT_FOCUS) != 0;
+	}
 	int grab = vi->fullscreen || vi->kbd_grab;
 	int show_grab_title = !vi->fullscreen && vi->kbd_grab;
 	if (sdl->SetWindowKeyboardGrab)
@@ -533,6 +1165,8 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 		sdl->SetWindowTitle(vi->win, show_grab_title ? "xnulinux - keyboard captured (Ctrl+Alt+G releases)" : "xnulinux");
 		vi->title_grab = show_grab_title;
 	}
+	if (g_tp)
+		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
 }
 
 static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, int coord_w, int coord_h,
@@ -568,6 +1202,8 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		if (!code)
 			return;
 		int32_t down = (e->type == SDL_MOUSEBUTTONDOWN) ? 1 : 0;
+		uint8_t bb = code == BTN_LEFT ? 1 : code == BTN_RIGHT ? 2 : code == BTN_MIDDLE ? 4 : 0;
+		vi->held_buttons = down ? (uint8_t)(vi->held_buttons | bb) : (uint8_t)(vi->held_buttons & ~bb);
 		if (!vi->rel_grab) {
 			int32_t x = ev_i32(e, 20);
 			int32_t y = ev_i32(e, 24);
@@ -595,6 +1231,8 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		 * the host does with its own natural scrolling off (com.apple.swipescrolldirection false). Undoing the flip
 		 * made a natural-scrolling host scroll the guest the traditional way. */
 		(void)dir;
+		/* macOS applies its Natural scrolling (one setting for mice and trackpads) on top: with it on, as the
+		 * passed-through Magic Trackpad wants, --natural-scroll turns these back so the host's direction holds. */
 		if (vi->natural_scroll) {
 			fx = -fx;
 			fy = -fy;
@@ -864,27 +1502,96 @@ static void *fb_watcher_thread(void *arg)
 	return NULL;
 }
 
-static void update_guest_cursor(const struct sdl_api *sdl, int fb_fd, void **cur_handle,
-				uint8_t *cur_buf, int scale_div)
+/*
+ * Watchdog: when the compositor dies (KWin crashed and was restarted), NVIDIA's EGL can leave the main thread in
+ * SDL_RenderPresent waiting on a DRM syncobj that is never signalled. The viewer then lived on with no window, still
+ * holding mac-gui's single-instance lock, so mac-gui only tried to activate a window that no longer existed. If the
+ * main loop has not come round for 15 s, let macOS's fingers and buttons go and exit.
+ */
+static volatile uint64_t g_main_beat_ns;
+
+static void *watchdog_thread(void *arg)
+{
+	struct viewer_input *vi = (struct viewer_input *)arg;
+	while (!g_stop) {
+		struct timespec ts = { 1, 0 };
+		nanosleep(&ts, NULL);
+		uint64_t beat = g_main_beat_ns;
+		if (!beat || g_stop || monotonic_ns() - beat < 15000000000ULL)
+			continue;
+		fprintf(stderr, "xnu-sdl-viewer: main loop stuck for %llu s (compositor gone?): exiting\n",
+			(unsigned long long)((monotonic_ns() - beat) / 1000000000ULL));
+		struct xnu_ev out[TP_MAX_SLOTS * 2 + 8];
+		size_t n = 0;
+		for (int i = 0; i < TP_MAX_SLOTS; i++) {
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_SLOT, i };
+			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TRACKING_ID, -1 };
+		}
+		out[n++] = (struct xnu_ev){ EV_KEY, XNU_BTN_TRACKPAD, 0 };
+		out[n++] = (struct xnu_ev){ EV_KEY, BTN_LEFT, 0 };
+		out[n++] = (struct xnu_ev){ EV_KEY, BTN_RIGHT, 0 };
+		out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		if (pthread_mutex_trylock(&g_in_lock) == 0) {
+			if (vi->in_fd >= 0) {
+				ssize_t w = write(vi->in_fd, out, n * sizeof(out[0]));
+				(void)w;
+			}
+			pthread_mutex_unlock(&g_in_lock);
+		}
+		_exit(1);
+	}
+	return NULL;
+}
+
+struct cursor_overlay {
+	void *tex;
+	int w, h;
+	int hot_x, hot_y;
+	int valid;
+};
+
+static void update_guest_cursor(const struct sdl_api *sdl, void *ren, int fb_fd, void **cur_handle,
+				struct cursor_overlay *ov, uint8_t *cur_buf, int scale_div, int hide_host_cursor)
 {
 	static uint8_t raw_pixels[FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4];
 	struct fki_fb_cursor_req cur = {
 		.max_bytes = sizeof(raw_pixels),
 		.pixels_ptr = (uint64_t)(uintptr_t)raw_pixels,
 	};
-	if (!sdl->CreateRGBSurfaceFrom || !sdl->CreateColorCursor || !sdl->SetCursor)
-		return;
 	if (ioctl(fb_fd, FKI_FB_GET_CURSOR, &cur) < 0)
 		return;
 	if (!cur.visible || cur.width == 0 || cur.height == 0 ||
 	    cur.width > FKI_FB_CURSOR_MAX || cur.height > FKI_FB_CURSOR_MAX) {
-		if (sdl->ShowCursor)
+		if (ov)
+			ov->valid = 0;
+		if (sdl->ShowCursor && !hide_host_cursor)
 			sdl->ShowCursor(cur.visible ? 1 : 0);
 		return;
 	}
+	int raw_w = (int)cur.width, raw_h = (int)cur.height;
+	if (ov && ren) {
+		if (!ov->tex || ov->w != raw_w || ov->h != raw_h) {
+			if (ov->tex)
+				sdl->DestroyTexture(ov->tex);
+			ov->tex = sdl->CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+						     SDL_TEXTUREACCESS_STREAMING, raw_w, raw_h);
+			if (ov->tex && sdl->SetTextureBlendMode)
+				sdl->SetTextureBlendMode(ov->tex, SDL_BLENDMODE_BLEND);
+			ov->w = raw_w;
+			ov->h = raw_h;
+		}
+		if (ov->tex) {
+			sdl->UpdateTexture(ov->tex, NULL, raw_pixels, raw_w * 4);
+			ov->hot_x = cur.hot_x;
+			ov->hot_y = cur.hot_y;
+			ov->valid = 1;
+		}
+	}
+	if (!sdl->CreateRGBSurfaceFrom || !sdl->CreateColorCursor || !sdl->SetCursor)
+		return;
 	if (sdl->ShowCursor)
-		sdl->ShowCursor(1);
-	int w = (int)cur.width, h = (int)cur.height;
+		sdl->ShowCursor(hide_host_cursor ? 0 : 1);
+	int w = raw_w, h = raw_h;
 	int hx = cur.hot_x, hy = cur.hot_y;
 	/* On HiDPI (2x) macOS desktop, the cursor surface is 2x pixels; downsample 2x if Wayland expects 1x cursor points. */
 	if (scale_div == 2 && w >= 4 && h >= 4) {
@@ -939,9 +1646,15 @@ static void usage(const char *argv0)
 	       "  --fps N            Target refresh rate in Hz (default: 60)\n"
 	       "  --fullscreen       Open in desktop fullscreen mode\n"
 	       "  --swap-alt-cmd     Swap Alt and Super/Command keys for macOS ergonomics (or $XNU_SWAP_ALT_CMD=1)\n"
-	       "  --natural-scroll   Invert mouse wheel direction (or $XNU_NATURAL_SCROLL=1)\n"
+	       "  --natural-scroll   Invert wheel and touchpad scrolling: for a guest with Natural scrolling on, so it still\n"
+	       "                     scrolls the host's way (or $XNU_NATURAL_SCROLL=1)\n"
 	       "  --scroll-scale F   Multiply wheel delta by F (default: 1.0 or $XNU_SCROLL_SCALE)\n"
 	       "  --scale-quality Q  SDL render scale quality: 0=nearest, 1=linear, 2=best (default: 1 or $XNU_SCALE_QUALITY)\n"
+	       "  --touchpad-passthrough  Pass the raw touchpad through to macOS as a Magic Trackpad 2 (off by default;\n"
+	       "                     or $XNU_TOUCHPAD_PASSTHROUGH=1)\n"
+	       "  --touchpad PATH    Pass this evdev touchpad through (implies --touchpad-passthrough; default: auto or $XNU_TOUCHPAD)\n"
+	       "  --no-touchpad      Never pass the touchpad through (or $XNU_NO_TOUCHPAD=1)\n"
+	       "  --touchpad-all-gestures Forward 3-finger swipes to macOS too (disables 3-finger KWin desktop switch)\n"
 	       "  -h, --help         Show this help\n"
 	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
 	       "      Ctrl+Alt+Q quit\n",
@@ -956,6 +1669,11 @@ int main(int argc, char **argv)
 	const char *in_path = getenv("INPUT_IN");
 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
+	const char *tp_path = getenv("XNU_TOUCHPAD");
+	/* Raw touchpad passthrough is off by default (still being tested): XNU_TOUCHPAD_PASSTHROUGH=1 or
+	 * --touchpad-passthrough turns it on; XNU_NO_TOUCHPAD=1 or --no-touchpad forces it off. */
+	int tp_disable = !env_truthy("XNU_TOUCHPAD_PASSTHROUGH") || env_truthy("XNU_NO_TOUCHPAD");
+	int tp_all_gestures = env_truthy("XNU_TOUCHPAD_ALL_GESTURES");
 	int width = 1280, height = 800, fps = 120, fullscreen = 0;
 	int user_fb = 0, user_width = 0, user_height = 0;
 	int swap_alt_cmd = env_truthy("XNU_SWAP_ALT_CMD");
@@ -995,6 +1713,15 @@ int main(int argc, char **argv)
 			user_height = 1;
 		} else if (!strcmp(argv[i], "--fps") && i + 1 < argc) {
 			fps = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--touchpad") && i + 1 < argc) {
+			tp_path = argv[++i];
+			tp_disable = 0;
+		} else if (!strcmp(argv[i], "--touchpad-passthrough")) {
+			tp_disable = 0;
+		} else if (!strcmp(argv[i], "--no-touchpad")) {
+			tp_disable = 1;
+		} else if (!strcmp(argv[i], "--touchpad-all-gestures")) {
+			tp_all_gestures = 1;
 		} else {
 			fprintf(stderr, "unknown or incomplete option: %s\n", argv[i]);
 			usage(argv[0]);
@@ -1070,6 +1797,7 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	signal(SIGUSR1, on_usr1);
+	signal(SIGUSR2, on_usr2);
 
 	struct sdl_api sdl = {0};
 	if (load_sdl(&sdl) < 0)
@@ -1187,14 +1915,46 @@ int main(int argc, char **argv)
 		.window_w = window_w,
 		.window_h = window_h,
 	};
+	struct tp_ctx tp = { .tp_fd = -1, .want_path = tp_path, .wake_pipe = { -1, -1 }, .vi = &vi,
+			     .all_gestures = tp_all_gestures, .push_event = sdl.PushEvent,
+			     .debug = env_truthy("XNU_TOUCHPAD_DEBUG") };
+	pthread_t tp_tid;
+	int tp_started = 0;
+	if (!tp_disable) {
+		tp.tp_fd = open_touchpad_device(tp_path, tp.dev_path, sizeof(tp.dev_path),
+						&tp.min_x, &tp.max_x, &tp.min_y, &tp.max_y);
+		if (tp.tp_fd >= 0 && pipe(tp.wake_pipe) == 0) {
+			fcntl(tp.wake_pipe[0], F_SETFL, O_NONBLOCK);
+			fcntl(tp.wake_pipe[1], F_SETFL, O_NONBLOCK);
+			fcntl(tp.wake_pipe[0], F_SETFD, FD_CLOEXEC);
+			fcntl(tp.wake_pipe[1], F_SETFD, FD_CLOEXEC);
+			g_tp_wake_fd = tp.wake_pipe[1];
+			if (pthread_create(&tp_tid, NULL, touchpad_thread, &tp) == 0) {
+				tp_started = 1;
+				g_tp = &tp;
+				fprintf(stderr, "xnu-sdl-viewer: raw touchpad passthrough ready on %s (%d..%d x %d..%d, 3f=%s)\n",
+					tp.dev_path, tp.min_x, tp.max_x, tp.min_y, tp.max_y,
+					tp.all_gestures ? "macOS" : "KWin");
+			}
+		}
+		if (!tp_started) {
+			g_tp_wake_fd = -1;
+			if (tp.tp_fd >= 0) { close(tp.tp_fd); tp.tp_fd = -1; }
+			if (tp.wake_pipe[0] >= 0) { close(tp.wake_pipe[0]); tp.wake_pipe[0] = -1; }
+			if (tp.wake_pipe[1] >= 0) { close(tp.wake_pipe[1]); tp.wake_pipe[1] = -1; }
+		}
+	}
 	apply_keyboard_grab(&sdl, &vi);
 
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
 	uint64_t next_frame_ns = monotonic_ns();
 	uint64_t last_seq = fb_info.seq;
 	uint64_t last_cursor_seq = 0;
+	uint64_t last_cursor_pos_seq = 0;
+	int last_tp_grabbed = 0;
 	int fb_dirty_event = 1;
 	void *guest_cursor = NULL;
+	struct cursor_overlay cur_ov = {0};
 	uint8_t *cursor_buf = malloc(FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4);
 	pthread_t watcher_tid;
 	int watcher_started = 0;
@@ -1214,7 +1974,12 @@ int main(int argc, char **argv)
 	int has_pending_ev = 0;
 	union sdl_event pending_ev;
 
+	pthread_t watchdog_tid;
+	g_main_beat_ns = monotonic_ns();
+	if (pthread_create(&watchdog_tid, NULL, watchdog_thread, &vi) == 0)
+		pthread_detach(watchdog_tid);
 	while (!g_stop) {
+		g_main_beat_ns = monotonic_ns();
 		if (need_coord_refresh) {
 			get_coord_space(&sdl, win, ren, width, height, &coord_w, &coord_h);
 			need_coord_refresh = 0;
@@ -1242,8 +2007,16 @@ int main(int argc, char **argv)
 			if (ev.type == SDL_WINDOWEVENT) {
 				uint8_t wev = ev_u8(&ev, 12);
 				if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
+					vi.win_focused = 0;
 					flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
 					release_held_mods(&vi);
+					release_held_buttons(&vi);
+					if (g_tp)
+						g_tp->suspended = 0;
+				} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
+					vi.win_focused = 1;
+					if (g_tp)
+						g_tp->suspended = 0;
 				}
 				if (wev == SDL_WINDOWEVENT_EXPOSED ||
 				    wev == SDL_WINDOWEVENT_RESIZED ||
@@ -1251,6 +2024,15 @@ int main(int argc, char **argv)
 					force_full = 1;
 					need_coord_refresh = 1;
 				}
+				apply_keyboard_grab(&sdl, &vi);
+				continue;
+			}
+			if (g_tp && g_tp->suspended &&
+			    (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP)) {
+				/* The host pointer is back in the window: KWin's Overview or Grid View has closed. Take the
+				 * touchpad again, and drop this event, which would move the guest's cursor to where the host
+				 * pointer was left when the touchpad was grabbed. */
+				g_tp->suspended = 0;
 				apply_keyboard_grab(&sdl, &vi);
 				continue;
 			}
@@ -1277,6 +2059,8 @@ int main(int argc, char **argv)
 		if (g_reopen_fki) {
 			/* SIGUSR1 from xnulinux-boot.sh: temporarily release /dev/xnu-fb & /dev/xnu-input so fki.ko can reload. */
 			g_reopen_fki = 0;
+			if (g_tp)
+				tp_set_want_grab(g_tp, 0);
 			if (watcher_started) {
 				watcher_ctx.stop_watcher = 1;
 				pthread_join(watcher_tid, NULL);
@@ -1292,12 +2076,16 @@ int main(int argc, char **argv)
 				close(fb_fd);
 				fb_fd = -1;
 			}
+			pthread_mutex_lock(&g_in_lock);
 			if (vi.in_fd >= 0) {
 				close(vi.in_fd);
 				vi.in_fd = -1;
 			}
+			pthread_mutex_unlock(&g_in_lock);
 			use_fb_events = 0;
 			last_seq = 0;
+			last_cursor_seq = 0;
+			last_cursor_pos_seq = 0;
 			for (int tries = 0; tries < 50 && !g_stop; tries++) {
 				struct timespec ts = { 0, 100000000 }; /* 100 ms */
 				nanosleep(&ts, NULL);
@@ -1309,7 +2097,10 @@ int main(int argc, char **argv)
 					}
 				}
 			}
+			pthread_mutex_lock(&g_in_lock);
 			vi.in_fd = open_input(vi.in_path);
+			pthread_mutex_unlock(&g_in_lock);
+			apply_keyboard_grab(&sdl, &vi);
 			if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent) {
 				watcher_ctx.fb_fd = fb_fd;
 				watcher_ctx.remap_needed = 1;
@@ -1321,16 +2112,30 @@ int main(int argc, char **argv)
 			continue;
 		}
 
+		int tp_grabbed = (tp_started && tp.is_grabbed && fb_info.has_cursor_pos) ? 1 : 0;
+		int tp_grab_changed = (tp_grabbed != last_tp_grabbed);
+		if (tp_grab_changed) {
+			last_tp_grabbed = tp_grabbed;
+			if (tp_grabbed)
+				release_held_buttons(&vi);
+			if (sdl.ShowCursor)
+				sdl.ShowCursor(tp_grabbed ? 0 : 1);
+			fb_dirty_event = 1;
+		}
+
 		uint64_t now = monotonic_ns();
 		end_scroll_gesture_if_idle(&vi, now);
 		int due = use_fb_events ? (fb_dirty_event || force_full) : (now >= next_frame_ns);
-		if (due && (!use_fb_events || now >= next_frame_ns || force_full)) {
+		/* With the touchpad passed through, the cursor is drawn here from the guest's position, a round trip behind
+		 * the finger: draw each move at once rather than at the next frame slot (vsync still paces presents). */
+		if (due && (!use_fb_events || now >= next_frame_ns || force_full || tp_grab_changed || tp_grabbed)) {
 			fb_dirty_event = 0;
 			next_frame_ns += period_ns;
 			if (now >= next_frame_ns + period_ns)
 				next_frame_ns = now + period_ns;
 
 			int seq_changed = 0;
+			int cursor_overlay_dirty = tp_grab_changed;
 			if (is_dev_fb && fb_fd >= 0) {
 				if (watcher_ctx.remap_needed) {
 					watcher_ctx.remap_needed = 0;
@@ -1351,8 +2156,14 @@ int main(int argc, char **argv)
 					if (fb_info.cursor_seq && fb_info.cursor_seq != last_cursor_seq) {
 						last_cursor_seq = fb_info.cursor_seq;
 						if (cursor_buf)
-							update_guest_cursor(&sdl, fb_fd, &guest_cursor, cursor_buf,
-								    (int)fb_info.width >= 2000 ? 2 : 1);
+							update_guest_cursor(&sdl, ren, fb_fd, &guest_cursor, &cur_ov, cursor_buf,
+								    (int)fb_info.width >= 2000 ? 2 : 1, tp_grabbed);
+						cursor_overlay_dirty = 1;
+					}
+					if (fb_info.has_cursor_pos && fb_info.cursor_pos_seq != last_cursor_pos_seq) {
+						last_cursor_pos_seq = fb_info.cursor_pos_seq;
+						if (tp_grabbed)
+							cursor_overlay_dirty = 1;
 					}
 					uint32_t new_stride = fb_info.stride ? fb_info.stride : (uint32_t)width * 4u;
 					if ((size_t)fb_info.size != fb_map_bytes) {
@@ -1435,7 +2246,7 @@ int main(int argc, char **argv)
 					idle_phase = (idle_phase + 1) & 3;
 				}
 
-				if (nbands > 0) {
+				if (nbands > 0 || cursor_overlay_dirty) {
 					for (int bi = 0; bi < nbands; bi++) {
 						int y0 = bands[bi].y0;
 						int y1 = bands[bi].y1;
@@ -1457,8 +2268,18 @@ int main(int argc, char **argv)
 					if (force_full)
 						sdl.RenderClear(ren);
 					sdl.RenderCopy(ren, tex, NULL, NULL);
+					if (tp_grabbed && fb_info.cursor_visible && cur_ov.valid && cur_ov.tex) {
+						struct sdl_rect cdst = {
+							fb_info.cursor_x,
+							fb_info.cursor_y,
+							cur_ov.w,
+							cur_ov.h,
+						};
+						sdl.RenderCopy(ren, cur_ov.tex, NULL, &cdst);
+					}
 					sdl.RenderPresent(ren);
-					force_full = 0;
+					if (nbands > 0)
+						force_full = 0;
 				}
 			}
 		}
@@ -1489,8 +2310,20 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (tp_started) {
+		tp.stop = 1;
+		tp_wake(&tp);
+		pthread_join(tp_tid, NULL);
+		g_tp = NULL;
+		g_tp_wake_fd = -1;
+		if (tp.tp_fd >= 0) close(tp.tp_fd);
+		if (tp.wake_pipe[0] >= 0) close(tp.wake_pipe[0]);
+		if (tp.wake_pipe[1] >= 0) close(tp.wake_pipe[1]);
+	}
 	if (watcher_started)
 		pthread_join(watcher_tid, NULL);
+	if (cur_ov.tex)
+		sdl.DestroyTexture(cur_ov.tex);
 	if (guest_cursor && sdl.FreeCursor)
 		sdl.FreeCursor(guest_cursor);
 	free(cursor_buf);
