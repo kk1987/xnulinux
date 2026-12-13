@@ -29,15 +29,19 @@
 struct fb_client {
 	u64 seen_seq;
 	u64 seen_cursor_seq;
+	u64 seen_pos_seq;
 	u64 seen_gen;
 	u64 mapped_gen;
+	bool tracks_pos;
 };
 
 struct fb_cursor_store {
 	u32 width, height;
 	s32 hot_x, hot_y;
+	s32 pos_x, pos_y;
 	u32 visible;
 	u64 seq;
+	u64 pos_seq;
 	u8 pixels[FKI_FB_CURSOR_MAX * FKI_FB_CURSOR_MAX * 4];
 };
 
@@ -111,15 +115,23 @@ void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int h
 		height = FKI_FB_CURSOR_MAX;
 
 	spin_lock_irqsave(&fb_cur_lock, flags);
-	fb_cur.visible = visible ? 1u : 0u;
+	fb_cur.visible = (visible & 1) ? 1u : 0u;
 	if (bgra && width && height) {
 		fb_cur.width = width;
 		fb_cur.height = height;
 		fb_cur.hot_x = hot_x;
 		fb_cur.hot_y = hot_y;
 		memcpy(fb_cur.pixels, bgra, (size_t)width * (size_t)height * 4u);
+		fb_cur.seq++;
+	} else if (visible & 2) {
+		/* Position-only update: hot_x/hot_y carry guest hotspot coordinates in framebuffer pixels. */
+		fb_cur.pos_x = hot_x;
+		fb_cur.pos_y = hot_y;
+		fb_cur.pos_seq++;
+	} else {
+		fb_cur.seq++;
+		fb_cur.pos_seq++;
 	}
-	fb_cur.seq++;
 	spin_unlock_irqrestore(&fb_cur_lock, flags);
 	fb_wake();
 }
@@ -147,7 +159,9 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
 	struct fb_client *cli = f->private_data;
 	struct fki_fb_info info;
 	unsigned long flags;
-	u64 seq, cseq, gen;
+	u64 seq, cseq, pseq, gen;
+	s32 cx, cy;
+	u32 cvis;
 
 	mutex_lock(&fb_lock);
 	info = fb_info;
@@ -164,9 +178,18 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
 	}
 	spin_lock_irqsave(&fb_cur_lock, flags);
 	cseq = fb_cur.seq;
+	pseq = fb_cur.pos_seq;
+	cx = fb_cur.pos_x;
+	cy = fb_cur.pos_y;
+	cvis = fb_cur.visible;
 	spin_unlock_irqrestore(&fb_cur_lock, flags);
 	info.seq = seq;
 	info.cursor_seq = cseq;
+	info.cursor_pos_seq = pseq;
+	info.cursor_x = cx;
+	info.cursor_y = cy;
+	info.cursor_visible = cvis;
+	info.cursor_pad = 0;
 
 	if (*pos >= sizeof(info))
 		return 0;
@@ -177,8 +200,12 @@ static ssize_t fb_read(struct file *f, char __user *buf, size_t len, loff_t *pos
 		cli->seen_gen = gen;
 		if (len >= offsetof(struct fki_fb_info, seq) + sizeof(info.seq))
 			cli->seen_seq = seq;
-		if (len >= sizeof(info))
+		if (len >= offsetof(struct fki_fb_info, cursor_seq) + sizeof(info.cursor_seq))
 			cli->seen_cursor_seq = cseq;
+		if (len >= offsetof(struct fki_fb_info, cursor_pos_seq) + sizeof(info.cursor_pos_seq)) {
+			cli->seen_pos_seq = pseq;
+			cli->tracks_pos = true;
+		}
 	}
 	*pos += len;
 	return len;
@@ -188,7 +215,7 @@ static __poll_t fb_poll(struct file *f, poll_table *pt)
 {
 	struct fb_client *cli = f->private_data;
 	unsigned long flags;
-	u64 seq, cseq, gen;
+	u64 seq, cseq, pseq, gen;
 
 	poll_wait(f, &fb_wait, pt);
 	gen = (u64)atomic64_read(&fb_gen);
@@ -198,8 +225,10 @@ static __poll_t fb_poll(struct file *f, poll_table *pt)
 	seq = (u64)atomic64_read(&fb_seq);
 	spin_lock_irqsave(&fb_cur_lock, flags);
 	cseq = fb_cur.seq;
+	pseq = fb_cur.pos_seq;
 	spin_unlock_irqrestore(&fb_cur_lock, flags);
-	if (!cli || gen != cli->seen_gen || seq != cli->seen_seq || cseq != cli->seen_cursor_seq)
+	if (!cli || gen != cli->seen_gen || seq != cli->seen_seq ||
+	    cseq != cli->seen_cursor_seq || (cli->tracks_pos && pseq != cli->seen_pos_seq))
 		return EPOLLIN | EPOLLRDNORM;
 	return 0;
 }
