@@ -21,7 +21,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -132,6 +135,8 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_WINDOWEVENT_EXPOSED       3u
 #define SDL_WINDOWEVENT_RESIZED       5u
 #define SDL_WINDOWEVENT_SIZE_CHANGED  6u
+#define SDL_WINDOWEVENT_ENTER         10u
+#define SDL_WINDOWEVENT_LEAVE         11u
 #define SDL_WINDOWEVENT_FOCUS_GAINED  12u
 #define SDL_WINDOWEVENT_FOCUS_LOST    13u
 
@@ -143,7 +148,16 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_MOUSEWHEEL_FLIPPED        1u
 #define SDL_SCANCODE_F                9u
 #define SDL_SCANCODE_G                10u
+#define SDL_SCANCODE_P                19u
 #define SDL_SCANCODE_Q                20u
+#define SDL_SCANCODE_S                22u
+#define SDL_SCANCODE_PRINTSCREEN      70u
+#define SDL_SCANCODE_RIGHT            79u
+#define SDL_SCANCODE_LEFT             80u
+#define SDL_SCANCODE_DOWN             81u
+#define SDL_SCANCODE_UP               82u
+#define SDL_SCANCODE_F20              111u
+#define SDL_SCANCODE_MUTE             127u
 #define SDL_SCANCODE_LCTRL            224u
 #define SDL_SCANCODE_LSHIFT           225u
 #define SDL_SCANCODE_LALT             226u
@@ -152,9 +166,20 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_SCANCODE_RSHIFT           229u
 #define SDL_SCANCODE_RALT             230u
 #define SDL_SCANCODE_RGUI             231u
+#define SDL_SCANCODE_AUDIONEXT        258u
+#define SDL_SCANCODE_AUDIOPREV        259u
+#define SDL_SCANCODE_AUDIOSTOP        260u
+#define SDL_SCANCODE_AUDIOPLAY        261u
 #define SDL_SCANCODE_AUDIOMUTE        262u
+#define SDL_SCANCODE_CALCULATOR       266u
+#define SDL_SCANCODE_BRIGHTNESSDOWN   275u
+#define SDL_SCANCODE_BRIGHTNESSUP     276u
+#define SDL_SCANCODE_DISPLAYSWITCH    277u
+#define KMOD_SHIFT                    0x0003u
 #define KMOD_CTRL                     0x00c0u
 #define KMOD_ALT                      0x0300u
+#define KMOD_GUI                      0x0c00u
+#define SDL_SYSWM_WAYLAND             6u
 
 /* Trackpad MT2 logical range matching kexts/XnuInput/XnuInput.cpp. */
 #define XNU_MT2_MAX_X 8134
@@ -179,6 +204,24 @@ union sdl_event {
 
 struct sdl_version {
 	uint8_t major, minor, patch;
+};
+
+struct sdl_syswm_info {
+	struct sdl_version version;
+	uint32_t subsystem;
+	union {
+		struct {
+			void *display;
+			void *surface;
+			void *shell_surface;
+			void *egl_window;
+			void *xdg_surface;
+			void *xdg_toplevel;
+			void *xdg_popup;
+			void *xdg_positioner;
+		} wl;
+		uint8_t dummy[64];
+	} info;
 };
 
 static inline uint32_t ev_u32(const union sdl_event *e, size_t off)
@@ -285,6 +328,7 @@ struct sdl_api {
 	void (*SetWindowKeyboardGrab)(void *window, int grabbed);
 	void (*SetWindowTitle)(void *window, const char *title);
 	uint32_t (*GetWindowFlags)(void *window);
+	int (*GetWindowWMInfo)(void *window, struct sdl_syswm_info *info);
 	int (*ShowCursor)(int toggle);
 	void *(*CreateRGBSurfaceFrom)(void *pixels, int width, int height, int depth, int pitch,
 				      uint32_t rmask, uint32_t gmask, uint32_t bmask, uint32_t amask);
@@ -314,7 +358,8 @@ static void on_usr1(int sig)
 	g_reopen_fki = 1;
 }
 
-/* SIGUSR2: the touchpad thread logs its state (pkill -USR2 xnu-sdl-viewer). */
+/* SIGUSR2: the touchpad thread logs its state. Send it to the viewer only (pkill -USR2 -x xnu-sdl-viewer): mac-gui
+ * has no handler for it and dies. */
 static volatile sig_atomic_t g_tp_dump;
 static int g_tp_wake_fd = -1;
 
@@ -390,6 +435,7 @@ static int load_sdl(struct sdl_api *s)
 	*(void **)(&s->SetWindowKeyboardGrab) = dlsym(s->lib, "SDL_SetWindowKeyboardGrab");
 	*(void **)(&s->SetWindowTitle) = dlsym(s->lib, "SDL_SetWindowTitle");
 	*(void **)(&s->GetWindowFlags) = dlsym(s->lib, "SDL_GetWindowFlags");
+	*(void **)(&s->GetWindowWMInfo) = dlsym(s->lib, "SDL_GetWindowWMInfo");
 
 	if (s->GetVersion) {
 		struct sdl_version ver = {0};
@@ -491,12 +537,15 @@ struct viewer_input {
 	void *win;
 	int fullscreen;
 	int win_focused;
+	int enter_motion_pending; /* next SDL_MOUSEMOTION is the synthetic one from wl_pointer.enter */
+	int wl_hotkeys_active;
 	int rel_grab;
 	int kbd_grab;
 	int window_w, window_h;	/* the window's size out of fullscreen, in points: one guest pixel per screen pixel */
 	int title_grab;
 	int suppress_g_up;
 	int suppress_f_up;
+	uint32_t suppress_kwin_up;	/* scancode of a Ctrl+Alt+arrow sent to KWin, whose release macOS must not see either */
 	int swap_alt_cmd;
 	int natural_scroll;
 	float scroll_scale;
@@ -506,23 +555,90 @@ struct viewer_input {
 	uint64_t last_scroll_ns;
 	uint8_t held_mods; /* bits 0..7: LCTRL, LSHIFT, LALT, LGUI, RCTRL, RSHIFT, RALT, RGUI */
 	uint8_t held_buttons; /* bits 0..2: BTN_LEFT, BTN_RIGHT, BTN_MIDDLE sent down to the guest through SDL */
+	uint8_t held_media; /* bits 0..3: KEY_PLAYPAUSE, KEY_NEXTSONG, KEY_PREVIOUSSONG, KEY_STOPCD sent down to the guest */
+	uint32_t mod_down_ms; /* SDL timestamp of the last modifier press, to tell a firmware chord from a typed one */
 };
+
+/* The keyboard's firmware sends some function keys as a chord (F1 = Super+P, F2 = Super+Shift+S), modifiers and key
+ * in one HID report, so they reach the viewer within a millisecond or two. A person typing the same chord holds the
+ * modifier well before the key; only the near-simultaneous one is the function key, the typed one goes to macOS. */
+#define FIRMWARE_CHORD_MS 30u
+
+static int firmware_chord(const struct viewer_input *vi, uint32_t ts_ms)
+{
+	return (uint32_t)(ts_ms - vi->mod_down_ms) <= FIRMWARE_CHORD_MS;
+}
 
 /* ---- Raw evdev touchpad passthrough (Linux MT Protocol B -> XnuInput MT2) ---- */
 
 #define TP_MAX_SLOTS 10
 
+#ifndef MT_TOOL_PALM
+#define MT_TOOL_PALM 2
+#endif
+
 enum tp_gesture_state { TP_PASS = 0, TP_3F_PEND = 1, TP_3F_CONSUMED = 2 };
+
+enum tp_palm_state {
+	TP_PALM_NONE = 0,	/* normal finger */
+	TP_PALM_HW   = 1,	/* hardware ABS_MT_TOOL_TYPE == MT_TOOL_PALM (sticky until lift) */
+	TP_PALM_DWT  = 2,	/* landed during Disable-While-Typing window */
+	TP_PALM_EDGE = 3,	/* landed in left/right edge palm exclusion zone */
+};
 
 struct tp_slot {
 	int32_t tracking_id;
 	int32_t x, y;
+	int32_t start_x, start_y;
 	int32_t major, minor, pressure;
+	int32_t tool_type;	/* Linux kernel stored ABS_MT_TOOL_TYPE (persists across touches in same slot) */
 	int active;
+	int newly_down;
+	uint64_t down_ns;	/* monotonic_ns() of the frame the contact landed in */
+	enum tp_palm_state palm;
+};
+
+/*
+ * Handing the touchpad back to the other evdev clients (libinput in KWin, InputActions' own fd) after a grab.
+ *
+ * The input core filters device-wide, grabbed or not (drivers/input/input.c, input_handle_abs_event): a per-slot MT
+ * value that equals the stored one is dropped, and ABS_MT_SLOT only goes out lazily, in front of the first value for
+ * another slot that passes that filter. While the viewer holds EVIOCGRAB only the viewer sees the events, yet the
+ * stored values move on; EVIOCGRAB 0 resynchronizes nobody (no SYN_DROPPED). Afterwards the other clients can hold a
+ * stale current slot (the next touch is filed under the wrong slot: 2 fingers count as 1) or a stale per-slot value
+ * that later touches never re-send because it now equals the stored one. The bad one is ABS_MT_TOOL_TYPE: a PALM left
+ * in libinput's slot (hid-multitouch reports low-confidence contacts as MT_TOOL_PALM) marks every later touch in that
+ * slot as a palm, so the KDE side is "one finger short" until libinput resyncs.
+ *
+ * The fix is a "peer resync kick" right after every ungrab, with no finger down: write v', v for every MT axis of every
+ * slot into our own evdev fd (input_inject_event). With no grab held both pass the filter and reach every client, which
+ * ends with the kernel's stored value; the slots go out in an order that forces an explicit ABS_MT_SLOT for each and
+ * ends at the device's emitted slot. TRACKING_ID and keys are never written (that would make phantom touches or
+ * clicks); both grab edges are gated on an idle touchpad, so every tracking id is -1 and every key 0 for the kernel and
+ * for the last frame each client got. It does not depend on what happened during the grab, so it also heals state left
+ * by a crashed or killed earlier instance (the kick also runs at open).
+ *
+ * The functions below take only the fd and this state so that a test can #include this file (with
+ * XNU_SDL_VIEWER_NO_MAIN defined) and drive them against a uinput device.
+ */
+#define TP_HO_MAX_SLOTS 64
+
+struct tp_handover {
+	int can_inject;		/* fd is O_RDWR and XNU_TOUCHPAD_PEER_RESYNC is not 0 */
+	int debug;		/* log grab-time vs release-time slot and TOOL_TYPE, and every kick */
+	int resync_pending;	/* a kick is owed (open, or a release with a finger down): run it once the touchpad is idle */
+	int ghost_watch;	/* we injected (open, kick): watch for a ghost contact until the touchpad is next idle */
+	uint64_t last_ev_ns;	/* ghost watch: when our fd last had events while not grabbed */
+	uint64_t ghost_arm_ns;	/* ghost watch: when it was armed (it stays armed at least TP_HO_GHOST_NS) */
+	int grab_slot;		/* debug: emitted ABS_MT_SLOT at grab time, -1 unknown */
+	int grab_nslots;	/* debug: slots in grab_tool[], 0 if the device has no ABS_MT_TOOL_TYPE */
+	int32_t grab_tool[TP_HO_MAX_SLOTS];	/* debug: ABS_MT_TOOL_TYPE per slot at grab time */
 };
 
 struct tp_ctx {
 	int tp_fd;		/* -1 while the device is gone (unplugged, driver rebound): the thread looks for it again */
+	struct tp_handover ho;	/* grab / release-with-resync state for tp_fd */
+	volatile sig_atomic_t exited;	/* set by the touchpad thread as its last action (the watchdog waits for it) */
 	const char *want_path;	/* --touchpad / $XNU_TOUCHPAD, or NULL: the first touchpad found */
 	char dev_path[128];
 	int wake_pipe[2];
@@ -531,11 +647,18 @@ struct tp_ctx {
 	int min_x, max_x, min_y, max_y;
 	volatile sig_atomic_t want_grab;
 	volatile sig_atomic_t is_grabbed;
-	/* Set by the touchpad thread after a 3-finger swipe ran a KWin shortcut (Overview, Grid View, another desktop):
-	 * the touchpad is released to KWin, which shows its own UI while the viewer keeps the focus. Cleared by the main
-	 * thread on the next host pointer event in the window or focus change, which means KWin is done. */
+	/* Set by the touchpad thread after a 3-finger swipe ran a KWin shortcut (Overview, Grid View, another desktop),
+	 * or by the main thread on F12 / Ctrl+Alt+arrows / focus while a KWin overlay is active: the touchpad stays
+	 * released to KWin while the viewer may still have focus. Cleared by the main thread once KWin's overlay is
+	 * gone and a genuine in-window host pointer/wheel/key event arrives (or on focus gain with no KWin overlay). */
 	volatile sig_atomic_t suspended;
+	uint64_t yield_until_ns;/* monotonic_ns() grace deadline after an explicit KWin yield (atomic cross-thread) */
 	int debug;		/* XNU_TOUCHPAD_DEBUG=1: log grabs, finger-count changes and what the guest is sent */
+	int peer_resync;	/* XNU_TOUCHPAD_PEER_RESYNC=0 turns the peer resync kick off (A/B testing) */
+	int palm_enabled;	/* XNU_TOUCHPAD_PALM=0 disables 3-layer palm rejection (default 1) */
+	uint64_t dwt_ns;	/* XNU_TOUCHPAD_DWT_MS: Disable-While-Typing window in ns (default 300 ms; 0 = off) */
+	int edge_pct;		/* XNU_TOUCHPAD_EDGE_PCT: left/right edge exclusion width % (default 8; 0 = off) */
+	uint64_t last_typing_ns;/* monotonic_ns() of last non-shortcut typing keydown (atomic cross-thread) */
 	volatile sig_atomic_t stop;
 	int (*push_event)(union sdl_event *);
 };
@@ -543,6 +666,422 @@ struct tp_ctx {
 static inline int test_bit_u8(const uint8_t *bits, unsigned bit)
 {
 	return (bits[bit / 8u] & (1u << (bit % 8u))) != 0;
+}
+
+/* EVIOCGMTSLOTS for n slots (n <= TP_HO_MAX_SLOTS). */
+static int tp_ho_get_mt(int fd, unsigned code, int32_t *vals, int n)
+{
+	struct {
+		uint32_t code;
+		int32_t values[TP_HO_MAX_SLOTS];
+	} req;
+	memset(&req, 0, sizeof(req));
+	req.code = code;
+	if (ioctl(fd, EVIOCGMTSLOTS(sizeof(uint32_t) + (size_t)n * sizeof(int32_t)), &req) < 0)
+		return -1;
+	memcpy(vals, req.values, (size_t)n * sizeof(int32_t));
+	return 0;
+}
+
+/* Emitted ABS_MT_SLOT and the slot count (capped at TP_HO_MAX_SLOTS); -1 if the device has no MT slots. */
+static int tp_ho_slot_info(int fd, int *cur, int *n)
+{
+	struct input_absinfo si;
+	if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &si) < 0 || si.maximum < 0)
+		return -1;
+	*n = si.maximum + 1 > TP_HO_MAX_SLOTS ? TP_HO_MAX_SLOTS : si.maximum + 1;
+	*cur = si.value;
+	return 0;
+}
+
+/*
+ * Whether the touchpad is in use according to the kernel (grabbed or not): a finger or the button down, a BTN_TOOL_*
+ * set, or any slot with a tracking id. 1 = busy, 0 = idle, -1 = the ioctl failed (errno set; callers treat it as busy
+ * and check for ENODEV). An error must not read as "idle": that would let a grab edge fall in the middle of a touch.
+ */
+static int tp_ho_fingers_down(int fd)
+{
+	static const unsigned keys_busy[] = { BTN_TOUCH, BTN_LEFT, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP,
+					      BTN_TOOL_TRIPLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP };
+	uint8_t keys[(KEY_MAX + 7) / 8];
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
+		return -1;
+	for (size_t i = 0; i < sizeof(keys_busy) / sizeof(keys_busy[0]); i++)
+		if (test_bit_u8(keys, keys_busy[i]))
+			return 1;
+	int cur, n;
+	if (tp_ho_slot_info(fd, &cur, &n) < 0)
+		return 0;	/* no MT slots: the keys are all there is */
+	int32_t ids[TP_HO_MAX_SLOTS];
+	if (tp_ho_get_mt(fd, ABS_MT_TRACKING_ID, ids, n) < 0)
+		return -1;
+	for (int i = 0; i < n; i++)
+		if (ids[i] >= 0)
+			return 1;
+	return 0;
+}
+
+/* A value != v that the kernel's defuzz (input_defuzz_abs_event) passes unchanged, both v -> v' and back: a distance
+ * above 2*fuzz. Stay inside [min,max] when possible so libinput does not warn about out-of-range axis values. */
+static int32_t tp_ho_alt(int32_t v, const struct input_absinfo *ai)
+{
+	int64_t delta = 2 * (int64_t)(ai->fuzz > 0 ? ai->fuzz : 0) + 1;
+	if ((int64_t)v + delta <= ai->maximum)
+		return (int32_t)(v + delta);
+	if ((int64_t)v - delta >= ai->minimum)
+		return (int32_t)(v - delta);
+	return v > 0 ? (int32_t)(v - delta) : (int32_t)(v + delta);
+}
+
+/* write() all of evs, retrying on EINTR (evdev_write takes its mutex interruptibly). The caller keeps each call within
+ * evdev_write's 4096-byte cap, so a short count means something went wrong. */
+static int tp_ho_write(int fd, const struct input_event *evs, size_t n)
+{
+	size_t len = n * sizeof(evs[0]);
+	ssize_t w;
+	do
+		w = write(fd, evs, len);
+	while (w < 0 && errno == EINTR);
+	return w == (ssize_t)len ? 0 : -1;
+}
+
+static void tp_ho_log_tools(char *buf, size_t sz, const int32_t *tool, int n)
+{
+	int o = 0;
+	buf[0] = 0;
+	for (int i = 0; i < n && o < (int)sz - 16; i++)
+		o += snprintf(buf + o, sz - (size_t)o, " %d:%d", i, tool[i]);
+}
+
+/* A kick or a ghost cleanup has just written: from now until the touchpad is next idle, tp_ho_ghost_check() watches for
+ * a contact that only the kernel's slot table still holds. */
+static void tp_ho_ghost_arm(struct tp_handover *ho)
+{
+	ho->ghost_watch = 1;
+	ho->last_ev_ns = ho->ghost_arm_ns = monotonic_ns();
+}
+
+/*
+ * The peer resync kick (see struct tp_handover). Call only while this fd does not hold the grab: injected into a
+ * grabbed device the events reach the grabbing client alone (input_inject_event, evdev_pass_values). Returns 0 when the
+ * kick went out and read back clean, 1 when it was not run (injection disabled, or the touchpad is busy: then
+ * ho->resync_pending is set and the caller runs it again once the touchpad is idle), -1 when it failed.
+ *
+ * Limits: another evdev client holding EVIOCGRAB shares our input handle, so the kernel accepts and stores our events
+ * but delivers them only to that client; the read-back cannot tell (the stored values end where they started). And
+ * evdev_write injects event by event, so a hardware frame from a finger landing during the kick can slip in between:
+ * its input_mt_slot() moves the staged slot, the rest of the kick lands in that contact's slot and the slot the kick
+ * was on never gets its values sent (a stale PALM there survives). The read-back cannot see this either (the kick's own
+ * frame for the touched slot restores its stored values), so whenever a finger is down after the kick another kick is
+ * owed and runs once the touchpad is idle again. The reverse, the kick's ABS_MT_SLOT landing inside a driver frame,
+ * can leave a ghost contact in the kernel: see tp_ho_ghost_check(), which every kick arms.
+ */
+static int tp_resync_peers(int fd, struct tp_handover *ho, const char *why)
+{
+	enum { CHUNK = 4096 / sizeof(struct input_event) };	/* evdev_write injects at most 4096 bytes per call */
+	enum { NCODES = ABS_MT_TOOL_Y - ABS_MT_TOUCH_MAJOR + 1 };
+	if (!ho->can_inject) {
+		ho->resync_pending = 0;
+		return 1;
+	}
+	int busy = tp_ho_fingers_down(fd);
+	if (busy != 0) {
+		ho->resync_pending = 1;
+		if (ho->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) deferred: touchpad %s\n", why,
+				busy < 0 ? strerror(errno) : "busy");
+		return 1;
+	}
+
+	int d, n;
+	uint8_t abs_bits[(ABS_MAX + 7) / 8] = {0};
+	if (tp_ho_slot_info(fd, &d, &n) < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) < 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: no MT slot info: %s\n", why, strerror(errno));
+		ho->resync_pending = 0;
+		return -1;
+	}
+	if (d < 0 || d >= n)
+		d = 0;
+
+	/* Every per-slot axis the device has, except the slot itself and the tracking id: on this pad POSITION_X/Y and
+	 * TOOL_TYPE, elsewhere also PRESSURE, TOUCH_MAJOR and the like. */
+	unsigned codes[NCODES];
+	struct input_absinfo ai[NCODES];
+	int32_t vals[NCODES][TP_HO_MAX_SLOTS], after[TP_HO_MAX_SLOTS];
+	int nc = 0, tool_idx = -1;
+	for (unsigned c = ABS_MT_TOUCH_MAJOR; c <= ABS_MT_TOOL_Y; c++) {
+		if (c == ABS_MT_SLOT || c == ABS_MT_TRACKING_ID || !test_bit_u8(abs_bits, c))
+			continue;
+		if (ioctl(fd, EVIOCGABS(c), &ai[nc]) < 0 || tp_ho_get_mt(fd, c, vals[nc], n) < 0)
+			continue;
+		if (c == ABS_MT_TOOL_TYPE)
+			tool_idx = nc;
+		codes[nc++] = c;
+	}
+	if (nc == 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: no per-slot axes readable\n", why);
+		ho->resync_pending = 0;
+		return -1;
+	}
+
+	/* One frame per slot, starting at d+1 and ending at d: consecutive frames are for different slots and the first
+	 * differs from the emitted slot, so each frame carries an explicit ABS_MT_SLOT and every client ends on slot d,
+	 * the kernel's absinfo[ABS_MT_SLOT]. */
+	struct input_event buf[CHUNK];
+	size_t nb = 0;
+	int rc = 0;
+	const size_t frame_len = 1 + 2 * (size_t)nc + 1;
+	for (int j = 1; j <= n && rc == 0; j++) {
+		int k = (d + j) % n;
+		if (nb + frame_len > CHUNK) {
+			rc = tp_ho_write(fd, buf, nb);
+			nb = 0;
+		}
+		memset(buf + nb, 0, frame_len * sizeof(buf[0]));
+		buf[nb].type = EV_ABS, buf[nb].code = ABS_MT_SLOT, buf[nb].value = k, nb++;
+		for (int c = 0; c < nc; c++) {
+			buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)codes[c], buf[nb].value = tp_ho_alt(vals[c][k], &ai[c]);
+			nb++;
+			buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)codes[c], buf[nb].value = vals[c][k], nb++;
+		}
+		buf[nb].type = EV_SYN, buf[nb].code = SYN_REPORT, buf[nb].value = 0, nb++;
+	}
+	/* The single-touch emulation axes are filtered the same way against absinfo[].value. libinput ignores them on an
+	 * MT touchpad; other readers might not. */
+	static const unsigned st_codes[] = { ABS_X, ABS_Y, ABS_PRESSURE };
+	size_t st_start = nb;
+	if (rc == 0 && nb + 2 * 3 + 1 > CHUNK) {
+		rc = tp_ho_write(fd, buf, nb);
+		nb = st_start = 0;
+	}
+	for (size_t i = 0; i < sizeof(st_codes) / sizeof(st_codes[0]) && rc == 0; i++) {
+		struct input_absinfo sa;
+		if (!test_bit_u8(abs_bits, st_codes[i]) || ioctl(fd, EVIOCGABS(st_codes[i]), &sa) < 0)
+			continue;
+		memset(buf + nb, 0, 2 * sizeof(buf[0]));
+		buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)st_codes[i], buf[nb].value = tp_ho_alt(sa.value, &sa), nb++;
+		buf[nb].type = EV_ABS, buf[nb].code = (uint16_t)st_codes[i], buf[nb].value = sa.value, nb++;
+	}
+	if (nb > st_start) {
+		memset(buf + nb, 0, sizeof(buf[0]));
+		buf[nb].type = EV_SYN, buf[nb].code = SYN_REPORT, buf[nb].value = 0, nb++;
+	}
+	if (rc == 0 && nb > 0)
+		rc = tp_ho_write(fd, buf, nb);
+	int werr = errno;
+	ho->resync_pending = 0;
+	tp_ho_ghost_arm(ho);	/* even a failed write may have put events in */
+
+	if (rc != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: write: %s\n", why, strerror(werr));
+		return -1;
+	}
+
+	/* Read back: the stored values must be where they were and the emitted slot must be d. A finger landing meanwhile
+	 * changes them legitimately; only an idle touchpad gives a verdict. */
+	int d2 = -1, n2 = 0, bad = 0;
+	if (tp_ho_slot_info(fd, &d2, &n2) < 0 || (n >= 2 && d2 != d))
+		bad = 1;
+	for (int c = 0; c < nc && !bad; c++)
+		if (tp_ho_get_mt(fd, codes[c], after, n) < 0 || memcmp(after, vals[c], (size_t)n * sizeof(int32_t)) != 0)
+			bad = 1;
+	if (bad && tp_ho_fingers_down(fd) == 0) {
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s) failed: read-back mismatch (slot %d -> %d)\n", why, d, d2);
+		return -1;
+	}
+	/* A finger is down now (bad implies it here): it may have cut into the kick, see Limits. Run it again when idle. */
+	if (bad || tp_ho_fingers_down(fd) != 0)
+		ho->resync_pending = 1;
+	if (ho->debug) {
+		char tools[TP_HO_MAX_SLOTS * 8];
+		if (tool_idx >= 0)
+			tp_ho_log_tools(tools, sizeof(tools), vals[tool_idx], n);
+		else
+			snprintf(tools, sizeof(tools), " n/a");
+		fprintf(stderr, "xnu-sdl-viewer: tp peer resync (%s): %d slots, %d axes, slot %d; tool%s%s\n", why, n, nc, d,
+			tools, ho->resync_pending ? " (touch during kick: not verified, kick again when idle)" : "");
+	}
+	return 0;
+}
+
+/*
+ * Ghost contacts. The kick's ABS_MT_SLOT writes share the kernel's staged slot (mt->slot) with the driver, and every
+ * injected event takes dev->event_lock on its own. hid-multitouch sends a contact as input_mt_slot(s) followed by
+ * input_mt_report_slot_state(), two separate locked sections, and the latter reads and writes whatever slot is staged
+ * by then. A finger landing while the kick's write() runs can therefore get its TRACKING_ID filed under the kick's slot:
+ * the driver gives the contact a second id in its own slot on the next frame, clears only that one at lift-off, and
+ * the kick's slot keeps a tracking id forever (MT_CLS_WIN_8 has no INPUT_MT_DROP_UNUSED; hid-multitouch's sticky-finger
+ * timer only looks at its own active_slots). Every client then sees one finger too many, the pointer emulation keeps
+ * BTN_TOUCH set, and tp_ho_fingers_down() reports busy forever: no grab, no owed kick. The same can happen to the
+ * ghost cleanup below and, in principle, to a lift.
+ *
+ * It cannot be prevented from userspace, so it is detected and cleared. A real contact is never silent: the driver
+ * sends a frame with an advancing MSC_TIMESTAMP for every report, a Win8 precision touchpad reports continuously while
+ * a finger is on it, and hid-multitouch itself releases all contacts after 100 ms without a report (MT_QUIRK_STICKY_
+ * FINGERS). So when, after one of our writes, the kernel still says busy but our fd has had no event for
+ * TP_HO_GHOST_NS, every tracking id left is a ghost: inject TRACKING_ID -1 for each (as mt_release_contacts() does) and
+ * BTN_TOUCH/BTN_TOOL_* 0 for the keys the pointer emulation left set, then owe a kick. BTN_LEFT is never touched. Only
+ * devices that advertise MSC_TIMESTAMP are cleaned (without it a still finger could be silent).
+ *
+ * Call from the not-grabbed loop. Returns 1 while watching (poll again within ~50 ms), 0 when not watching, -1 on
+ * error (errno set).
+ */
+#define TP_HO_GHOST_NS 250000000ULL
+
+static int tp_ho_ghost_check(int fd, struct tp_handover *ho, uint64_t now_ns)
+{
+	if (!ho->ghost_watch)
+		return 0;
+	int busy = tp_ho_fingers_down(fd);
+	if (busy < 0)
+		return -1;
+	struct input_event drain[64];
+	ssize_t r;
+	int got = 0;
+	while ((r = read(fd, drain, sizeof(drain))) > 0)
+		got = 1;
+	if (got || busy == 0) {
+		ho->last_ev_ns = now_ns;
+		/* Idle ends the watch, but not right away: the driver half of a raced contact can trail our write(). */
+		if (busy == 0 && now_ns - ho->ghost_arm_ns >= TP_HO_GHOST_NS) {
+			ho->ghost_watch = 0;
+			return 0;
+		}
+		return 1;
+	}
+	if (now_ns - ho->last_ev_ns < TP_HO_GHOST_NS)
+		return 1;
+
+	uint8_t msc_bits[(MSC_MAX + 7) / 8] = {0};
+	if (ioctl(fd, EVIOCGBIT(EV_MSC, sizeof(msc_bits)), msc_bits) < 0 || !test_bit_u8(msc_bits, MSC_TIMESTAMP)) {
+		ho->ghost_watch = 0;	/* silence proves nothing here */
+		return 0;
+	}
+	static const unsigned keys_emu[] = { BTN_TOUCH, BTN_TOOL_FINGER, BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP,
+					     BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP };
+	uint8_t keys[(KEY_MAX + 7) / 8] = {0};
+	int32_t ids[TP_HO_MAX_SLOTS];
+	int d, n;
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0 || tp_ho_slot_info(fd, &d, &n) < 0 ||
+	    tp_ho_get_mt(fd, ABS_MT_TRACKING_ID, ids, n) < 0)
+		return -1;
+	struct input_event buf[2 * TP_HO_MAX_SLOTS + 8];
+	size_t nb = 0;
+	char list[TP_HO_MAX_SLOTS * 16];
+	int o = 0;
+	list[0] = 0;
+	memset(buf, 0, sizeof(buf));
+	for (int k = 0; k < n; k++) {
+		if (ids[k] < 0)
+			continue;
+		buf[nb].type = EV_ABS, buf[nb].code = ABS_MT_SLOT, buf[nb].value = k, nb++;
+		buf[nb].type = EV_ABS, buf[nb].code = ABS_MT_TRACKING_ID, buf[nb].value = -1, nb++;
+		if (o < (int)sizeof(list) - 24)
+			o += snprintf(list + o, sizeof(list) - (size_t)o, " %d:%d", k, ids[k]);
+	}
+	for (size_t i = 0; i < sizeof(keys_emu) / sizeof(keys_emu[0]); i++) {
+		if (!test_bit_u8(keys, keys_emu[i]))
+			continue;
+		buf[nb].type = EV_KEY, buf[nb].code = (uint16_t)keys_emu[i], buf[nb].value = 0, nb++;
+		if (o < (int)sizeof(list) - 24)
+			o += snprintf(list + o, sizeof(list) - (size_t)o, " key0x%x", keys_emu[i]);
+	}
+	if (nb == 0) {
+		/* Busy only through BTN_LEFT: not something an injection of ours can leave behind. */
+		ho->ghost_watch = 0;
+		return 0;
+	}
+	buf[nb].type = EV_SYN, buf[nb].code = SYN_REPORT, buf[nb].value = 0, nb++;
+	unsigned long long silent_ms = (unsigned long long)((now_ns - ho->last_ev_ns) / 1000000ULL);
+	int rc = tp_ho_write(fd, buf, nb);
+	int werr = errno;
+	tp_ho_ghost_arm(ho);		/* the cleanup can race a landing finger too: keep watching until idle */
+	ho->resync_pending = 1;		/* the slot values the ghost's frames carried were fine, but the kick it cut was not */
+	fprintf(stderr, "xnu-sdl-viewer: tp ghost contact: busy and silent for %llu ms, cleared%s%s%s\n", silent_ms,
+		list, rc ? ": write failed: " : "", rc ? strerror(werr) : "");
+	return 1;
+}
+
+/* Debug: remember the emitted slot and the per-slot TOOL_TYPE at grab time; the release log compares against them. */
+static void tp_ho_snapshot(int fd, struct tp_handover *ho)
+{
+	int n;
+	ho->grab_slot = -1;
+	ho->grab_nslots = 0;
+	if (tp_ho_slot_info(fd, &ho->grab_slot, &n) == 0 && tp_ho_get_mt(fd, ABS_MT_TOOL_TYPE, ho->grab_tool, n) == 0)
+		ho->grab_nslots = n;
+}
+
+/*
+ * Take the touchpad: only while it is idle (see tp_ho_fingers_down), after draining what queued up on our fd while it
+ * was not grabbed (including our own kicks). The idle check and EVIOCGRAB are two ioctls, so a finger can land in
+ * between; it is checked again under the grab, and if so the grab is undone at once (with a kick, deferred until the
+ * touchpad is idle). Returns 0 grabbed, 1 busy (not grabbed: retry soon), -1 on error with errno set (ENODEV: gone).
+ */
+static int tp_handover_grab(int fd, struct tp_handover *ho)
+{
+	int busy = tp_ho_fingers_down(fd);
+	if (busy != 0)
+		return busy < 0 && errno == ENODEV ? -1 : 1;
+	struct input_event drain[64];
+	while (read(fd, drain, sizeof(drain)) > 0)
+		;
+	if (ioctl(fd, EVIOCGRAB, 1) < 0)
+		return -1;
+	busy = tp_ho_fingers_down(fd);
+	if (busy != 0) {
+		int err = errno;
+		(void)ioctl(fd, EVIOCGRAB, 0);
+		if (ho->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp grab raced a touch: released again\n");
+		tp_resync_peers(fd, ho, "grab race");
+		if (busy < 0 && err == ENODEV) {
+			errno = ENODEV;
+			return -1;
+		}
+		return 1;
+	}
+	ho->ghost_watch = 0;	/* idle under the grab: nothing to watch for */
+	if (ho->debug)
+		tp_ho_snapshot(fd, ho);
+	return 0;
+}
+
+/*
+ * Give the touchpad back: EVIOCGRAB 0, then the peer resync kick, strictly in that order (evdev_ungrab has cleared the
+ * grab and waited out RCU readers before it returns). The caller makes sure the touchpad is idle first where it can;
+ * if it is not, the kick is deferred (ho->resync_pending). Returns 0 when released (EINVAL: was not grabbed), -1 when
+ * EVIOCGRAB 0 failed with errno set (ENODEV: gone).
+ */
+static int tp_handover_release(int fd, struct tp_handover *ho, const char *why)
+{
+	if (ho->debug) {
+		/* Evidence for which client-side state goes stale: what moved while the others saw nothing. */
+		int cur = -1, n = 0;
+		int32_t tool[TP_HO_MAX_SLOTS];
+		char now[TP_HO_MAX_SLOTS * 8] = "", changed[TP_HO_MAX_SLOTS * 8] = "";
+		int have_tool = tp_ho_slot_info(fd, &cur, &n) == 0 && tp_ho_get_mt(fd, ABS_MT_TOOL_TYPE, tool, n) == 0;
+		if (have_tool) {
+			tp_ho_log_tools(now, sizeof(now), tool, n);
+			int o = 0;
+			for (int i = 0; i < n && i < ho->grab_nslots && o < (int)sizeof(changed) - 24; i++)
+				if (tool[i] != ho->grab_tool[i])
+					o += snprintf(changed + o, sizeof(changed) - (size_t)o, " tool%d %d->%d", i,
+						      ho->grab_tool[i], tool[i]);
+		}
+		fprintf(stderr, "xnu-sdl-viewer: tp release (%s): slot %d (at grab %d); tool%s; changed during grab:%s%s\n",
+			why, cur, ho->grab_slot, have_tool ? now : " n/a", cur != ho->grab_slot ? " slot" : "",
+			changed[0] || cur != ho->grab_slot ? changed : " nothing");
+	}
+	if (ioctl(fd, EVIOCGRAB, 0) < 0 && errno != EINVAL) {
+		int err = errno;
+		fprintf(stderr, "xnu-sdl-viewer: tp release (%s): EVIOCGRAB 0: %s\n", why, strerror(err));
+		errno = err;
+		return -1;
+	}
+	tp_resync_peers(fd, ho, why);
+	return 0;
 }
 
 static int probe_touchpad_fd(int fd, int *min_x, int *max_x, int *min_y, int *max_y)
@@ -580,9 +1119,35 @@ static int probe_touchpad_fd(int fd, int *min_x, int *max_x, int *min_y, int *ma
 	return 0;
 }
 
-static int open_touchpad_device(const char *explicit_path, char *out_path, size_t out_sz,
-				int *min_x, int *max_x, int *min_y, int *max_y)
+/* The matched touchpad, opened read-only for the probe, again read-write: the peer resync kick writes events into it
+ * (a write() needs FMODE_WRITE). Only the touchpad is ever opened for writing, never the other devices scanned. Without
+ * write access (no seat ACL) keep the read-only fd and run without the kick, as before it existed. */
+static int tp_reopen_rw(const char *path, int ro_fd, int *writable)
 {
+	static int warned;
+	int min_x, max_x, min_y, max_y;
+	int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0 && probe_touchpad_fd(fd, &min_x, &max_x, &min_y, &max_y) == 0) {
+		close(ro_fd);
+		*writable = 1;
+		return fd;
+	}
+	int err = fd < 0 ? errno : ENODEV;
+	if (fd >= 0)
+		close(fd);
+	if (!warned) {
+		warned = 1;
+		fprintf(stderr, "xnu-sdl-viewer: touchpad %s not writable (%s): peer resync after release disabled\n", path,
+			strerror(err));
+	}
+	*writable = 0;
+	return ro_fd;
+}
+
+static int open_touchpad_device(const char *explicit_path, char *out_path, size_t out_sz,
+				int *min_x, int *max_x, int *min_y, int *max_y, int *writable)
+{
+	*writable = 0;
 	if (explicit_path && explicit_path[0]) {
 		int fd = open(explicit_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0)
@@ -592,7 +1157,7 @@ static int open_touchpad_device(const char *explicit_path, char *out_path, size_
 			return -1;
 		}
 		snprintf(out_path, out_sz, "%s", explicit_path);
-		return fd;
+		return tp_reopen_rw(explicit_path, fd, writable);
 	}
 	for (int i = 0; i < 64; i++) {
 		char path[64];
@@ -602,7 +1167,7 @@ static int open_touchpad_device(const char *explicit_path, char *out_path, size_
 			continue;
 		if (probe_touchpad_fd(fd, min_x, max_x, min_y, max_y) == 0) {
 			snprintf(out_path, out_sz, "%s", path);
-			return fd;
+			return tp_reopen_rw(path, fd, writable);
 		}
 		close(fd);
 	}
@@ -618,7 +1183,7 @@ static int32_t tp_scale(int32_t v, int lo, int hi, int dst_max)
 	return (int32_t)(((int64_t)(v - lo) * dst_max) / (hi - lo));
 }
 
-static void tp_invoke_kwin_shortcut(const char *shortcut)
+static void invoke_kde_shortcut(const char *component, const char *shortcut)
 {
 	pid_t p = fork();
 	if (p == 0) {
@@ -632,7 +1197,12 @@ static void tp_invoke_kwin_shortcut(const char *shortcut)
 				if (devnull > 2)
 					close(devnull);
 			}
-			execlp("qdbus6", "qdbus6", "org.kde.kglobalaccel", "/component/kwin",
+			char arg[128];
+			snprintf(arg, sizeof(arg), "string:%s", shortcut);
+			execlp("dbus-send", "dbus-send", "--session", "--type=method_call",
+			       "--dest=org.kde.kglobalaccel", component,
+			       "org.kde.kglobalaccel.Component.invokeShortcut", arg, (char *)NULL);
+			execlp("qdbus6", "qdbus6", "org.kde.kglobalaccel", component,
 			       "org.kde.kglobalaccel.Component.invokeShortcut", shortcut, (char *)NULL);
 			_exit(127);
 		}
@@ -640,6 +1210,564 @@ static void tp_invoke_kwin_shortcut(const char *shortcut)
 	} else if (p > 0) {
 		waitpid(p, NULL, 0);
 	}
+}
+
+static void tp_invoke_kwin_shortcut(const char *shortcut)
+{
+	invoke_kde_shortcut("/component/kwin", shortcut);
+}
+
+/* ---- Wayland raw wl_keyboard hook for host function keys (F3/F4 brightness, F5 mute, F11 mic mute) ----
+ * SDL3 (behind sdl2-compat) maps Linux KEY_BRIGHTNESSDOWN (224), KEY_BRIGHTNESSUP (225) and KEY_MICMUTE (248)
+ * to SDL_SCANCODE_UNKNOWN, and with keyboard shortcuts inhibited in fullscreen KWin hands them to the viewer
+ * instead of PowerDevil/kmix. Binding a secondary wl_keyboard on our own wl_event_queue over SDL's wl_display
+ * delivers the exact Linux evdev keycodes without touching SDL's queue or requiring extra permissions/libraries. */
+
+struct wl_proxy;
+struct wl_display;
+struct wl_event_queue;
+struct wl_interface_stub { const char *name; int version; int method_count; const void *methods; int event_count; const void *events; };
+
+struct wl_registry_listener_stub {
+	void (*global)(void *data, void *registry, uint32_t name, const char *interface, uint32_t version);
+	void (*global_remove)(void *data, void *registry, uint32_t name);
+};
+
+struct wl_seat_listener_stub {
+	void (*capabilities)(void *data, void *seat, uint32_t caps);
+	void (*name)(void *data, void *seat, const char *name);
+};
+
+struct wl_keyboard_listener_stub {
+	void (*keymap)(void *data, void *kbd, uint32_t format, int32_t fd, uint32_t size);
+	void (*enter)(void *data, void *kbd, uint32_t serial, void *surface, void *keys);
+	void (*leave)(void *data, void *kbd, uint32_t serial, void *surface);
+	void (*key)(void *data, void *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state);
+	void (*modifiers)(void *data, void *kbd, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+	void (*repeat_info)(void *data, void *kbd, int32_t rate, int32_t delay);
+};
+
+struct wl_hotkeys {
+	void *lib;
+	void *dpy;
+	void *surface;
+	void *queue;
+	void *registry;
+	void *seat;
+	uint32_t seat_ver;
+	void *kbd;
+	struct viewer_input *vi;
+	int active;
+	int *live_flag;	/* viewer_input's wl_hotkeys_active: follows active, so SDL's fallback takes over without a keyboard */
+	int focused;
+	uint8_t shift_held;
+	uint8_t meta_held;
+	int32_t repeat_rate;
+	int32_t repeat_delay;
+	uint32_t repeat_key;
+	uint64_t next_repeat_ns;
+
+	void *(*create_queue)(void *dpy);
+	void (*destroy_queue)(void *queue);
+	int (*dispatch_queue_pending)(void *dpy, void *queue);
+	int (*roundtrip_queue)(void *dpy, void *queue);
+	int (*flush)(void *dpy);
+	void *(*proxy_create_wrapper)(void *proxy);
+	void (*proxy_set_queue)(void *proxy, void *queue);
+	void (*proxy_wrapper_destroy)(void *proxy);
+	void *(*proxy_marshal_flags)(void *proxy, uint32_t opcode, const void *iface, uint32_t ver, uint32_t flags, ...);
+	int (*proxy_add_listener)(void *proxy, void (**impl)(void), void *data);
+	void (*proxy_destroy)(void *proxy);
+	uint32_t (*proxy_get_version)(void *proxy);
+	const void *iface_registry;
+	const void *iface_seat;
+	const void *iface_keyboard;
+};
+
+static void release_held_mods(struct viewer_input *vi);
+static void tp_set_want_grab(struct tp_ctx *tp, int want);
+static void tp_suspend_for_kwin(struct tp_ctx *tp, uint64_t now_ns);
+static struct tp_ctx *g_tp;
+
+/* Inject a synthetic modifier+key chord directly into macOS /dev/xnu-input (Linux KEY_* codes, pre-swap). */
+static void inject_guest_chord(struct viewer_input *vi, const uint16_t *mods, size_t nmods, uint16_t key)
+{
+	if (!vi)
+		return;
+	uint8_t held = vi->held_mods;
+	release_held_mods(vi);
+	struct xnu_ev ev[8];
+	size_t n = 0;
+	for (size_t i = 0; i < nmods && n < 6; i++)
+		ev[n++] = (struct xnu_ev){ EV_KEY, mods[i], 1 };
+	ev[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+	write_events(&vi->in_fd, vi->in_path, ev, n);
+
+	struct timespec ts_mod = { 0, 8000000 }; /* 8 ms so XnuInput reports modifiers before the key */
+	nanosleep(&ts_mod, NULL);
+
+	struct xnu_ev down_ev[2] = { { EV_KEY, key, 1 }, { EV_SYN, SYN_REPORT, 0 } };
+	write_events(&vi->in_fd, vi->in_path, down_ev, 2);
+
+	struct timespec ts_hold = { 0, 35000000 }; /* 35 ms hold so macOS WindowServer/Spotlight/Screenshot latches it */
+	nanosleep(&ts_hold, NULL);
+
+	struct xnu_ev up_ev[8];
+	size_t u = 0;
+	up_ev[u++] = (struct xnu_ev){ EV_KEY, key, 0 };
+	for (size_t i = nmods; i > 0 && u < 7; i--)
+		up_ev[u++] = (struct xnu_ev){ EV_KEY, mods[i - 1], 0 };
+	up_ev[u++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+	write_events(&vi->in_fd, vi->in_path, up_ev, u);
+
+	/* Modifiers the user still holds (Shift for Shift+PrtSc, say) are down again in macOS, as they are on the
+	 * keyboard: their releases are still to come and are forwarded as usual. */
+	struct xnu_ev re[9];
+	size_t r = 0;
+	for (uint32_t i = 0; i < 8u; i++) {
+		if (held & (1u << i)) {
+			uint16_t code = map_scancode(SDL_SCANCODE_LCTRL + i, vi->swap_alt_cmd);
+			if (code)
+				re[r++] = (struct xnu_ev){ EV_KEY, code, 1 };
+		}
+	}
+	if (r) {
+		re[r++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		write_events(&vi->in_fd, vi->in_path, re, r);
+	}
+	vi->held_mods = held;
+}
+
+static void inject_guest_key(struct viewer_input *vi, uint16_t code, int down)
+{
+	if (!vi)
+		return;
+	struct xnu_ev ev[2] = { { EV_KEY, code, down ? 1 : 0 }, { EV_SYN, SYN_REPORT, 0 } };
+	write_events(&vi->in_fd, vi->in_path, ev, 2);
+}
+
+static void trigger_macos_screenshot(struct viewer_input *vi, int shift, int ctrl)
+{
+	static const uint16_t cmd_shift[2] = { KEY_LEFTMETA, KEY_LEFTSHIFT };
+	uint16_t key = shift ? KEY_3 : (ctrl ? KEY_4 : KEY_5); /* Cmd+Shift+5 toolbar, Shift+F2=3 full, Ctrl+F2=4 region */
+	inject_guest_chord(vi, cmd_shift, 2, key);
+}
+
+static void trigger_macos_spotlight(struct viewer_input *vi)
+{
+	static const uint16_t cmd[1] = { KEY_LEFTMETA };
+	inject_guest_chord(vi, cmd, 1, KEY_SPACE);
+}
+
+static const uint16_t media_keys[4] = { KEY_PLAYPAUSE, KEY_NEXTSONG, KEY_PREVIOUSSONG, KEY_STOPCD };
+
+/* The route is chosen at the press and the release follows it: Shift going down or up while the key is held must not
+ * leave the guest's key pressed (a release sent to KDE instead) or send it a release it never got the press for. */
+static void trigger_media_key(struct viewer_input *vi, uint32_t key, int down, int shift)
+{
+	if (!vi)
+		return;
+	uint8_t bit = 0;
+	for (unsigned i = 0; i < 4u; i++)
+		if (media_keys[i] == key)
+			bit = (uint8_t)(1u << i);
+	if (!down) {
+		if (vi->held_media & bit) {
+			vi->held_media &= (uint8_t)~bit;
+			inject_guest_key(vi, (uint16_t)key, 0);
+		}
+		return;
+	}
+	if (shift) {
+		const char *act = (key == KEY_PLAYPAUSE) ? "playpausemedia" :
+				  (key == KEY_NEXTSONG) ? "nextmedia" :
+				  (key == KEY_PREVIOUSSONG) ? "previousmedia" : "stopmedia";
+		invoke_kde_shortcut("/component/mediacontrol", act);
+		return;
+	}
+	if (vi->held_media & bit)
+		return;
+	vi->held_media |= bit;
+	inject_guest_key(vi, (uint16_t)key, 1);
+}
+
+/* Media keys the guest got pressed, released: when the window loses the focus their release goes elsewhere. */
+static void release_held_media(struct viewer_input *vi)
+{
+	for (unsigned i = 0; i < 4u; i++)
+		if (vi->held_media & (1u << i))
+			inject_guest_key(vi, media_keys[i], 0);
+	vi->held_media = 0;
+}
+
+/* Run a shell snippet detached (double fork, no zombie), output discarded. */
+static void spawn_sh(const char *script)
+{
+	pid_t p = fork();
+	if (p == 0) {
+		pid_t p2 = fork();
+		if (p2 == 0) {
+			int devnull = open("/dev/null", O_RDWR);
+			if (devnull >= 0) {
+				dup2(devnull, 0);
+				dup2(devnull, 1);
+				dup2(devnull, 2);
+				if (devnull > 2)
+					close(devnull);
+			}
+			execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	} else if (p > 0) {
+		waitpid(p, NULL, 0);
+	}
+}
+
+/* F12 goes back to the Linux desktop used last. mac-gui records the desktop it is started from; the viewer records
+ * the one the user goes to whenever the window loses the focus to another desktop (Ctrl+Alt+arrows, Overview, a
+ * desktop shortcut), so the record does not go stale when macOS is entered or left some other way. It also keeps
+ * mac-gui.viewer-focused, which tells mac-gui that F12 (a KWin shortcut when the keyboard is not captured) was
+ * pressed in the viewer and should go back instead of bringing the viewer forward. */
+static void note_viewer_focus_flag(int focused)
+{
+	const char *rdir = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	snprintf(path, sizeof(path), "%s/mac-gui.viewer-focused", (rdir && rdir[0]) ? rdir : "/tmp");
+	FILE *f = fopen(path, "w");
+	if (f) {
+		fprintf(f, "%d\n", focused ? 1 : 0);
+		fclose(f);
+	}
+}
+
+static void note_viewer_focus(int focused)
+{
+	note_viewer_focus_flag(focused);
+	if (focused)
+		spawn_sh("r=${XDG_RUNTIME_DIR:-/tmp}; d=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop) && "
+			 "[ -n \"$d\" ] && printf '%s\\n' \"$d\" > \"$r/mac-gui.mac-desktop\"");
+	else	/* KWin activates a window on the new desktop as it switches; give it a moment */
+		spawn_sh("sleep 0.3; r=${XDG_RUNTIME_DIR:-/tmp}; d=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop) || exit 0; "
+			 "m=$(cat \"$r/mac-gui.mac-desktop\" 2>/dev/null); "
+			 "[ -n \"$d\" ] && [ \"$d\" != \"$m\" ] && printf '%s\\n' \"$d\" > \"$r/mac-gui.prev-desktop\"; exit 0");
+}
+
+static void switch_back_to_linux(struct viewer_input *vi)
+{
+	if (vi) {
+		release_held_mods(vi);
+		release_held_media(vi);
+	}
+	if (g_tp)
+		tp_suspend_for_kwin(g_tp, monotonic_ns());
+	int desk = 1;
+	const char *rdir = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	snprintf(path, sizeof(path), "%s/mac-gui.prev-desktop", (rdir && rdir[0]) ? rdir : "/tmp");
+	FILE *f = fopen(path, "r");
+	if (f) {
+		int v = 0;
+		if (fscanf(f, "%d", &v) == 1 && v >= 1 && v <= 20)
+			desk = v;
+		fclose(f);
+	}
+	char sc[48];
+	snprintf(sc, sizeof(sc), "Switch to Desktop %d", desk);
+	invoke_kde_shortcut("/component/kwin", sc);
+}
+
+static void trigger_brightness(uint32_t key)
+{
+	if (key == KEY_BRIGHTNESSDOWN)
+		invoke_kde_shortcut("/component/org_kde_powerdevil", "Decrease Screen Brightness");
+	else if (key == KEY_BRIGHTNESSUP)
+		invoke_kde_shortcut("/component/org_kde_powerdevil", "Increase Screen Brightness");
+}
+
+static void on_wl_kbd_keymap(void *data, void *kbd, uint32_t format, int32_t fd, uint32_t size)
+{
+	(void)data; (void)kbd; (void)format; (void)size;
+	if (fd >= 0)
+		close(fd);
+}
+
+static void on_wl_kbd_enter(void *data, void *kbd, uint32_t serial, void *surface, void *keys)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)keys;
+	w->focused = (surface == w->surface);
+}
+
+static void on_wl_kbd_leave(void *data, void *kbd, uint32_t serial, void *surface)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)surface;
+	w->focused = 0;
+	w->shift_held = 0;
+	w->meta_held = 0;
+	w->repeat_key = 0;
+}
+
+static void on_wl_kbd_key(void *data, void *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)time;
+	int down = (state == 1);
+
+	if (key == KEY_LEFTSHIFT) {
+		w->shift_held = down ? (uint8_t)(w->shift_held | 1u) : (uint8_t)(w->shift_held & ~1u);
+		return;
+	}
+	if (key == KEY_RIGHTSHIFT) {
+		w->shift_held = down ? (uint8_t)(w->shift_held | 2u) : (uint8_t)(w->shift_held & ~2u);
+		return;
+	}
+	if (key == KEY_LEFTMETA) {
+		w->meta_held = down ? (uint8_t)(w->meta_held | 1u) : (uint8_t)(w->meta_held & ~1u);
+		return;
+	}
+	if (key == KEY_RIGHTMETA) {
+		w->meta_held = down ? (uint8_t)(w->meta_held | 2u) : (uint8_t)(w->meta_held & ~2u);
+		return;
+	}
+	if (!w->focused)
+		return;
+
+	if (key == KEY_BRIGHTNESSDOWN || key == KEY_BRIGHTNESSUP) {
+		if (down) {
+			trigger_brightness(key);
+			w->repeat_key = key;
+			uint64_t delay_ms = (w->repeat_delay > 0) ? (uint64_t)w->repeat_delay : 400ULL;
+			w->next_repeat_ns = monotonic_ns() + delay_ms * 1000000ULL;
+		} else if (w->repeat_key == key) {
+			w->repeat_key = 0;
+		}
+		return;
+	}
+	if (key == KEY_MUTE && down) {
+		invoke_kde_shortcut("/component/kmix", w->meta_held ? "mic_mute" : "mute");
+		return;
+	}
+	if ((key == KEY_MICMUTE || key == KEY_F20) && down) {
+		invoke_kde_shortcut("/component/kmix", "mic_mute");
+		return;
+	}
+	if (key == KEY_SWITCHVIDEOMODE && down) {
+		invoke_kde_shortcut("/component/org_kde_kscreen_desktop", "ShowOSD");
+		return;
+	}
+	/* KEY_PRINT is not handled here: SDL reports it as PrintScreen, and handle_event() turns that into the screenshot
+	 * chord (with Ctrl as well as Shift). Taking it here too sent macOS the chord twice. */
+	if (key == KEY_PLAYPAUSE || key == KEY_NEXTSONG || key == KEY_PREVIOUSSONG || key == KEY_STOPCD) {
+		trigger_media_key(w->vi, key, down, w->shift_held != 0);
+		return;
+	}
+	if (key == KEY_CALC && down) {
+		trigger_macos_spotlight(w->vi);
+		return;
+	}
+	if (key == KEY_PROG2 && down) {
+		switch_back_to_linux(w->vi);
+		return;
+	}
+}
+
+static void on_wl_kbd_modifiers(void *data, void *kbd, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group)
+{
+	/* The compositor's own modifier state, also sent on enter: right even when Shift or Super went down before the
+	 * viewer had focus (the key events above never saw them). Standard xkb masks: Shift = bit 0, Mod4 (Super) = 6. */
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)latched; (void)locked; (void)group;
+	w->shift_held = (depressed & 0x01u) ? 1u : 0u;
+	w->meta_held = (depressed & 0x40u) ? 1u : 0u;
+}
+
+static void on_wl_kbd_repeat_info(void *data, void *kbd, int32_t rate, int32_t delay)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd;
+	w->repeat_rate = rate;
+	w->repeat_delay = delay;
+}
+
+static const struct wl_keyboard_listener_stub wl_kbd_listener = {
+	.keymap = on_wl_kbd_keymap,
+	.enter = on_wl_kbd_enter,
+	.leave = on_wl_kbd_leave,
+	.key = on_wl_kbd_key,
+	.modifiers = on_wl_kbd_modifiers,
+	.repeat_info = on_wl_kbd_repeat_info,
+};
+
+static void on_wl_seat_caps(void *data, void *seat, uint32_t caps)
+{
+	struct wl_hotkeys *w = data;
+	if ((caps & 2u) && !w->kbd) { /* WL_SEAT_CAPABILITY_KEYBOARD = 2 */
+		w->kbd = w->proxy_marshal_flags(seat, 1u, w->iface_keyboard, w->proxy_get_version(seat), 0u, NULL);
+		if (w->kbd) {
+			w->proxy_add_listener(w->kbd, (void (**)(void))(void *)&wl_kbd_listener, w);
+			w->active = 1;
+			if (w->live_flag)
+				*w->live_flag = 1;
+		}
+	} else if (!(caps & 2u) && w->kbd) {
+		if (w->seat_ver >= 3u)
+			w->proxy_marshal_flags(w->kbd, 0u, NULL, w->proxy_get_version(w->kbd), 1u);
+		else
+			w->proxy_destroy(w->kbd);
+		w->kbd = NULL;
+		w->active = 0;
+		w->focused = 0;
+		w->shift_held = 0;
+		w->meta_held = 0;
+		w->repeat_key = 0;
+		if (w->live_flag)
+			*w->live_flag = 0;
+	}
+}
+
+static void on_wl_seat_name(void *data, void *seat, const char *name)
+{
+	(void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener_stub wl_seat_listener = {
+	.capabilities = on_wl_seat_caps,
+	.name = on_wl_seat_name,
+};
+
+static void on_wl_reg_global(void *data, void *registry, uint32_t name, const char *interface, uint32_t version)
+{
+	struct wl_hotkeys *w = data;
+	if (!w->seat && strcmp(interface, "wl_seat") == 0) {
+		uint32_t v = version < 5u ? version : 5u;
+		w->seat = w->proxy_marshal_flags(registry, 0u, w->iface_seat, v, 0u, name, "wl_seat", v, NULL);
+		if (w->seat) {
+			w->seat_ver = v;
+			w->proxy_add_listener(w->seat, (void (**)(void))(void *)&wl_seat_listener, w);
+		}
+	}
+}
+
+static void on_wl_reg_remove(void *data, void *registry, uint32_t name)
+{
+	(void)data; (void)registry; (void)name;
+}
+
+static const struct wl_registry_listener_stub wl_reg_listener = {
+	.global = on_wl_reg_global,
+	.global_remove = on_wl_reg_remove,
+};
+
+static int wl_hotkeys_init(const struct sdl_api *sdl, void *win, struct viewer_input *vi, struct wl_hotkeys *w)
+{
+	memset(w, 0, sizeof(*w));
+	w->vi = vi;
+	w->repeat_rate = 15;
+	w->repeat_delay = 400;
+	if (!sdl->GetWindowWMInfo || !sdl->GetVersion)
+		return -1;
+	struct sdl_syswm_info wmi = {0};
+	sdl->GetVersion(&wmi.version);
+	if (!sdl->GetWindowWMInfo(win, &wmi) || wmi.subsystem != SDL_SYSWM_WAYLAND ||
+	    !wmi.info.wl.display || !wmi.info.wl.surface)
+		return -1;
+
+	w->lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
+	if (!w->lib)
+		return -1;
+#define WL_SYM(field, sym)                                     \
+	do {                                                   \
+		*(void **)(&w->field) = dlsym(w->lib, sym);    \
+		if (!w->field) goto fail;                      \
+	} while (0)
+	WL_SYM(create_queue, "wl_display_create_queue");
+	WL_SYM(destroy_queue, "wl_event_queue_destroy");
+	WL_SYM(dispatch_queue_pending, "wl_display_dispatch_queue_pending");
+	WL_SYM(roundtrip_queue, "wl_display_roundtrip_queue");
+	WL_SYM(flush, "wl_display_flush");
+	WL_SYM(proxy_create_wrapper, "wl_proxy_create_wrapper");
+	WL_SYM(proxy_set_queue, "wl_proxy_set_queue");
+	WL_SYM(proxy_wrapper_destroy, "wl_proxy_wrapper_destroy");
+	WL_SYM(proxy_marshal_flags, "wl_proxy_marshal_flags");
+	WL_SYM(proxy_add_listener, "wl_proxy_add_listener");
+	WL_SYM(proxy_destroy, "wl_proxy_destroy");
+	WL_SYM(proxy_get_version, "wl_proxy_get_version");
+	WL_SYM(iface_registry, "wl_registry_interface");
+	WL_SYM(iface_seat, "wl_seat_interface");
+	WL_SYM(iface_keyboard, "wl_keyboard_interface");
+#undef WL_SYM
+
+	w->dpy = wmi.info.wl.display;
+	w->surface = wmi.info.wl.surface;
+	w->queue = w->create_queue(w->dpy);
+	if (!w->queue)
+		goto fail;
+	void *dpy_wrap = w->proxy_create_wrapper(w->dpy);
+	if (!dpy_wrap)
+		goto fail;
+	w->proxy_set_queue(dpy_wrap, w->queue);
+	w->registry = w->proxy_marshal_flags(dpy_wrap, 1u, w->iface_registry, 1u, 0u, NULL);
+	w->proxy_wrapper_destroy(dpy_wrap);
+	if (!w->registry)
+		goto fail;
+	w->proxy_add_listener(w->registry, (void (**)(void))(void *)&wl_reg_listener, w);
+	w->roundtrip_queue(w->dpy, w->queue);
+	if (w->seat)
+		w->roundtrip_queue(w->dpy, w->queue);
+	if (w->active) {
+		fprintf(stderr, "xnu-sdl-viewer: Wayland raw hotkey hook ready (F1/F2/F3/F4/F5/F8/F9/F11/F12)\n");
+		return 0;
+	}
+fail:
+	if (w->kbd) {
+		if (w->seat_ver >= 3u)
+			w->proxy_marshal_flags(w->kbd, 0u, NULL, w->proxy_get_version(w->kbd), 1u);
+		else
+			w->proxy_destroy(w->kbd);
+	}
+	if (w->seat) w->proxy_destroy(w->seat);
+	if (w->registry) w->proxy_destroy(w->registry);
+	if (w->queue) w->destroy_queue(w->queue);
+	if (w->lib) dlclose(w->lib);
+	memset(w, 0, sizeof(*w));
+	return -1;
+}
+
+static void wl_hotkeys_poll(struct wl_hotkeys *w, uint64_t now_ns)
+{
+	/* Dispatch even with no keyboard: the seat's capabilities event that brings one back arrives on this queue. */
+	if (!w->queue)
+		return;
+	w->dispatch_queue_pending(w->dpy, w->queue);
+	if (!w->active)
+		return;
+	if (w->repeat_key && w->focused && w->repeat_rate > 0 && now_ns >= w->next_repeat_ns) {
+		trigger_brightness(w->repeat_key);
+		uint64_t step_ns = 1000000000ULL / (uint64_t)(w->repeat_rate > 25 ? 25 : w->repeat_rate);
+		if (step_ns < 50000000ULL)
+			step_ns = 50000000ULL;
+		w->next_repeat_ns = now_ns + step_ns;
+	}
+}
+
+static void wl_hotkeys_destroy(struct wl_hotkeys *w)
+{
+	if (!w->lib)
+		return;
+	if (w->kbd) {
+		if (w->seat_ver >= 3u)
+			w->proxy_marshal_flags(w->kbd, 0u, NULL, w->proxy_get_version(w->kbd), 1u);
+		else
+			w->proxy_destroy(w->kbd);
+	}
+	if (w->seat) w->proxy_destroy(w->seat);
+	if (w->registry) w->proxy_destroy(w->registry);
+	if (w->flush && w->dpy) w->flush(w->dpy);
+	if (w->queue) w->destroy_queue(w->queue);
+	dlclose(w->lib);
+	memset(w, 0, sizeof(*w));
 }
 
 static void tp_wake(struct tp_ctx *tp)
@@ -661,15 +1789,160 @@ static void tp_set_want_grab(struct tp_ctx *tp, int want)
 	}
 }
 
+/* Grace period after an explicit KWin yield (F12, Ctrl+Alt+arrows, 3-finger KWin swipe) so KWin has time to switch
+ * desktops or activate Overview before incidental pointer motion re-grabs the touchpad. */
+#define TP_KWIN_YIELD_NS 250000000ULL
+
+static void tp_suspend_for_kwin(struct tp_ctx *tp, uint64_t now_ns)
+{
+	if (!tp)
+		return;
+	__atomic_store_n(&tp->yield_until_ns, now_ns + TP_KWIN_YIELD_NS, __ATOMIC_RELEASE);
+	tp->suspended = 1;
+	tp_set_want_grab(tp, 0);
+}
+
+static int sdl_scancode_is_typing(uint32_t sc)
+{
+	return (sc >= 4u && sc <= 39u) || sc == 40u ||
+	       (sc >= 42u && sc <= 56u) || sc == 100u;
+}
+
+static inline int tp_slot_visible(const struct tp_slot *s)
+{
+	return s->active && s->palm == TP_PALM_NONE;
+}
+
+static const char *tp_palm_name(enum tp_palm_state p)
+{
+	switch (p) {
+	case TP_PALM_HW:   return "hw";
+	case TP_PALM_DWT:  return "dwt";
+	case TP_PALM_EDGE: return "edge";
+	default:           return "none";
+	}
+}
+
+/*
+ * 3-layer palm rejection (mirrors libinput's PTP touchpad heuristics since EVIOCGRAB bypasses libinput):
+ *  1. Hardware MT_TOOL_PALM (ABS_MT_TOOL_TYPE == 2): sticky until contact lifts.
+ *  2. Disable-While-Typing (DWT): new contacts landing within dwt_ns of a typing key (excluding modifiers
+ *     and Cmd/Ctrl/Alt shortcuts) are suppressed until lift or an intentional post-DWT center drag.
+ *  3. Edge exclusion zones: new contacts landing in the left/right edge_pct% strips are suppressed until they
+ *     drag clearly into the center interior (with hysteresis, outside DWT).
+ * A physical click with no visible contact releases the most recently landed DWT/edge contact, the finger that
+ * most likely clicked. Only that one: with a visible finger, or a second suppressed contact, also released, the
+ * click would reach macOS with two fingers down and become a secondary click.
+ */
+static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS],
+				 int button, uint64_t now_ns)
+{
+	if (!tp->palm_enabled) {
+		for (int i = 0; i < TP_MAX_SLOTS; i++) {
+			slots[i].palm = TP_PALM_NONE;
+			slots[i].newly_down = 0;
+		}
+		return;
+	}
+
+	uint64_t last_typing = __atomic_load_n(&tp->last_typing_ns, __ATOMIC_ACQUIRE);
+	int in_dwt = (tp->dwt_ns > 0 && last_typing > 0 && now_ns >= last_typing &&
+		      (now_ns - last_typing) < tp->dwt_ns);
+	int32_t edge_w = (tp->edge_pct > 0 && tp->edge_pct < 45)
+			     ? (XNU_MT2_MAX_X * tp->edge_pct) / 100 : 0;
+	int32_t edge_exit = edge_w + edge_w / 2;
+	const int32_t dwt_move_thresh = (XNU_MT2_MAX_X * 10) / 121; /* ~10 mm on 121 mm pad */
+
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		struct tp_slot *s = &slots[i];
+		if (!s->active) {
+			s->palm = TP_PALM_NONE;
+			s->newly_down = 0;
+			continue;
+		}
+		if (s->newly_down) {
+			s->start_x = s->x;
+			s->start_y = s->y;
+			s->down_ns = now_ns;
+			s->newly_down = 0;
+			if (s->tool_type == MT_TOOL_PALM) {
+				s->palm = TP_PALM_HW;
+			} else if (in_dwt) {
+				s->palm = TP_PALM_DWT;
+			} else if (edge_w > 0 &&
+				   (s->x < edge_w || s->x > (XNU_MT2_MAX_X - edge_w))) {
+				s->palm = TP_PALM_EDGE;
+			} else {
+				s->palm = TP_PALM_NONE;
+			}
+			if (s->palm != TP_PALM_NONE && tp->debug)
+				fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d rejected (%s, x=%d y=%d)\n",
+					i, tp_palm_name(s->palm), s->x, s->y);
+			continue;
+		}
+
+		if (s->tool_type == MT_TOOL_PALM) {
+			if (s->palm != TP_PALM_HW && tp->debug)
+				fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d escalated to hw (x=%d y=%d)\n",
+					i, s->x, s->y);
+			s->palm = TP_PALM_HW;
+			continue;
+		}
+		if (s->palm == TP_PALM_HW)
+			continue;
+
+		if (s->palm == TP_PALM_EDGE) {
+			int in_center = (s->x >= edge_exit && s->x <= (XNU_MT2_MAX_X - edge_exit));
+			if (in_center && !in_dwt) {
+				if (tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d edge released (x=%d)\n",
+						i, s->x);
+				s->palm = TP_PALM_NONE;
+			}
+		} else if (s->palm == TP_PALM_DWT) {
+			int in_center = (edge_w == 0) || (s->x >= edge_w && s->x <= (XNU_MT2_MAX_X - edge_w));
+			int32_t dx = s->x - s->start_x;
+			int32_t dy = s->y - s->start_y;
+			if (dx < 0) dx = -dx;
+			if (dy < 0) dy = -dy;
+			if (!in_dwt && in_center && (dx >= dwt_move_thresh || dy >= dwt_move_thresh)) {
+				if (tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d dwt released (dx=%d dy=%d)\n",
+						i, dx, dy);
+				s->palm = TP_PALM_NONE;
+			}
+		}
+	}
+	if (!button)
+		return;
+	int clicker = -1;
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		if (tp_slot_visible(&slots[i]))
+			return;
+		if (slots[i].active && (slots[i].palm == TP_PALM_DWT || slots[i].palm == TP_PALM_EDGE) &&
+		    (clicker < 0 || slots[i].down_ns >= slots[clicker].down_ns))
+			clicker = i;
+	}
+	if (clicker >= 0) {
+		if (tp->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d released by the click (%s)\n",
+				clicker, tp_palm_name(slots[clicker].palm));
+		slots[clicker].palm = TP_PALM_NONE;
+	}
+}
+
 static void tp_log_state(const char *what, const struct tp_slot slots[TP_MAX_SLOTS], int button,
 			 const int guest_active[TP_MAX_SLOTS], int guest_button, int extra)
 {
 	char buf[512];
 	int o = snprintf(buf, sizeof(buf), "xnu-sdl-viewer: tp %s (%d): touchpad", what, extra);
-	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 40; i++)
-		if (slots[i].active)
+	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 48; i++)
+		if (slots[i].active) {
 			o += snprintf(buf + o, sizeof(buf) - (size_t)o, " %d:%d@%d,%d", i, slots[i].tracking_id,
 				      slots[i].x, slots[i].y);
+			if (slots[i].palm != TP_PALM_NONE)
+				o += snprintf(buf + o, sizeof(buf) - (size_t)o, "[P:%s]", tp_palm_name(slots[i].palm));
+		}
 	o += snprintf(buf + o, sizeof(buf) - (size_t)o, " btn %d; guest", button);
 	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 12; i++)
 		if (guest_active[i])
@@ -685,7 +1958,7 @@ static void tp_emit_guest_sync(struct tp_ctx *tp, const struct tp_slot slots[TP_
 	size_t n = 0;
 
 	for (int i = 0; i < TP_MAX_SLOTS; i++) {
-		if (slots[i].active) {
+		if (tp_slot_visible(&slots[i])) {
 			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_SLOT, i };
 			if (!guest_active[i]) {
 				out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TRACKING_ID, slots[i].tracking_id >= 0 ? slots[i].tracking_id : i + 1 };
@@ -737,8 +2010,9 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 		int32_t values[TP_MAX_SLOTS];
 	} req;
 	static const uint32_t codes[] = { ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y,
-					  ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_PRESSURE };
-	int32_t vals[6][TP_MAX_SLOTS];
+					  ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_PRESSURE,
+					  ABS_MT_TOOL_TYPE };
+	int32_t vals[7][TP_MAX_SLOTS];
 
 	for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); c++) {
 		memset(&req, 0, sizeof(req));
@@ -751,6 +2025,8 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 	}
 	for (int i = 0; i < TP_MAX_SLOTS; i++) {
 		struct tp_slot *s = &slots[i];
+		int was_active = s->active;
+		int32_t prev_id = s->tracking_id;
 		s->tracking_id = vals[0][i];
 		s->active = vals[0][i] >= 0;
 		s->x = tp_scale(vals[1][i], tp->min_x, tp->max_x, XNU_MT2_MAX_X);
@@ -758,6 +2034,14 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 		s->major = vals[3][i];
 		s->minor = vals[4][i];
 		s->pressure = vals[5][i];
+		s->tool_type = vals[6][i];
+		if (!s->active) {
+			s->palm = TP_PALM_NONE;
+			s->newly_down = 0;
+		} else if (!was_active || s->tracking_id != prev_id) {
+			s->newly_down = 1;
+			s->palm = TP_PALM_NONE;
+		}
 	}
 	struct input_absinfo slot_info;
 	if (ioctl(tp->tp_fd, EVIOCGABS(ABS_MT_SLOT), &slot_info) == 0 &&
@@ -769,14 +2053,14 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 		*button = test_bit_u8(keys, BTN_LEFT);
 }
 
-/* Whether a finger is on the touchpad or its button is down, from the kernel's state (works grabbed or not). */
-static int tp_fingers_down(struct tp_ctx *tp)
+/* tp_fd was just opened (start-up or after it came back): kick the other clients once the touchpad is idle, which heals
+ * state left behind by an earlier instance that crashed, was killed or timed out holding the grab. */
+static void tp_opened(struct tp_ctx *tp, int writable)
 {
-	uint8_t keys[(KEY_MAX + 7) / 8];
-	memset(keys, 0, sizeof(keys));
-	if (ioctl(tp->tp_fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
-		return 0;
-	return test_bit_u8(keys, BTN_TOUCH) || test_bit_u8(keys, BTN_LEFT);
+	tp->ho.can_inject = writable && tp->peer_resync;
+	tp->ho.debug = tp->debug;
+	tp->ho.resync_pending = 1;
+	tp_ho_ghost_arm(&tp->ho);	/* an earlier instance may have left one */
 }
 
 /* The touchpad's fd failed (ENODEV, POLLERR/POLLHUP: the device went away, e.g. i2c-hid rebound it): give the guest its
@@ -825,10 +2109,13 @@ static void *touchpad_thread(void *arg)
 			uint64_t now_ns = monotonic_ns();
 			if (now_ns - last_open_try_ns >= 1000000000ULL) {
 				last_open_try_ns = now_ns;
+				int writable;
 				tp->tp_fd = open_touchpad_device(tp->want_path, tp->dev_path, sizeof(tp->dev_path),
-								 &tp->min_x, &tp->max_x, &tp->min_y, &tp->max_y);
-				if (tp->tp_fd >= 0)
+								 &tp->min_x, &tp->max_x, &tp->min_y, &tp->max_y, &writable);
+				if (tp->tp_fd >= 0) {
 					fprintf(stderr, "xnu-sdl-viewer: touchpad back on %s\n", tp->dev_path);
+					tp_opened(tp, writable);
+				}
 			}
 			if (tp->tp_fd < 0) {
 				struct pollfd wp = { .fd = tp->wake_pipe[0], .events = POLLIN };
@@ -842,24 +2129,36 @@ static void *touchpad_thread(void *arg)
 		}
 		int want = tp->want_grab ? 1 : 0;
 		int poll_ms = 200;
+		/* A kick owed from the open or from a release with a finger down: run it once the touchpad is idle. */
+		if (!grabbed && tp->ho.can_inject && tp_ho_ghost_check(tp->tp_fd, &tp->ho, monotonic_ns()) > 0)
+			poll_ms = 50;	/* a contact after one of our writes: make sure it is a real one (see Ghost contacts) */
+		if (!grabbed && tp->ho.resync_pending) {
+			tp_resync_peers(tp->tp_fd, &tp->ho, "open/deferred");
+			if (tp->ho.resync_pending)
+				poll_ms = poll_ms < 100 ? poll_ms : 100;
+		}
 		/* Take or give back the touchpad only while no finger is on it. A grab in the middle of a touch (focus
 		 * coming back at the end of a KWin 3-finger swipe) or a release in the middle of one leaves libinput and
 		 * KWin's gesture handlers with touches that never end or never began: InputActions (kwin_gestures)
 		 * crashed KWin in TouchpadTriggerHandler::touchMotion after one. */
-		if (want != grabbed && tp_fingers_down(tp)) {
+		int busy = want != grabbed ? tp_ho_fingers_down(tp->tp_fd) : 0;
+		if (busy < 0 && errno == ENODEV) {
+			tp_lost(tp, &grabbed, guest_active, &guest_button);
+			continue;
+		}
+		if (busy) {
 			if (!want)
 				tp_release_guest_touches(tp, guest_active, &guest_button);	/* macOS lets go now */
 			poll_ms = 20;
 		} else if (want != grabbed) {
 			if (want) {
-				struct input_event drain[64];
-				while (read(tp->tp_fd, drain, sizeof(drain)) > 0)
-					;
-				int grab_rc = ioctl(tp->tp_fd, EVIOCGRAB, 1);
+				int grab_rc = tp_handover_grab(tp->tp_fd, &tp->ho);
 				if (grab_rc < 0 && errno == ENODEV) {
 					tp_lost(tp, &grabbed, guest_active, &guest_button);
 					continue;
 				}
+				if (grab_rc == 1)
+					poll_ms = 20;	/* a finger landed just now: try again once it lifts */
 				if (grab_rc == 0) {
 					grabbed = 1;
 					tp->is_grabbed = 1;
@@ -872,9 +2171,10 @@ static void *touchpad_thread(void *arg)
 					for (int i = 0; i < TP_MAX_SLOTS; i++)
 						slots[i].tracking_id = -1;
 					tp_resync(tp, slots, &cur_slot, &button);
+					tp_palm_update_frame(tp, slots, button, monotonic_ns());
 					prev_active = 0;
 					for (int i = 0; i < TP_MAX_SLOTS; i++)
-						prev_active += slots[i].active;
+						prev_active += tp_slot_visible(&slots[i]);
 					if (tp->debug)
 						tp_log_state("grabbed", slots, button, guest_active, guest_button, prev_active);
 					if (tp->push_event) {
@@ -884,11 +2184,18 @@ static void *touchpad_thread(void *arg)
 					}
 				}
 			} else {
+				/* Every release goes through here: focus loss, the KWin suspend after a 3-finger swipe,
+				 * Ctrl+Alt+arrows, SIGUSR1 and keyboard-grab changes all only clear want_grab. */
 				tp_release_guest_touches(tp, guest_active, &guest_button);
+				int susp = tp->suspended;
 				if (tp->debug)
-					tp_log_state(tp->suspended ? "released (KWin)" : "released", slots, button, guest_active,
+					tp_log_state(susp ? "released (KWin)" : "released", slots, button, guest_active,
 						     guest_button, 0);
-				(void)ioctl(tp->tp_fd, EVIOCGRAB, 0);
+				if (tp_handover_release(tp->tp_fd, &tp->ho, susp ? "release, KWin" : "release") < 0 &&
+				    errno == ENODEV) {
+					tp_lost(tp, &grabbed, guest_active, &guest_button);
+					continue;
+				}
 				grabbed = 0;
 				tp->is_grabbed = 0;
 				gstate = TP_PASS;
@@ -952,13 +2259,22 @@ static void *touchpad_thread(void *arg)
 						if (e->value >= 0) {
 							slots[cur_slot].tracking_id = e->value;
 							slots[cur_slot].active = 1;
+							slots[cur_slot].newly_down = 1;
+							slots[cur_slot].palm = TP_PALM_NONE;
 							slots[cur_slot].major = 0;
 							slots[cur_slot].minor = 0;
 							slots[cur_slot].pressure = 0;
+							/* Do NOT reset tool_type: Linux input core suppresses unchanged
+							 * ABS_MT_TOOL_TYPE across touches in the same slot. */
 						} else {
 							slots[cur_slot].tracking_id = -1;
 							slots[cur_slot].active = 0;
+							slots[cur_slot].newly_down = 0;
+							slots[cur_slot].palm = TP_PALM_NONE;
 						}
+						break;
+					case ABS_MT_TOOL_TYPE:
+						slots[cur_slot].tool_type = e->value;
 						break;
 					case ABS_MT_POSITION_X:
 						slots[cur_slot].x = tp_scale(e->value, tp->min_x, tp->max_x, XNU_MT2_MAX_X);
@@ -981,10 +2297,12 @@ static void *touchpad_thread(void *arg)
 				} else if (e->type == EV_KEY && e->code == BTN_LEFT) {
 					button = e->value ? 1 : 0;
 				} else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+					uint64_t frame_ns = monotonic_ns();
+					tp_palm_update_frame(tp, slots, button, frame_ns);
 					int active = 0;
 					int64_t sum_x = 0, sum_y = 0;
 					for (int s = 0; s < TP_MAX_SLOTS; s++) {
-						if (slots[s].active) {
+						if (tp_slot_visible(&slots[s])) {
 							active++;
 							sum_x += slots[s].x;
 							sum_y += slots[s].y;
@@ -1011,6 +2329,9 @@ static void *touchpad_thread(void *arg)
 								/* KWin's Overview or Grid View is up, or another desktop: it needs the touchpad
 								 * and the viewer may still have the focus. */
 								ran_shortcut = 0;
+								__atomic_store_n(&tp->yield_until_ns,
+										 monotonic_ns() + TP_KWIN_YIELD_NS,
+										 __ATOMIC_RELEASE);
 								tp->suspended = 1;
 								tp->want_grab = 0;
 								break;
@@ -1081,10 +2402,31 @@ static void *touchpad_thread(void *arg)
 	}
 
 	if (grabbed) {
+		/* Exit (quit, SIGINT/SIGTERM, Ctrl+Alt+Q, the watchdog): give the fingers a moment to lift so the release
+		 * stays on an idle touchpad and the kick can run. If they stay down, release anyway: the pending lifts reach
+		 * everyone, and the next instance's open kick heals the per-slot values. */
 		tp_release_guest_touches(tp, guest_active, &guest_button);
-		(void)ioctl(tp->tp_fd, EVIOCGRAB, 0);
+		for (int i = 0; i < 25 && tp_ho_fingers_down(tp->tp_fd) > 0; i++) {
+			struct timespec ts = { 0, 20000000 };
+			nanosleep(&ts, NULL);
+		}
+		tp_handover_release(tp->tp_fd, &tp->ho, "exit");
 		tp->is_grabbed = 0;
 	}
+	/* A kick still owed (a finger or resting palm stayed down at the release, or one landed during the kick) would
+	 * otherwise never run: no later instance may come to do its open kick, and KDE would stay a finger short. Wait for
+	 * the touchpad to go idle, bounded (the main thread joins this one, the watchdog waits for exited). */
+	if (tp->tp_fd >= 0 && tp->ho.can_inject && tp->ho.resync_pending) {
+		for (int i = 0; i < 150 && tp->ho.resync_pending; i++) {
+			if (tp_ho_fingers_down(tp->tp_fd) == 0)
+				tp_resync_peers(tp->tp_fd, &tp->ho, "exit, pending");
+			if (tp->ho.resync_pending) {
+				struct timespec ts = { 0, 20000000 };
+				nanosleep(&ts, NULL);
+			}
+		}
+	}
+	tp->exited = 1;
 	return NULL;
 }
 
@@ -1173,7 +2515,115 @@ static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
 	}
 }
 
-static struct tp_ctx *g_tp;
+/*
+ * Query KWin's org.kde.kwin.Effects.activeEffects over session D-Bus via dlopen("libsystemd.so.0") (no build
+ * dependency, ~0.2 ms roundtrip, 100 ms timeout).
+ *
+ * When the user switches virtual desktops inside KWin Overview (e.g. clicking VD2 in the top bar while Overview stays
+ * open), KWin activates the fullscreen viewer on VD2 (wl_keyboard.enter -> SDL_WINDOWEVENT_FOCUS_GAINED) and
+ * PointerInputRedirection::update() sends wl_pointer.enter (which SDL3 turns into SDL_WINDOWEVENT_ENTER + a synthetic
+ * SDL_MOUSEMOTION) even though Overview still owns the screen and input. Querying activeEffects tells us authoritatively
+ * whether a fullscreen KWin overlay effect is active; on non-KDE compositors or if D-Bus is unavailable it returns -1
+ * and the viewer falls back to the compositor-agnostic pointer filter.
+ */
+struct kwin_overlay {
+	void *lib;
+	void *bus; /* sd_bus * */
+	int tried_dlopen;
+	uint64_t retry_after_ns;
+	uint64_t last_active_ns;
+	int last_result;
+	int (*open_user)(void **ret);
+	int (*set_timeout)(void *bus, uint64_t usec);
+	int (*get_strv)(void *bus, const char *dest, const char *path, const char *iface,
+			const char *member, void *reterr, char ***ret);
+	void *(*flush_close_unref)(void *bus);
+};
+
+static int kwin_effect_blocks_grab(const char *name)
+{
+	if (!name)
+		return 0;
+	return strcmp(name, "overview") == 0 ||
+	       strcmp(name, "windowview") == 0 ||
+	       strcmp(name, "tileseditor") == 0 ||
+	       strcmp(name, "cube") == 0 ||
+	       strcmp(name, "desktopgrid") == 0 ||
+	       strcmp(name, "logout") == 0 ||
+	       strcmp(name, "sessionquit") == 0 ||
+	       strcmp(name, "colorpicker") == 0;
+}
+
+/* Returns 1 if a fullscreen KWin overlay effect is active, 0 if KWin reports none, -1 if unavailable. */
+static int kwin_overlay_is_active(struct kwin_overlay *ko, uint64_t now_ns, int allow_cache)
+{
+	if (!ko)
+		return -1;
+	if (allow_cache && ko->last_result == 1 && now_ns >= ko->last_active_ns &&
+	    (now_ns - ko->last_active_ns) < 15000000ULL)
+		return 1;
+	if (!ko->tried_dlopen) {
+		ko->tried_dlopen = 1;
+		ko->lib = dlopen("libsystemd.so.0", RTLD_LAZY | RTLD_LOCAL);
+		if (ko->lib) {
+			*(void **)(&ko->open_user) = dlsym(ko->lib, "sd_bus_open_user");
+			*(void **)(&ko->set_timeout) = dlsym(ko->lib, "sd_bus_set_method_call_timeout");
+			*(void **)(&ko->get_strv) = dlsym(ko->lib, "sd_bus_get_property_strv");
+			*(void **)(&ko->flush_close_unref) = dlsym(ko->lib, "sd_bus_flush_close_unref");
+			if (!ko->open_user || !ko->get_strv || !ko->flush_close_unref) {
+				dlclose(ko->lib);
+				ko->lib = NULL;
+			}
+		}
+	}
+	if (!ko->lib)
+		return -1;
+	if (!ko->bus) {
+		if (now_ns < ko->retry_after_ns)
+			return -1;
+		if (ko->open_user(&ko->bus) < 0 || !ko->bus) {
+			ko->bus = NULL;
+			ko->retry_after_ns = now_ns + 5000000000ULL;
+			return -1;
+		}
+		if (ko->set_timeout)
+			ko->set_timeout(ko->bus, 100000ULL); /* 100 ms max so a wedged compositor never stalls the viewer */
+	}
+	char **effects = NULL;
+	int rc = ko->get_strv(ko->bus, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects",
+			      "activeEffects", NULL, &effects);
+	if (rc < 0) {
+		ko->flush_close_unref(ko->bus);
+		ko->bus = NULL;
+		ko->retry_after_ns = now_ns + 5000000000ULL;
+		ko->last_result = -1;
+		return -1;
+	}
+	int active = 0;
+	if (effects) {
+		for (size_t i = 0; effects[i]; i++) {
+			if (!active && kwin_effect_blocks_grab(effects[i]))
+				active = 1;
+			free(effects[i]);
+		}
+		free(effects);
+	}
+	ko->last_result = active;
+	if (active)
+		ko->last_active_ns = now_ns;
+	return active;
+}
+
+static void kwin_overlay_destroy(struct kwin_overlay *ko)
+{
+	if (!ko)
+		return;
+	if (ko->bus && ko->flush_close_unref)
+		ko->flush_close_unref(ko->bus);
+	if (ko->lib)
+		dlclose(ko->lib);
+	memset(ko, 0, sizeof(*ko));
+}
 
 /* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
  * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
@@ -1182,7 +2632,10 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 	if (sdl->GetWindowFlags) {
 		uint32_t fl = sdl->GetWindowFlags(vi->win);
 		vi->fullscreen = (fl & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
-		vi->win_focused = (fl & SDL_WINDOW_INPUT_FOCUS) != 0;
+		/* Do NOT overwrite vi->win_focused from GetWindowFlags(): SDL updates window flags while pumping
+		 * Wayland events, before SDL_WINDOWEVENT_FOCUS_GAINED is dequeued. Reading it here on an earlier
+		 * window event (ENTER/EXPOSED/FOCUS_LOST) would observe win_focused=1 before FOCUS_GAINED has
+		 * checked KWin's overlay state or set suspended=1, grabbing the touchpad prematurely. */
 	}
 	int grab = vi->fullscreen || vi->kbd_grab;
 	int show_grab_title = !vi->fullscreen && vi->kbd_grab;
@@ -1194,6 +2647,121 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 	}
 	if (g_tp)
 		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
+}
+
+static void handle_window_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
+				uint8_t wev, int *force_full, int *need_coord_refresh, uint64_t now_ns)
+{
+	if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
+		vi->win_focused = 0;
+		vi->enter_motion_pending = 0;
+		release_held_mods(vi);
+		release_held_buttons(vi);
+		release_held_media(vi);
+		note_viewer_focus(0);
+		/* The key-ups these wait for go to whichever window has the focus now; left set, they
+		 * would swallow the release of the next press of that key and leave it down in macOS. */
+		vi->suppress_kwin_up = 0;
+		vi->suppress_g_up = 0;
+		vi->suppress_f_up = 0;
+		if (g_tp) {
+			__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+			/* Stay suspended while unfocused so no intermediate window event before the next
+			 * FOCUS_GAINED can ever grab the touchpad. */
+			g_tp->suspended = 1;
+		}
+	} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
+		vi->win_focused = 1;
+		note_viewer_focus(1);
+		if (g_tp) {
+			/* KWin can hand the window focus while Overview or Grid View is still on screen (switching
+			 * to VD2 inside Overview, or a 4-finger swipe on another desktop): keep the touchpad
+			 * suspended whenever a KWin overlay is active (or compositor state is unknown). When KWin
+			 * confirms no overlay is active (e.g. F12 straight to macOS), grab immediately so
+			 * multi-finger gestures work without a prior 1-finger move. */
+			int ov = kwin_overlay_is_active(ko, now_ns, 0);
+			if (ov == 0) {
+				__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+				g_tp->suspended = 0;
+			} else {
+				g_tp->suspended = 1;
+				if (g_tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp focus gained: staying suspended (%s)\n",
+						ov == 1 ? "KWin overlay active" : "waiting for pointer");
+			}
+		}
+	} else if (wev == SDL_WINDOWEVENT_ENTER) {
+		vi->enter_motion_pending = 1;
+	} else if (wev == SDL_WINDOWEVENT_LEAVE) {
+		vi->enter_motion_pending = 0;
+	}
+	if (wev == SDL_WINDOWEVENT_EXPOSED ||
+	    wev == SDL_WINDOWEVENT_RESIZED ||
+	    wev == SDL_WINDOWEVENT_SIZE_CHANGED) {
+		if (force_full)
+			*force_full = 1;
+		if (need_coord_refresh)
+			*need_coord_refresh = 1;
+	}
+	apply_keyboard_grab(sdl, vi);
+}
+
+/* Filter/resume gate while raw touchpad passthrough is suspended (e.g. KWin Overview/Grid View or explicit yield).
+ * Returns 1 if the event was consumed (caller should drop it and continue), 0 to process it normally. */
+static int tp_handle_suspended_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
+				     const union sdl_event *ev, uint64_t now_ns)
+{
+	int is_enter_motion = 0;
+	if (ev->type == SDL_MOUSEMOTION && vi->enter_motion_pending) {
+		vi->enter_motion_pending = 0;
+		is_enter_motion = 1;
+	}
+
+	if (!g_tp || !g_tp->suspended || !vi->win_focused)
+		return 0;
+
+	/* Never resume on an orphan SDL_MOUSEBUTTONUP (release of a click on the Overview desktop bar), and drop it so it
+	 * does not reach macOS. */
+	if (ev->type == SDL_MOUSEBUTTONUP)
+		return 1;
+
+	int is_pointer = (ev->type == SDL_MOUSEMOTION || ev->type == SDL_MOUSEBUTTONDOWN || ev->type == SDL_MOUSEWHEEL);
+	int is_key = (ev->type == SDL_KEYDOWN && !mod_bit(ev_u32(ev, 16)) &&
+		      !(ev_u16(ev, 24) & (KMOD_CTRL | KMOD_ALT)));
+	if (!is_pointer && !is_key)
+		return 0;
+
+	uint64_t yield_until = __atomic_load_n(&g_tp->yield_until_ns, __ATOMIC_ACQUIRE);
+	if (yield_until && now_ns < yield_until)
+		return is_pointer ? 1 : 0;
+
+	int ov = kwin_overlay_is_active(ko, now_ns, 1);
+	if (ov == 1)
+		return is_pointer; /* KWin overlay is still up: keep the touchpad released */
+
+	/* wl_pointer.enter's synthetic SDL_MOUSEMOTION: KWin sends it on a desktop switch inside Overview, while Overview
+	 * is still up, but also when Overview closes onto the viewer. Resume on it only when KWin confirms no overlay is
+	 * active; without KWin's answer it proves nothing, so wait for real pointer input. Dropped either way. */
+	if (is_enter_motion && ov != 0)
+		return 1;
+
+	/* For a key press, only auto-resume if KWin explicitly confirmed no overlay is active (non-KWin stays
+	 * pointer-gated), and let the key itself proceed to macOS. */
+	if (is_key) {
+		if (ov == 0) {
+			__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+			g_tp->suspended = 0;
+			apply_keyboard_grab(sdl, vi);
+		}
+		return 0;
+	}
+
+	/* Genuine host pointer/wheel activity in the focused window with no KWin overlay active: resume touchpad
+	 * passthrough and drop this wake-up event so it does not warp the guest cursor to the old host position. */
+	__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+	g_tp->suspended = 0;
+	apply_keyboard_grab(sdl, vi);
+	return 1;
 }
 
 static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, int coord_w, int coord_h,
@@ -1289,11 +2857,85 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 	}
 	case SDL_KEYDOWN:
 	case SDL_KEYUP: {
-		if (ev_u8(e, 13) != 0) /* key.repeat */
-			return;
+		int repeat = (ev_u8(e, 13) != 0); /* key.repeat */
 		uint32_t sc = ev_u32(e, 16);
 		uint16_t mod = ev_u16(e, 24);
 		int32_t down = (e->type == SDL_KEYDOWN) ? 1 : 0;
+		uint32_t ts_ms = ev_u32(e, 4); /* common.timestamp */
+		if (down && !repeat && mod_bit(sc))
+			vi->mod_down_ms = ts_ms;
+
+		/* Host hardware keys (F3/F4 brightness, F5 mute, F11 mic mute): never forward to guest XnuInput.
+		 * On Wayland they are handled via wl_hotkeys (raw evdev codes before SDL3 drops brightness/micmute);
+		 * on X11/native SDL2 fall back to invoking KDE shortcuts here. */
+		if (sc == SDL_SCANCODE_BRIGHTNESSDOWN || sc == SDL_SCANCODE_BRIGHTNESSUP) {
+			if (down && !vi->wl_hotkeys_active)
+				trigger_brightness(sc == SDL_SCANCODE_BRIGHTNESSDOWN ? KEY_BRIGHTNESSDOWN : KEY_BRIGHTNESSUP);
+			return;
+		}
+		if (sc == SDL_SCANCODE_MUTE || sc == SDL_SCANCODE_AUDIOMUTE) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				invoke_kde_shortcut("/component/kmix", (mod & KMOD_GUI) ? "mic_mute" : "mute");
+			return;
+		}
+		if (sc == SDL_SCANCODE_F20) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				invoke_kde_shortcut("/component/kmix", "mic_mute");
+			return;
+		}
+		if (sc == SDL_SCANCODE_DISPLAYSWITCH) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				invoke_kde_shortcut("/component/org_kde_kscreen_desktop", "ShowOSD");
+			return;
+		}
+		/* F1 Projection on HP OmniBook X 14 sends Super+P (physical Meta+P; macOS Print is Alt+P when swapped).
+		 * A typed Super+P (Option+P with --swap-alt-cmd) still goes to macOS: see firmware_chord(). */
+		if (down && !repeat && sc == SDL_SCANCODE_P && (mod & KMOD_GUI) &&
+		    !(mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) && firmware_chord(vi, ts_ms)) {
+			release_held_mods(vi);
+			vi->suppress_kwin_up = sc;
+			invoke_kde_shortcut("/component/org_kde_kscreen_desktop", "ShowOSD");
+			return;
+		}
+		/* F2 PrtSc -> macOS native screenshot:
+		 * - Standard keyboards send PrintScreen (KEY_SYSRQ): Cmd+Shift+5 toolbar (Shift=3 full, Ctrl=4 region).
+		 * - HP OmniBook X 14 sends Windows Snipping Tool chord Super+Shift+S (physical Meta+Shift+S; macOS
+		 *   Save As is Alt+Shift+S when swapped): Cmd+Shift+5 toolbar (with Ctrl -> Cmd+Shift+4 region). */
+		if (sc == SDL_SCANCODE_PRINTSCREEN) {
+			if (down && !repeat)
+				trigger_macos_screenshot(vi, (mod & KMOD_SHIFT) != 0, (mod & KMOD_CTRL) != 0);
+			return;
+		}
+		if (down && !repeat && sc == SDL_SCANCODE_S && (mod & KMOD_GUI) && (mod & KMOD_SHIFT) && !(mod & KMOD_ALT) &&
+		    firmware_chord(vi, ts_ms)) {	/* a typed Super+Shift+S (Option+Shift+S) goes to macOS */
+			vi->suppress_kwin_up = sc;
+			trigger_macos_screenshot(vi, 0, (mod & KMOD_CTRL) != 0);
+			return;
+		}
+		/* F8 Play/Pause (and external media keys) -> macOS Consumer Control HID; Shift -> host KDE mediacontrol. */
+		if (sc == SDL_SCANCODE_AUDIOPLAY || sc == SDL_SCANCODE_AUDIONEXT ||
+		    sc == SDL_SCANCODE_AUDIOPREV || sc == SDL_SCANCODE_AUDIOSTOP) {
+			if (!repeat && !vi->wl_hotkeys_active) {
+				uint32_t lk = (sc == SDL_SCANCODE_AUDIOPLAY) ? KEY_PLAYPAUSE :
+					      (sc == SDL_SCANCODE_AUDIONEXT) ? KEY_NEXTSONG :
+					      (sc == SDL_SCANCODE_AUDIOPREV) ? KEY_PREVIOUSSONG : KEY_STOPCD;
+				trigger_media_key(vi, lk, down, (mod & KMOD_SHIFT) != 0);
+			}
+			return;
+		}
+		/* F9 Calculator -> macOS Spotlight (Cmd+Space). */
+		if (sc == SDL_SCANCODE_CALCULATOR) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				trigger_macos_spotlight(vi);
+			return;
+		}
+		/* Refresh Disable-While-Typing timestamp on normal typing keys (including key repeat),
+		 * excluding modifiers and Cmd/Ctrl/Alt shortcuts so Cmd+click/drag/zoom work immediately. */
+		if (down && g_tp && sdl_scancode_is_typing(sc) && !(mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)))
+			__atomic_store_n(&g_tp->last_typing_ns, monotonic_ns(), __ATOMIC_RELEASE);
+
+		if (repeat)
+			return;
 
 		/* Ctrl+Alt+Q quits: in fullscreen, with the keyboard captured, nothing else closes the viewer. */
 		if (down && sc == SDL_SCANCODE_Q && (mod & KMOD_CTRL) && (mod & KMOD_ALT)) {
@@ -1329,6 +2971,26 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		}
 		if (!down && sc == SDL_SCANCODE_F && vi->suppress_f_up) {
 			vi->suppress_f_up = 0;
+			return;
+		}
+
+		/* Ctrl+Alt+arrows run KWin's Overview, Grid View and desktop switching: with the keyboard captured (always in
+		 * fullscreen) the desktop's own shortcuts go to macOS, and with --touchpad-all-gestures so do 3-finger
+		 * swipes. The touchpad is released to KWin as after a 3-finger swipe (struct tp_ctx's suspended). */
+		if (down && (mod & KMOD_CTRL) && (mod & KMOD_ALT) &&
+		    (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT)) {
+			release_held_mods(vi);
+			vi->suppress_kwin_up = sc;
+			if (g_tp)
+				tp_suspend_for_kwin(g_tp, monotonic_ns());
+			tp_invoke_kwin_shortcut(sc == SDL_SCANCODE_UP ? "Overview" :
+						sc == SDL_SCANCODE_DOWN ? "Grid View" :
+						sc == SDL_SCANCODE_LEFT ? "Switch One Desktop to the Left" :
+									  "Switch One Desktop to the Right");
+			return;
+		}
+		if (!down && vi->suppress_kwin_up && sc == vi->suppress_kwin_up) {
+			vi->suppress_kwin_up = 0;
 			return;
 		}
 
@@ -1732,6 +3394,19 @@ static void *watchdog_thread(void *arg)
 			continue;
 		fprintf(stderr, "xnu-sdl-viewer: main loop stuck for %llu s (compositor gone?): exiting\n",
 			(unsigned long long)((monotonic_ns() - beat) / 1000000000ULL));
+		/* The touchpad thread is not the stuck one (the main thread is, in EGL present): let it run its exit path, so
+		 * the touchpad goes back to KWin with the peer resync kick rather than by close() without one. Bounded: if it
+		 * does not finish, close at _exit still ungrabs and the next instance's open kick heals. */
+		struct tp_ctx *tpc = g_tp;
+		if (tpc) {
+			tpc->want_grab = 0;
+			tpc->stop = 1;
+			tp_wake(tpc);
+			for (int i = 0; i < 400 && !tpc->exited; i++) {	/* exit path: 0.5 s for lifts + up to 3 s owed kick */
+				struct timespec ws = { 0, 10000000 };
+				nanosleep(&ws, NULL);
+			}
+		}
 		struct xnu_ev out[TP_MAX_SLOTS * 2 + 8];
 		size_t n = 0;
 		for (int i = 0; i < TP_MAX_SLOTS; i++) {
@@ -1847,6 +3522,378 @@ static int env_truthy(const char *name)
 	return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
 }
 
+/*
+ * Screenshots for automated tests: `xnu-sdl-viewer --screenshot FILE.png` asks the running viewer, over the Unix socket
+ * $XNU_VIEWER_SOCK (default $XDG_RUNTIME_DIR/xnu-sdl-viewer.sock), for the frame its window shows and writes it as a
+ * PNG ("-": standard output). No window switching and no second reader of /dev/xnu-fb, so the display path under test
+ * (zero-copy or copied) stays as it is. The frame is the guest's framebuffer at its own resolution, without the pointer.
+ *
+ * Protocol, one request per connection: the client sends "screenshot\n"; the viewer answers "ok WIDTH HEIGHT LENGTH\n"
+ * followed by LENGTH bytes of PNG, or "error REASON\n".
+ */
+struct shot_ctl {
+	int listen_fd;
+	int (*push_event)(union sdl_event *);
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	int want;		/* a client waits for the main thread's copy */
+	int done;		/* 1: pix holds a frame; -1: there was none to give */
+	uint8_t *pix;		/* BGRA rows of stride bytes, owned by the client thread once done */
+	uint32_t w, h, stride;
+};
+
+static void shot_sock_path(char *buf, size_t sz)
+{
+	const char *env = getenv("XNU_VIEWER_SOCK");
+	const char *rdir = getenv("XDG_RUNTIME_DIR");
+	if (env && env[0])
+		snprintf(buf, sz, "%s", env);
+	else if (rdir && rdir[0])
+		snprintf(buf, sz, "%s/xnu-sdl-viewer.sock", rdir);
+	else
+		snprintf(buf, sz, "/tmp/xnu-sdl-viewer-%u.sock", (unsigned)getuid());
+}
+
+static uint32_t png_crc_table[256];
+
+static uint32_t png_crc(uint32_t crc, const uint8_t *p, size_t n)
+{
+	if (!png_crc_table[1])
+		for (uint32_t i = 0; i < 256; i++) {
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++)
+				c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
+			png_crc_table[i] = c;
+		}
+	crc = ~crc;
+	while (n--)
+		crc = png_crc_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
+	return ~crc;
+}
+
+static uint8_t *png_put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+	return p + 4;
+}
+
+/* Deflate through zlib when the host has it (dlopen, like SDL: no build dependency), else stored blocks. */
+static uint8_t *shot_deflate(const uint8_t *raw, size_t n, size_t *out_n)
+{
+	static void *zlib;
+	static unsigned long (*z_bound)(unsigned long);
+	static int (*z_compress2)(uint8_t *, unsigned long *, const uint8_t *, unsigned long, int);
+	if (!zlib && (zlib = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL))) {
+		*(void **)&z_bound = dlsym(zlib, "compressBound");
+		*(void **)&z_compress2 = dlsym(zlib, "compress2");
+	}
+	if (z_bound && z_compress2) {
+		unsigned long cap = z_bound((unsigned long)n);
+		uint8_t *out = malloc(cap);
+		if (out && z_compress2(out, &cap, raw, (unsigned long)n, 1) == 0) {
+			*out_n = cap;
+			return out;
+		}
+		free(out);
+	}
+	size_t blocks = n / 65535 + 1;
+	uint8_t *out = malloc(2 + n + blocks * 5 + 4), *p = out;
+	if (!out)
+		return NULL;
+	*p++ = 0x78;
+	*p++ = 0x01;
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < n; i++) {
+		a = (a + raw[i]) % 65521u;
+		b = (b + a) % 65521u;
+	}
+	size_t off = 0;
+	do {
+		size_t len = n - off > 65535 ? 65535 : n - off;
+		*p++ = off + len == n;
+		*p++ = (uint8_t)len;
+		*p++ = (uint8_t)(len >> 8);
+		*p++ = (uint8_t)~len;
+		*p++ = (uint8_t)(~len >> 8);
+		memcpy(p, raw + off, len);
+		p += len;
+		off += len;
+	} while (off < n);
+	p = png_put32(p, b << 16 | a);
+	*out_n = (size_t)(p - out);
+	return out;
+}
+
+/* BGRA rows to an RGB PNG (the framebuffer's alpha is not meaningful). */
+static uint8_t *shot_png(const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, size_t *len)
+{
+	size_t row = (size_t)w * 3 + 1, raw_n = row * h;
+	uint8_t *raw = malloc(raw_n);
+	if (!raw)
+		return NULL;
+	for (uint32_t y = 0; y < h; y++) {
+		const uint8_t *s = pix + (size_t)y * stride;
+		uint8_t *d = raw + row * y;
+		*d++ = 0;	/* filter: none */
+		for (uint32_t x = 0; x < w; x++, s += 4) {
+			*d++ = s[2];
+			*d++ = s[1];
+			*d++ = s[0];
+		}
+	}
+	size_t z_n = 0;
+	uint8_t *z = shot_deflate(raw, raw_n, &z_n);
+	free(raw);
+	if (!z)
+		return NULL;
+	size_t n = 8 + (12 + 13) + (12 + z_n) + 12;
+	uint8_t *png = malloc(n), *p = png;
+	if (png) {
+		static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+		memcpy(p, sig, 8);
+		p += 8;
+		p = png_put32(p, 13);
+		uint8_t *t = p;
+		memcpy(p, "IHDR", 4);
+		p = png_put32(p + 4, w);
+		p = png_put32(p, h);
+		*p++ = 8;	/* bit depth */
+		*p++ = 2;	/* colour type: RGB */
+		*p++ = 0;
+		*p++ = 0;
+		*p++ = 0;
+		p = png_put32(p, png_crc(0, t, (size_t)(p - t)));
+		p = png_put32(p, (uint32_t)z_n);
+		t = p;
+		memcpy(p, "IDAT", 4);
+		memcpy(p + 4, z, z_n);
+		p += 4 + z_n;
+		p = png_put32(p, png_crc(0, t, (size_t)(p - t)));
+		p = png_put32(p, 0);
+		t = p;
+		memcpy(p, "IEND", 4);
+		p += 4;
+		p = png_put32(p, png_crc(0, t, 4));
+		*len = (size_t)(p - png);
+	}
+	free(z);
+	return png;
+}
+
+static int write_all(int fd, const void *buf, size_t n)
+{
+	const uint8_t *p = buf;
+	while (n) {
+		ssize_t w = write(fd, p, n);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			return -1;
+		p += w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
+static void shot_answer(struct shot_ctl *sc, int cfd)
+{
+	char req[64];
+	size_t got = 0;
+	while (got < sizeof(req) - 1) {
+		ssize_t r = read(cfd, req + got, sizeof(req) - 1 - got);
+		if (r <= 0)
+			return;
+		got += (size_t)r;
+		if (memchr(req, '\n', got))
+			break;
+	}
+	req[got] = 0;
+	if (strncmp(req, "screenshot", 10) != 0) {
+		dprintf(cfd, "error unknown request\n");
+		return;
+	}
+	/* The main thread copies the frame it shows (the shadow of its texture) when it next runs; wake it. */
+	pthread_mutex_lock(&sc->lock);
+	sc->want = 1;
+	sc->done = 0;
+	pthread_mutex_unlock(&sc->lock);
+	union sdl_event uev = {0};
+	uev.type = SDL_USEREVENT;
+	if (sc->push_event)
+		sc->push_event(&uev);
+	struct timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += 3;
+	pthread_mutex_lock(&sc->lock);
+	while (!sc->done && !g_stop)
+		if (pthread_cond_timedwait(&sc->cond, &sc->lock, &until) == ETIMEDOUT)
+			break;
+	int done = sc->done;
+	uint8_t *pix = sc->pix;
+	uint32_t w = sc->w, h = sc->h, stride = sc->stride;
+	sc->want = 0;
+	sc->done = 0;
+	sc->pix = NULL;
+	pthread_mutex_unlock(&sc->lock);
+	if (done != 1) {
+		free(pix);
+		dprintf(cfd, "error %s\n", done ? "no frame shown yet" : "the viewer did not answer");
+		return;
+	}
+	size_t len = 0;
+	uint8_t *png = shot_png(pix, w, h, stride, &len);
+	free(pix);
+	if (!png) {
+		dprintf(cfd, "error out of memory\n");
+		return;
+	}
+	char head[64];
+	int hn = snprintf(head, sizeof(head), "ok %u %u %zu\n", w, h, len);
+	if (write_all(cfd, head, (size_t)hn) == 0)
+		write_all(cfd, png, len);
+	free(png);
+}
+
+static void *shot_thread(void *arg)
+{
+	struct shot_ctl *sc = arg;
+	struct pollfd pfd = { .fd = sc->listen_fd, .events = POLLIN };
+	while (!g_stop) {
+		if (poll(&pfd, 1, 250) <= 0)
+			continue;
+		int cfd = accept(sc->listen_fd, NULL, NULL);
+		if (cfd < 0)
+			continue;
+		fcntl(cfd, F_SETFD, FD_CLOEXEC);
+		struct timeval tv = { 5, 0 };
+		setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		shot_answer(sc, cfd);
+		close(cfd);
+	}
+	return NULL;
+}
+
+/* Listen on the screenshot socket; another viewer's stale socket is replaced. Returns 0 if the thread runs. */
+static int shot_start(struct shot_ctl *sc, pthread_t *tid)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	shot_sock_path(sa.sun_path, sizeof(sa.sun_path));
+	sc->listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (sc->listen_fd < 0)
+		return -1;
+	unlink(sa.sun_path);
+	mode_t old = umask(077);
+	int ok = bind(sc->listen_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(sc->listen_fd, 4) == 0;
+	umask(old);
+	if (!ok || pthread_create(tid, NULL, shot_thread, sc) != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: no screenshot socket at %s: %s\n", sa.sun_path, strerror(errno));
+		close(sc->listen_fd);
+		sc->listen_fd = -1;
+		return -1;
+	}
+	return 0;
+}
+
+static void shot_stop(struct shot_ctl *sc, pthread_t tid)
+{
+	char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+	pthread_join(tid, NULL);
+	shot_sock_path(path, sizeof(path));
+	unlink(path);
+	close(sc->listen_fd);
+}
+
+/* Main thread: hand a waiting client a copy of the frame the window shows. */
+static void shot_serve(struct shot_ctl *sc, const uint8_t *shadow, size_t shadow_bytes, uint32_t w, uint32_t h,
+		       uint32_t stride)
+{
+	if (sc->listen_fd < 0)
+		return;
+	pthread_mutex_lock(&sc->lock);
+	if (sc->want && !sc->done) {
+		size_t n = (size_t)stride * h;
+		sc->pix = shadow && shadow_bytes >= n && n ? malloc(n) : NULL;
+		if (sc->pix) {
+			memcpy(sc->pix, shadow, n);
+			sc->w = w;
+			sc->h = h;
+			sc->stride = stride;
+		}
+		sc->done = sc->pix ? 1 : -1;
+		pthread_cond_broadcast(&sc->cond);
+	}
+	pthread_mutex_unlock(&sc->lock);
+}
+
+/* `--screenshot FILE`: the client side. */
+static int shot_request(const char *out_path)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	shot_sock_path(sa.sun_path, sizeof(sa.sun_path));
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: no viewer listening at %s: %s\n", sa.sun_path, strerror(errno));
+		return 1;
+	}
+	struct timeval tv = { 10, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (write_all(fd, "screenshot\n", 11) != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: request failed: %s\n", strerror(errno));
+		return 1;
+	}
+	char head[128];
+	size_t hn = 0;
+	while (hn < sizeof(head) - 1) {
+		ssize_t r = read(fd, head + hn, 1);
+		if (r <= 0)
+			break;
+		if (head[hn++] == '\n')
+			break;
+	}
+	head[hn] = 0;
+	unsigned w = 0, h = 0;
+	size_t len = 0;
+	if (sscanf(head, "ok %u %u %zu", &w, &h, &len) != 3 || !len) {
+		fprintf(stderr, "xnu-sdl-viewer: %s", hn ? head : "no answer\n");
+		return 1;
+	}
+	uint8_t *png = malloc(len);
+	size_t got = 0;
+	while (png && got < len) {
+		ssize_t r = read(fd, png + got, len - got);
+		if (r <= 0)
+			break;
+		got += (size_t)r;
+	}
+	close(fd);
+	if (!png || got != len) {
+		fprintf(stderr, "xnu-sdl-viewer: short screenshot (%zu of %zu bytes)\n", got, len);
+		return 1;
+	}
+	int rc = 0;
+	if (!strcmp(out_path, "-")) {
+		rc = write_all(STDOUT_FILENO, png, len);
+	} else {
+		char tmp[4096];
+		snprintf(tmp, sizeof(tmp), "%s.part", out_path);
+		int ofd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		rc = ofd < 0 || write_all(ofd, png, len) != 0 || close(ofd) != 0 || rename(tmp, out_path) != 0 ? -1 : 0;
+		if (rc)
+			unlink(tmp);
+	}
+	free(png);
+	if (rc) {
+		fprintf(stderr, "xnu-sdl-viewer: cannot write %s: %s\n", out_path, strerror(errno));
+		return 1;
+	}
+	fprintf(stderr, "%ux%u\n", w, h);
+	return 0;
+}
+
 static void usage(const char *argv0)
 {
 	printf("Usage: %s [OPTIONS]\n"
@@ -1866,12 +3913,16 @@ static void usage(const char *argv0)
 	       "  --touchpad PATH    Pass this evdev touchpad through (implies --touchpad-passthrough; default: auto or $XNU_TOUCHPAD)\n"
 	       "  --no-touchpad      Never pass the touchpad through (or $XNU_NO_TOUCHPAD=1)\n"
 	       "  --touchpad-all-gestures Forward 3-finger swipes to macOS too (disables 3-finger KWin desktop switch)\n"
+	       "  --screenshot FILE  Save the frame the running viewer shows as a PNG (\"-\": stdout) and exit; for tests.\n"
+	       "                     The viewer listens on $XNU_VIEWER_SOCK or $XDG_RUNTIME_DIR/xnu-sdl-viewer.sock\n"
 	       "  -h, --help         Show this help\n"
 	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
-	       "      Ctrl+Alt+Q quit\n",
+	       "      Ctrl+Alt+Q quit, Ctrl+Alt+Up/Down KWin Overview/Grid View, Ctrl+Alt+Left/Right previous/next desktop\n",
 	       argv0);
 }
 
+/* A test that #includes this file for the touchpad handover functions defines XNU_SDL_VIEWER_NO_MAIN. */
+#ifndef XNU_SDL_VIEWER_NO_MAIN
 int main(int argc, char **argv)
 {
 	const char *env_fb = getenv("FB_DUMP");
@@ -1901,6 +3952,8 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			usage(argv[0]);
 			return 0;
+		} else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
+			return shot_request(argv[i + 1]);
 		} else if (!strcmp(argv[i], "--fullscreen")) {
 			fullscreen = 1;
 		} else if (!strcmp(argv[i], "--swap-alt-cmd")) {
@@ -2129,14 +4182,32 @@ int main(int argc, char **argv)
 		.window_w = window_w,
 		.window_h = window_h,
 	};
+	const char *peer_resync_env = getenv("XNU_TOUCHPAD_PEER_RESYNC");
+	const char *palm_env = getenv("XNU_TOUCHPAD_PALM");
+	const char *dwt_env = getenv("XNU_TOUCHPAD_DWT_MS");
+	const char *edge_env = getenv("XNU_TOUCHPAD_EDGE_PCT");
+	int tp_palm = !(palm_env && palm_env[0] == '0');
+	int tp_dwt_ms = (dwt_env && dwt_env[0]) ? atoi(dwt_env) : 300;
+	if (tp_dwt_ms < 0) tp_dwt_ms = 0;
+	if (tp_dwt_ms > 2000) tp_dwt_ms = 2000;
+	int tp_edge_pct = (edge_env && edge_env[0]) ? atoi(edge_env) : 8;
+	if (tp_edge_pct < 0) tp_edge_pct = 0;
+	if (tp_edge_pct > 40) tp_edge_pct = 40;
 	struct tp_ctx tp = { .tp_fd = -1, .want_path = tp_path, .wake_pipe = { -1, -1 }, .vi = &vi,
 			     .all_gestures = tp_all_gestures, .push_event = sdl.PushEvent,
-			     .debug = env_truthy("XNU_TOUCHPAD_DEBUG") };
+			     .debug = env_truthy("XNU_TOUCHPAD_DEBUG"),
+			     .peer_resync = !(peer_resync_env && peer_resync_env[0] == '0'),
+			     .palm_enabled = tp_palm,
+			     .dwt_ns = (uint64_t)tp_dwt_ms * 1000000ULL,
+			     .edge_pct = tp_edge_pct };
 	pthread_t tp_tid;
 	int tp_started = 0;
 	if (!tp_disable) {
+		int tp_writable;
 		tp.tp_fd = open_touchpad_device(tp_path, tp.dev_path, sizeof(tp.dev_path),
-						&tp.min_x, &tp.max_x, &tp.min_y, &tp.max_y);
+						&tp.min_x, &tp.max_x, &tp.min_y, &tp.max_y, &tp_writable);
+		if (tp.tp_fd >= 0)
+			tp_opened(&tp, tp_writable);	/* the thread runs the open kick as soon as it starts */
 		if (tp.tp_fd >= 0 && pipe(tp.wake_pipe) == 0) {
 			fcntl(tp.wake_pipe[0], F_SETFL, O_NONBLOCK);
 			fcntl(tp.wake_pipe[1], F_SETFL, O_NONBLOCK);
@@ -2146,9 +4217,10 @@ int main(int argc, char **argv)
 			if (pthread_create(&tp_tid, NULL, touchpad_thread, &tp) == 0) {
 				tp_started = 1;
 				g_tp = &tp;
-				fprintf(stderr, "xnu-sdl-viewer: raw touchpad passthrough ready on %s (%d..%d x %d..%d, 3f=%s)\n",
+				fprintf(stderr, "xnu-sdl-viewer: raw touchpad passthrough ready on %s (%d..%d x %d..%d, 3f=%s, palm=%s dwt=%dms edge=%d%%)\n",
 					tp.dev_path, tp.min_x, tp.max_x, tp.min_y, tp.max_y,
-					tp.all_gestures ? "macOS" : "KWin");
+					tp.all_gestures ? "macOS" : "KWin",
+					tp.palm_enabled ? "on" : "off", tp_dwt_ms, tp_edge_pct);
 			}
 		}
 		if (!tp_started) {
@@ -2158,6 +4230,19 @@ int main(int argc, char **argv)
 			if (tp.wake_pipe[1] >= 0) { close(tp.wake_pipe[1]); tp.wake_pipe[1] = -1; }
 		}
 	}
+	struct kwin_overlay kwin_ov = {0};
+	struct wl_hotkeys wl_hk = {0};
+	if (wl_hotkeys_init(&sdl, win, &vi, &wl_hk) == 0) {
+		vi.wl_hotkeys_active = 1;
+		wl_hk.live_flag = &vi.wl_hotkeys_active;
+	}
+	if (sdl.GetWindowFlags) {
+		uint32_t fl = sdl.GetWindowFlags(win);
+		vi.fullscreen = (fl & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+		vi.win_focused = (fl & SDL_WINDOW_INPUT_FOCUS) != 0;
+	}
+	if (g_tp)
+		g_tp->suspended = (!vi.win_focused || kwin_overlay_is_active(&kwin_ov, monotonic_ns(), 0) != 0) ? 1 : 0;
 	apply_keyboard_grab(&sdl, &vi);
 
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
@@ -2182,6 +4267,10 @@ int main(int argc, char **argv)
 	if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent &&
 	    pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
 		watcher_started = 1;
+	struct shot_ctl shot = { .listen_fd = -1, .push_event = sdl.PushEvent, .lock = PTHREAD_MUTEX_INITIALIZER,
+				 .cond = PTHREAD_COND_INITIALIZER };
+	pthread_t shot_tid;
+	int shot_started = shot_start(&shot, &shot_tid) == 0;
 	/* Only enable pure event-driven idle once the guest actually increments fb_info.seq via fki_fb_notify(). */
 	int use_fb_events = (watcher_started && fb_info.seq > 0);
 	uint8_t *shadow = NULL;
@@ -2226,36 +4315,13 @@ int main(int argc, char **argv)
 			}
 			if (ev.type == SDL_WINDOWEVENT) {
 				uint8_t wev = ev_u8(&ev, 12);
-				if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
-					vi.win_focused = 0;
+				if (wev == SDL_WINDOWEVENT_FOCUS_LOST)
 					flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
-					release_held_mods(&vi);
-					release_held_buttons(&vi);
-					if (g_tp)
-						g_tp->suspended = 0;
-				} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
-					vi.win_focused = 1;
-					if (g_tp)
-						g_tp->suspended = 0;
-				}
-				if (wev == SDL_WINDOWEVENT_EXPOSED ||
-				    wev == SDL_WINDOWEVENT_RESIZED ||
-				    wev == SDL_WINDOWEVENT_SIZE_CHANGED) {
-					force_full = 1;
-					need_coord_refresh = 1;
-				}
-				apply_keyboard_grab(&sdl, &vi);
+				handle_window_event(&sdl, &vi, &kwin_ov, wev, &force_full, &need_coord_refresh, monotonic_ns());
 				continue;
 			}
-			if (g_tp && g_tp->suspended &&
-			    (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP)) {
-				/* The host pointer is back in the window: KWin's Overview or Grid View has closed. Take the
-				 * touchpad again, and drop this event, which would move the guest's cursor to where the host
-				 * pointer was left when the touchpad was grabbed. */
-				g_tp->suspended = 0;
-				apply_keyboard_grab(&sdl, &vi);
+			if (tp_handle_suspended_event(&sdl, &vi, &kwin_ov, &ev, monotonic_ns()))
 				continue;
-			}
 			got_input = 1;
 			if (ev.type == SDL_MOUSEMOTION) {
 				if (vi.rel_grab) {
@@ -2272,6 +4338,7 @@ int main(int argc, char **argv)
 			handle_event(&sdl, &ev, coord_w, coord_h, &vi);
 		}
 		flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
+		wl_hotkeys_poll(&wl_hk, monotonic_ns());
 		if (got_input)
 			hot_frames = HOT_FRAMES_AFTER_EVENT;
 		if (g_stop)
@@ -2441,7 +4508,19 @@ int main(int argc, char **argv)
 			int snap_idx = -1;
 			int zc_active = is_dev_fb && fb_fd >= 0 && fb_zerocopy && fb_info.active_slot >= 0 &&
 					fb_info.active_slot < FKI_FB_SLOTS && fb_info.size > 0;
+			/* The watcher snapshots only frames it is woken for, and the file's poll state is shared with this thread's
+			 * own info reads (probe_dev_fb at start-up already marked the current frame seen). So right after start-up,
+			 * or after a remap, there may be neither a snapshot nor a shadow until the guest happens to draw again: an
+			 * idle macOS can take many seconds, and on Wayland the window stays unmapped until the first present. Read
+			 * the slot directly for that one frame instead. */
+			int zc_snap_ready = 0;
 			if (zc_active && watcher_started) {
+				pthread_mutex_lock(&snaps.lock);
+				zc_snap_ready = snaps.ready >= 0;
+				pthread_mutex_unlock(&snaps.lock);
+			}
+			int zc_have_shadow = shadow && shadow_bytes >= (size_t)fb_stride * (size_t)height;
+			if (zc_active && watcher_started && (zc_snap_ready || (zc_have_shadow && !force_full))) {
 				/* Draw from the watcher's snapshot (see struct fb_snapshots); with no new one, from the shadow,
 				 * which holds what the texture shows. */
 				if (fb_map) {
@@ -2464,7 +4543,7 @@ int main(int argc, char **argv)
 					src = snaps.buf[snap_idx];
 					src_bytes = (size_t)fb_stride * (size_t)height;
 					seq_changed = 1;
-				} else if (shadow && shadow_bytes >= (size_t)fb_stride * (size_t)height) {
+				} else if (zc_have_shadow) {
 					src = shadow;
 					src_bytes = shadow_bytes;
 					seq_changed = 0;
@@ -2613,9 +4692,15 @@ int main(int argc, char **argv)
 					zc_active);
 		}
 
+		shot_serve(&shot, shadow, shadow_bytes, (uint32_t)width, (uint32_t)height, (uint32_t)fb_stride);
+
 		now = monotonic_ns();
 		if (use_fb_events && !fb_dirty_event && !force_full) {
-			int wait_ms = vi.scroll_touch_active ? 20 : 250;
+			/* Keys only the Wayland hook sees (SDL3 has no scancode for brightness and mic mute) may raise no SDL
+			 * event to end the wait, and their events sit on the hook's queue until the next pass: keep the wait
+			 * short while it is listening. */
+			int wait_ms = (vi.scroll_touch_active || wl_hk.repeat_key) ? 20 :
+				      (wl_hk.active && wl_hk.focused) ? 50 : 250;
 			if (sdl.WaitEventTimeout) {
 				if (sdl.WaitEventTimeout(&pending_ev, wait_ms))
 					has_pending_ev = 1;
@@ -2651,12 +4736,16 @@ int main(int argc, char **argv)
 	}
 	if (watcher_started)
 		pthread_join(watcher_tid, NULL);
+	if (shot_started)
+		shot_stop(&shot, shot_tid);
 	if (cur_ov.tex)
 		sdl.DestroyTexture(cur_ov.tex);
 	if (guest_cursor && sdl.FreeCursor)
 		sdl.FreeCursor(guest_cursor);
 	free(cursor_buf);
 	release_held_mods(&vi);
+	release_held_media(&vi);
+	note_viewer_focus_flag(0);
 	free(shadow);
 
 	unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
@@ -2668,8 +4757,11 @@ int main(int argc, char **argv)
 		close(vi.in_fd);
 	sdl.DestroyTexture(tex);
 	sdl.DestroyRenderer(ren);
+	wl_hotkeys_destroy(&wl_hk);
+	kwin_overlay_destroy(&kwin_ov);
 	sdl.DestroyWindow(win);
 	sdl.Quit();
 	dlclose(sdl.lib);
 	return 0;
 }
+#endif /* XNU_SDL_VIEWER_NO_MAIN */
