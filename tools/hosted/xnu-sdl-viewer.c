@@ -142,6 +142,10 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_BUTTON_X2                 5
 #define SDL_MOUSEWHEEL_FLIPPED        1u
 #define SDL_SCANCODE_F                9u
+#define SDL_SCANCODE_RIGHT            79u
+#define SDL_SCANCODE_LEFT             80u
+#define SDL_SCANCODE_DOWN             81u
+#define SDL_SCANCODE_UP               82u
 #define SDL_SCANCODE_G                10u
 #define SDL_SCANCODE_Q                20u
 #define SDL_SCANCODE_LCTRL            224u
@@ -497,6 +501,7 @@ struct viewer_input {
 	int title_grab;
 	int suppress_g_up;
 	int suppress_f_up;
+	uint32_t suppress_kwin_up;	/* scancode of a Ctrl+Alt+arrow sent to KWin, whose release macOS must not see either */
 	int swap_alt_cmd;
 	int natural_scroll;
 	float scroll_scale;
@@ -1332,6 +1337,28 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 			return;
 		}
 
+		/* Ctrl+Alt+arrows run KWin's Overview, Grid View and desktop switching: with the keyboard captured (always in
+		 * fullscreen) the desktop's own shortcuts go to macOS, and with --touchpad-all-gestures so do 3-finger
+		 * swipes. The touchpad is released to KWin as after a 3-finger swipe (struct tp_ctx's suspended). */
+		if (down && (mod & KMOD_CTRL) && (mod & KMOD_ALT) &&
+		    (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT)) {
+			release_held_mods(vi);
+			vi->suppress_kwin_up = sc;
+			if (g_tp) {
+				g_tp->suspended = 1;
+				tp_set_want_grab(g_tp, 0);
+			}
+			tp_invoke_kwin_shortcut(sc == SDL_SCANCODE_UP ? "Overview" :
+						sc == SDL_SCANCODE_DOWN ? "Grid View" :
+						sc == SDL_SCANCODE_LEFT ? "Switch One Desktop to the Left" :
+									  "Switch One Desktop to the Right");
+			return;
+		}
+		if (!down && vi->suppress_kwin_up && sc == vi->suppress_kwin_up) {
+			vi->suppress_kwin_up = 0;
+			return;
+		}
+
 		uint8_t mb = mod_bit(sc);
 		if (mb)
 			vi->held_mods = down ? (uint8_t)(vi->held_mods | mb) : (uint8_t)(vi->held_mods & ~mb);
@@ -1868,7 +1895,7 @@ static void usage(const char *argv0)
 	       "  --touchpad-all-gestures Forward 3-finger swipes to macOS too (disables 3-finger KWin desktop switch)\n"
 	       "  -h, --help         Show this help\n"
 	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
-	       "      Ctrl+Alt+Q quit\n",
+	       "      Ctrl+Alt+Q quit, Ctrl+Alt+Up/Down KWin Overview/Grid View, Ctrl+Alt+Left/Right previous/next desktop\n",
 	       argv0);
 }
 
