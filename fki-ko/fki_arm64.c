@@ -25,6 +25,7 @@
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
+#include <asm/daifflags.h>
 #include <asm/neon.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/simd.h>
@@ -852,17 +853,80 @@ asm(
 "	.popsection\n");
 void fki_run_on_stack(void (*fn)(void *), void *arg, void *top);
 
+/*
+ * The alternate stack that holds sp, or -1. A nested fki_arch_linux_runs() on any CPU's alternate stack must run in
+ * place: jumping to a stack top would overwrite the frames of the call that is still running below it.
+ */
+static int fki_alt_stack_owner(unsigned long sp)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long base = (unsigned long)fki_alt_stack[cpu];
+
+		if (base && sp >= base && sp < base + THREAD_SIZE)
+			return cpu;
+	}
+	return -1;
+}
+
+struct fki_alt_call {
+	void (*fn)(void *);
+	void *arg;
+	unsigned long daif;	/* the foreign kernel's DAIF on entry */
+};
+
+/*
+ * Runs on the alternate stack or on the task stack, never on the foreign kernel's: debug and SError exceptions are
+ * only unmasked here, so one that is pending is taken by Linux's vectors on a Linux stack.
+ *
+ * Linux process context expects D and A unmasked (DAIF_PROCCTX_NOIRQ), whereas the foreign kernel may enter with all
+ * of D|A|I|F masked (early boot, its exception paths); a schedule() in fn() with D or A still masked would carry them
+ * into __switch_to() and other tasks. local_daif_restore() keeps PMR right with pseudo-NMI.
+ *
+ * The task must not change CPU while fn() may sleep: the foreign kernel's per-CPU state (world.S picks its save area
+ * by MPIDR before and after the call, and the alternate stack is per CPU) belongs to the CPU it entered on.
+ * migrate_disable() allows sleeping and preemption but keeps the task here.
+ */
+static void fki_alt_call_body(void *p)
+{
+	struct fki_alt_call *c = p;
+	unsigned long daif = c->daif;
+
+	if (daif & (PSR_D_BIT | PSR_A_BIT)) {
+		if (daif & PSR_I_BIT) {
+			write_sysreg(DAIF_MASK, daif);
+			local_daif_restore(DAIF_PROCCTX_NOIRQ);
+		} else {
+			write_sysreg(daif & ~(PSR_D_BIT | PSR_A_BIT), daif);
+		}
+	}
+	migrate_disable();
+	c->fn(c->arg);
+	migrate_enable();
+	/* mask again what the foreign kernel had masked before sp goes back to its stack */
+	write_sysreg(daif, daif);
+}
+
 void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 {
-	unsigned long daif = read_sysreg(daif);
+	struct fki_alt_call c = { .fn = fn, .arg = arg, .daif = read_sysreg(daif) };
 	unsigned long sp = current_stack_pointer;
 	int cpu = smp_processor_id();
+	int owner;
 
-	if (on_task_stack(current, sp, 1))
-		fn(arg);
-	else
-		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
-	write_sysreg(daif, daif);
+	if (on_task_stack(current, sp, 1)) {
+		fki_alt_call_body(&c);
+		return;
+	}
+	owner = fki_alt_stack_owner(sp);
+	if (owner >= 0) {
+		/* nested call; another CPU's stack means the task moved while it was in use, which must not happen */
+		WARN_ON_ONCE(owner != cpu);
+		fki_alt_call_body(&c);
+		return;
+	}
+	fki_run_on_stack(fki_alt_call_body, &c, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
 }
 
 static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }

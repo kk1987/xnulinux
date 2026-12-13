@@ -102,9 +102,19 @@ int fki_cpu_map(int cpu)
 int fki_bind_cpu(int cpu)
 {
 	cpu = fki_cpu_map(cpu);
+	int ret;
+
 	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_online(cpu))
 		return -EINVAL;
-	return set_cpus_allowed_ptr(current, cpumask_of(cpu));
+	ret = set_cpus_allowed_ptr(current, cpumask_of(cpu));
+	/*
+	 * The calling task (insmod, running foreign CPU0) must stay on this CPU like the kthread_bind()'ed ones:
+	 * refuse sched_setaffinity() (taskset) and moves to another cpuset up front instead of having them wait on
+	 * fki_arch_linux_runs()'s migrate_disable() windows.
+	 */
+	if (!ret)
+		current->flags |= PF_NO_SETAFFINITY;
+	return ret;
 }
 EXPORT_SYMBOL(fki_bind_cpu);
 
@@ -219,16 +229,18 @@ static void fki_idle_body(void *p)
 {
 	struct fki_idle_args *a = p;
 	ktime_t t = ns_to_ktime(a->ns);
+	/* fki_arch_linux_runs() keeps the task on this CPU (migrate_disable); clear the same slot it set */
+	int cpu = smp_processor_id();
 
 	local_irq_enable();
 	preempt_enable();
 	set_current_state(TASK_IDLE);
-	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
+	WRITE_ONCE(fki_idle_task[cpu], current);
 	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word (or the host event) it set first */
-	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
+	if ((!a->wake || !READ_ONCE(*a->wake)) && !(cpu == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
 		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
 	__set_current_state(TASK_RUNNING);
-	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
+	WRITE_ONCE(fki_idle_task[cpu], NULL);
 	preempt_disable();
 	local_irq_disable();
 }
