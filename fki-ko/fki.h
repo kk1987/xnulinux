@@ -271,14 +271,24 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
 #define FKI_FB_MAGIC 0x62664b46u	/* "FKfb" */
 #define FKI_FB_BGRA8888 1		/* 4 bytes a pixel: blue, green, red, alpha (or unused) */
 #define FKI_FB_CURSOR_MAX 128
+#define FKI_FB_SLOTS 8
+#define FKI_FB_SLOT_STRIDE (64UL << 20)	/* mmap offset for zero-copy slot s is (s + 1) * FKI_FB_SLOT_STRIDE */
+#define FKI_FB_MAX_EXTENTS 16376	/* what XnuDisplay's control words hold */
+#define FKI_FB_BEAT_IOCTL 2		/* _IO('F', 2): a host program shows the surfaces themselves (see fki_fb_export_ctl) */
 struct fki_fb_info {
 	unsigned int magic, width, height, stride, format, reserved;
 	unsigned long long size;
 	unsigned long long seq;		/* incremented each time XnuDisplay completes a frame */
 	unsigned long long cursor_seq;	/* incremented each time the guest cursor image changes */
 	unsigned long long cursor_pos_seq;	/* incremented each time the guest cursor moves or toggles visibility */
-	int cursor_x, cursor_y;		/* guest cursor hotspot in framebuffer pixels */
+	int cursor_x, cursor_y;		/* guest cursor top-left in framebuffer pixels */
 	unsigned int cursor_visible, cursor_pad;
+	int active_slot;		/* -1: legacy linear FB only; 0..FKI_FB_SLOTS-1: zero-copy IOSurface slot */
+	unsigned int active_offset;	/* byte offset of plane 0 within active_slot's mmap */
+	unsigned long long active_gen;	/* generation of active_slot (re-mmap slot when changed) */
+};
+struct fki_fb_extent {		/* XnuDisplay's FramebufferControl ranges[] */
+	unsigned long long pa, len;
 };
 struct fki_fb_cursor_req {
 	unsigned int width, height;
@@ -288,9 +298,20 @@ struct fki_fb_cursor_req {
 	unsigned long long pixels_ptr;	/* user pointer to receive width*height*4 BGRA bytes */
 };
 void fki_fb_export(unsigned long pa, unsigned long size, unsigned int width, unsigned int height, unsigned int stride);
+/*
+ * XnuDisplay's control words (struct fb_ctl in xnu.ko, FramebufferControl in XnuDisplay), at ctl in Linux's mapping of
+ * the foreign kernel's memory, before the pixels: fki_fb_notify() takes the mode and the surface it names from there.
+ * ioctl(FKI_FB_BEAT) counts its present_beat: while that moves, XnuDisplay names WindowServer's surfaces instead of
+ * copying them into the framebuffer.
+ */
+void fki_fb_export_ctl(void *ctl, unsigned long size);
 void fki_fb_unexport(void);
 void fki_fb_notify(void);
 void fki_fb_set_cursor(unsigned int width, unsigned int height, int hot_x, int hot_y, int visible, const void *bgra);
+long fki_fb_surface_register(unsigned int slot, unsigned int width, unsigned int height, unsigned int stride,
+			     unsigned int base_offset, const struct fki_fb_extent *extents, unsigned int nextents);
+long fki_fb_surface_unregister(unsigned int slot);
+long fki_fb_surface_present(unsigned int slot);
 /* In-memory input queue (/dev/xnu-input): evdev 8-byte records from host viewers, event-driven. */
 long fki_input_read(void *buf, unsigned long len);
 #define FKI_CHANNELS 2

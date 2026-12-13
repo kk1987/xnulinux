@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,9 +30,109 @@
 struct fki_fb_info {	/* fki-ko/fki.h */
 	uint32_t magic, width, height, stride, format, reserved;
 	uint64_t size;
+	uint64_t seq;
+	uint64_t cursor_seq;
+	uint64_t cursor_pos_seq;
+	int32_t  cursor_x;
+	int32_t  cursor_y;
+	uint32_t cursor_visible;
+	uint32_t cursor_pad;
+	int32_t  active_slot;
+	uint32_t active_offset;
+	uint64_t active_gen;
 };
 #define FKI_FB_MAGIC 0x62664b46u
 #define FKI_FB_BGRA8888 1
+#define FKI_FB_SLOTS 8
+#define FKI_FB_SLOT_STRIDE (64ULL * 1024 * 1024)
+#define FKI_FB_BEAT _IO('F', 2)	/* fki-ko/fki.h: XnuDisplay names its surfaces while this is counted */
+
+struct fb_state {
+	int fd;
+	const uint8_t *legacy;
+	size_t legacy_size;
+	const uint8_t *slot[FKI_FB_SLOTS];
+	size_t slot_size[FKI_FB_SLOTS];
+	uint64_t slot_gen[FKI_FB_SLOTS];
+};
+
+static int fb_read_info(int fd, struct fki_fb_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	info->active_slot = -1;
+	ssize_t n = pread(fd, info, sizeof(*info), 0);
+	if (n < 32)
+		return -1;
+	return 0;
+}
+
+static void fb_unmap_legacy(struct fb_state *st)
+{
+	if (st->legacy) {
+		munmap((void *)st->legacy, st->legacy_size);
+		st->legacy = NULL;
+		st->legacy_size = 0;
+	}
+}
+
+static void fb_unmap_all(struct fb_state *st)
+{
+	fb_unmap_legacy(st);
+	for (int i = 0; i < FKI_FB_SLOTS; i++) {
+		if (st->slot[i]) {
+			munmap((void *)st->slot[i], st->slot_size[i]);
+			st->slot[i] = NULL;
+			st->slot_size[i] = 0;
+			st->slot_gen[i] = 0;
+		}
+	}
+}
+
+/*
+ * Return a pointer to the current frame's pixels for the given fki_fb_info.
+ * Prefers the active zero-copy slot so fb_legacy_vmas stays 0 and XnuDisplay
+ * skips its 16 MB per-frame memcpy. Falls back to offset 0 only when no slot
+ * is active yet.
+ */
+static const uint8_t *fb_map_current(struct fb_state *st, const struct fki_fb_info *info)
+{
+	if (info->active_slot >= 0 && info->active_slot < FKI_FB_SLOTS && info->active_gen) {
+		int s = info->active_slot;
+		/* info->size is the slot's whole mapping, plane 0's offset included (fki_fb.c: fb_read, fb_mmap). */
+		size_t need = (size_t)info->size;
+
+		if (info->active_offset >= need)
+			return NULL;
+
+		fb_unmap_legacy(st);
+		if (!st->slot[s] || st->slot_gen[s] != info->active_gen || st->slot_size[s] < need) {
+			if (st->slot[s]) {
+				munmap((void *)st->slot[s], st->slot_size[s]);
+				st->slot[s] = NULL;
+				st->slot_size[s] = 0;
+				st->slot_gen[s] = 0;
+			}
+			void *p = mmap(NULL, need, PROT_READ, MAP_SHARED, st->fd,
+				       (off_t)(s + 1) * (off_t)FKI_FB_SLOT_STRIDE);
+			if (p != MAP_FAILED) {
+				st->slot[s] = p;
+				st->slot_size[s] = need;
+				st->slot_gen[s] = info->active_gen;
+			}
+		}
+		if (st->slot[s])
+			return st->slot[s] + info->active_offset;
+	}
+	if (!st->legacy || st->legacy_size < info->size) {
+		fb_unmap_legacy(st);
+		void *p = mmap(NULL, info->size, PROT_READ, MAP_SHARED, st->fd, 0);
+		if (p == MAP_FAILED)
+			return NULL;
+		st->legacy = p;
+		st->legacy_size = info->size;
+	}
+	return st->legacy;
+}
 
 #define TILE 64
 #define EV_SYN 0
@@ -243,7 +344,7 @@ int main(int argc, char **argv)
 
 	int fd = open("/dev/xnu-fb", O_RDONLY | O_CLOEXEC);
 	struct fki_fb_info info;
-	if (fd < 0 || read(fd, &info, sizeof(info)) != sizeof(info)) {
+	if (fd < 0 || fb_read_info(fd, &info) < 0) {
 		fprintf(stderr, "xnu-vnc: /dev/xnu-fb: %s (is the hosted system running, with fki.ko and xnu.ko that export it?)\n",
 			strerror(errno));
 		return 1;
@@ -254,11 +355,7 @@ int main(int argc, char **argv)
 			info.stride, info.format);
 		return 1;
 	}
-	const uint8_t *fb = mmap(NULL, info.size, PROT_READ, MAP_SHARED, fd, 0);
-	if (fb == MAP_FAILED) {
-		perror("xnu-vnc: mmap /dev/xnu-fb");
-		return 1;
-	}
+	struct fb_state fb_st = { .fd = fd };
 	fb_w = (int)info.width;
 	fb_h = (int)info.height;
 	if (input_path) {
@@ -313,11 +410,20 @@ int main(int argc, char **argv)
 	s->ptrAddEvent = pointer_event;
 	s->newClientHook = new_client;
 	s->cursor = arrow();
-	for (int y = 0; y < fb_h; y++)
-		memcpy(s->frameBuffer + (size_t)y * fb_w * 4, fb + (size_t)y * info.stride, (size_t)fb_w * 4);
+	memset(s->frameBuffer, 0, (size_t)fb_w * fb_h * 4);
+	if (info.active_slot >= 0) {
+		const uint8_t *fb = fb_map_current(&fb_st, &info);
+		if (fb) {
+			for (int y = 0; y < fb_h; y++)
+				memcpy(s->frameBuffer + (size_t)y * fb_w * 4, fb + (size_t)y * info.stride,
+				       (size_t)fb_w * 4);
+		}
+		fb_unmap_all(&fb_st);
+	}
 	rfbInitServer(s);
 	if (s->listenSock < 0) {
 		fprintf(stderr, "xnu-vnc: cannot listen on %s:%d\n", listen_addr, port);
+		fb_unmap_all(&fb_st);
 		return 1;
 	}
 	fprintf(stderr, "xnu-vnc: %dx%d on %s:%d%s\n", fb_w, fb_h, listen_addr, port, passwords[0] ? ", password" : "");
@@ -327,6 +433,7 @@ int main(int argc, char **argv)
 	const uint64_t period = 1000000 / fps;
 	const int tiles_x = (fb_w + TILE - 1) / TILE, tiles_y = (fb_h + TILE - 1) / TILE;
 	uint8_t *dirty = malloc(tiles_x);
+	uint64_t last_seq = 0;
 	uint64_t next = now_us();
 	while (!stop && rfbIsActive(s)) {
 		uint64_t t = now_us();
@@ -336,8 +443,29 @@ int main(int argc, char **argv)
 		next += period;
 		if (next < now_us())
 			next = now_us() + period;
-		if (!s->clientHead)
+		if (!s->clientHead) {
+			fb_unmap_all(&fb_st);
+			last_seq = 0;
 			continue;
+		}
+		ioctl(fd, FKI_FB_BEAT);	/* the surfaces themselves, not a copy into the framebuffer */
+		if (fb_read_info(fd, &info) < 0) {
+			if (errno == ENODEV) {
+				fb_unmap_all(&fb_st);
+				break;
+			}
+			continue;
+		}
+		if (info.width != (uint32_t)fb_w || info.height != (uint32_t)fb_h ||
+		    info.stride < info.width * 4 || (info.active_slot >= 0 ? (uint64_t)info.active_offset : 0) +
+		    (uint64_t)info.stride * info.height > info.size)
+			continue;
+		if (last_seq && info.seq == last_seq)
+			continue;
+		const uint8_t *fb = fb_map_current(&fb_st, &info);
+		if (!fb)
+			continue;
+		last_seq = info.seq;
 		/*
 		 * Whole rows first (one memcmp a row: most of a still screen is skipped at memory speed), then, in a row
 		 * that differs, which tiles; a changed tile is copied from that row to the band's end and marked.
@@ -369,6 +497,7 @@ int main(int argc, char **argv)
 			}
 		}
 	}
+	fb_unmap_all(&fb_st);
 	rfbShutdownServer(s, TRUE);
 	return 0;
 }

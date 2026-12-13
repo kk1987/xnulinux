@@ -2689,7 +2689,11 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
 		if (fb_off && fb_phys && FB_SIZE)	/* viewers map the pixels themselves: no copy, unlike fb_dump */
+		{
 			fki_fb_export((unsigned long)(img.region.pa + fb_off), (unsigned long)FB_SIZE, fb_width, fb_height, fb_width * 4);
+			/* XnuDisplay's struct fb_ctl: /dev/xnu-fb follows the mode and the surfaces it names from there */
+			fki_fb_export_ctl((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE, FB_CTL_SIZE);
+		}
 		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
 			fb_file = fki_file_open(fb_dump, 1, 0);
 			if (!fb_file)
