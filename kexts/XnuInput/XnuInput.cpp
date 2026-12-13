@@ -30,10 +30,11 @@ enum : uint16_t {
   absMtSlot = 0x2f, absMtTouchMajor = 0x30, absMtTouchMinor = 0x31,
   absMtPositionX = 0x35, absMtPositionY = 0x36, absMtTrackingId = 0x39, absMtPressure = 0x3a,
   relHWheel = 0x06, relWheel = 0x08, relWheelHiRes = 0x0b, relHWheelHiRes = 0x0c,
+  keyNextSong = 163, keyPlayPause = 164, keyPreviousSong = 165, keyStopCd = 166,
   btnTrackpad = 0x100,   // BTN_0: physical clickpad button (distinct from tablet BTN_LEFT)
   btnLeft = 0x110, btnRight = 0x111, btnMiddle = 0x112, btnTouch = 0x14a,
 };
-enum class Kind : uint8_t { keyboard, tablet, trackpad, actuator };
+enum class Kind : uint8_t { keyboard, tablet, trackpad, actuator, consumer };
 constexpr unsigned pollMs = 4;
 constexpr unsigned eventFallbackMs = 200;
 constexpr unsigned kEventInputMask = (1U << 9);   // LINUX64_EVENT_INPUT
@@ -141,6 +142,18 @@ const uint8_t actuatorDescriptor[] = {
   0x00, 0x75, 0x08, 0x85, 0x3f, 0x96, 0x0f, 0x00, 0x81, 0x02, 0x09, 0x0d, 0x85, 0x53, 0x96, 0x3f,
   0x00, 0x91, 0x02, 0xc0,
 };
+// Standard USB HID Consumer Control media keys (Usage Page 0x0C): Play/Pause, Next, Previous, Stop.
+const uint8_t consumerDescriptor[] = {
+  0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+  0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x04,
+  0x09, 0xcd,   // Play/Pause (bit 0)
+  0x09, 0xb5,   // Scan Next Track (bit 1)
+  0x09, 0xb6,   // Scan Previous Track (bit 2)
+  0x09, 0xb7,   // Stop (bit 3)
+  0x81, 0x02,
+  0x75, 0x04, 0x95, 0x01, 0x81, 0x01,
+  0xc0,
+};
 
 struct Event { uint16_t type, code; int32_t value; };
 static_assert(sizeof(Event) == 8, "evdev record");
@@ -194,6 +207,7 @@ public:
       case Kind::tablet:   return OSString::withCString("xnulinux Tablet");
       case Kind::trackpad: return OSString::withCString("Magic Trackpad 2");
       case Kind::actuator: return OSString::withCString("Magic Trackpad 2");
+      case Kind::consumer: return OSString::withCString("xnulinux Media");
     }
     return OSString::withCString("xnulinux");
   }
@@ -213,6 +227,8 @@ public:
   {
     if (fKind == Kind::trackpad || fKind == Kind::actuator)
       return OSNumber::withNumber(0x0281, 32);   // MacBookAir10,1 built-in SPI trackpad (AppleTopCaseDriverV2)
+    if (fKind == Kind::consumer)
+      return OSNumber::withNumber(0x5803, 32);
     return OSNumber::withNumber(fKind == Kind::keyboard ? 0x5801 : 0x5802, 32);
   }
   OSNumber *newVersionNumber() const override
@@ -223,18 +239,24 @@ public:
   {
     if (fKind == Kind::trackpad || fKind == Kind::actuator)
       return OSNumber::withNumber(0x14400000, 32);
+    if (fKind == Kind::consumer)
+      return OSNumber::withNumber(0x58550003, 32);
     return OSNumber::withNumber(fKind == Kind::keyboard ? 0x58550001 : 0x58550002, 32);
   }
   OSNumber *newPrimaryUsagePageNumber() const override
   {
     if (fKind == Kind::actuator)
       return OSNumber::withNumber(0xFF00, 32);
+    if (fKind == Kind::consumer)
+      return OSNumber::withNumber(kHIDPage_Consumer, 32);
     return OSNumber::withNumber(kHIDPage_GenericDesktop, 32);
   }
   OSNumber *newPrimaryUsageNumber() const override
   {
     if (fKind == Kind::actuator)
       return OSNumber::withNumber(0x000D, 32);
+    if (fKind == Kind::consumer)
+      return OSNumber::withNumber(kHIDUsage_Csmr_ConsumerControl, 32);
     return OSNumber::withNumber(fKind == Kind::keyboard ? kHIDUsage_GD_Keyboard : kHIDUsage_GD_Mouse, 32);
   }
 };
@@ -270,6 +292,9 @@ IOReturn XnuHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) cons
   } else if (fKind == Kind::actuator) {
     bytes = actuatorDescriptor;
     length = sizeof(actuatorDescriptor);
+  } else if (fKind == Kind::consumer) {
+    bytes = consumerDescriptor;
+    length = sizeof(consumerDescriptor);
   }
   *descriptor = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -488,9 +513,10 @@ struct MtSlot {
 class XnuInput : public IOService {
   OSDeclareDefaultStructors(XnuInput)
 
-  XnuHIDDevice *fKeyboard = nullptr, *fTablet = nullptr;
+  XnuHIDDevice *fKeyboard = nullptr, *fTablet = nullptr, *fConsumer = nullptr;
   XnuHIDDevice *fTrackpad = nullptr, *fActuator = nullptr;
   uint8_t fModifiers = 0, fKeys[6] = {}, fLastKeyboard[8] = {};
+  uint8_t fConsumerBits = 0, fLastConsumerBits = 0;
   XnuScroll *fScroll = nullptr;
   int32_t fScrollX = 0, fScrollY = 0;
   bool fTouchDown = false, fTouchUp = false, fGesture = false, fGestureBegan = false;
@@ -583,6 +609,7 @@ bool XnuInput::start(IOService *provider)
   }
   fActuator = makeDevice(Kind::actuator);
   fTrackpad = makeDevice(Kind::trackpad);
+  fConsumer = makeDevice(Kind::consumer);
   if (!fTrackpad || !fActuator)
     IOLog("XnuInput: warning: trackpad devices incomplete (trackpad %p, actuator %p)\n", fTrackpad, fActuator);
 
@@ -618,11 +645,20 @@ void XnuInput::event(const Event &e)
   if (e.type == evKey && e.code < 0x100) {
     if (e.value == 2)   // autorepeat: the event system repeats on its own
       return;
+    uint8_t cbit = 0;
+    if (e.code == keyPlayPause) cbit = 1u << 0;
+    else if (e.code == keyNextSong) cbit = 1u << 1;
+    else if (e.code == keyPreviousSong) cbit = 1u << 2;
+    else if (e.code == keyStopCd) cbit = 1u << 3;
+    if (cbit) {
+      fConsumerBits = e.value ? (fConsumerBits | cbit) : (fConsumerBits & ~cbit);
+      return;
+    }
     uint8_t usage = linuxToHid[e.code];
-    if (usage >= 0xe0) {
+    if (usage >= 0xe0 && usage <= 0xe7) {
       uint8_t mask = static_cast<uint8_t>(1 << (usage - 0xe0));
       fModifiers = e.value ? fModifiers | mask : fModifiers & ~mask;
-    } else if (usage) {
+    } else if (usage && usage < 0xe0) {
       for (auto &key : fKeys)
         if (key == usage)
           key = 0;
@@ -818,6 +854,13 @@ void XnuInput::report()
     memcpy(fLastTablet, tablet, sizeof(tablet));
     if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(tablet, sizeof(tablet), kIODirectionNone)) {
       fTablet->handleReport(r);
+      r->release();
+    }
+  }
+  if (fConsumer && fConsumerBits != fLastConsumerBits) {
+    fLastConsumerBits = fConsumerBits;
+    if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(&fConsumerBits, 1, kIODirectionNone)) {
+      fConsumer->handleReport(r);
       r->release();
     }
   }

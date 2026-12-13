@@ -142,12 +142,17 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_BUTTON_X2                 5
 #define SDL_MOUSEWHEEL_FLIPPED        1u
 #define SDL_SCANCODE_F                9u
+#define SDL_SCANCODE_G                10u
+#define SDL_SCANCODE_P                19u
+#define SDL_SCANCODE_Q                20u
+#define SDL_SCANCODE_S                22u
+#define SDL_SCANCODE_PRINTSCREEN      70u
 #define SDL_SCANCODE_RIGHT            79u
 #define SDL_SCANCODE_LEFT             80u
 #define SDL_SCANCODE_DOWN             81u
 #define SDL_SCANCODE_UP               82u
-#define SDL_SCANCODE_G                10u
-#define SDL_SCANCODE_Q                20u
+#define SDL_SCANCODE_F20              111u
+#define SDL_SCANCODE_MUTE             127u
 #define SDL_SCANCODE_LCTRL            224u
 #define SDL_SCANCODE_LSHIFT           225u
 #define SDL_SCANCODE_LALT             226u
@@ -156,9 +161,20 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_SCANCODE_RSHIFT           229u
 #define SDL_SCANCODE_RALT             230u
 #define SDL_SCANCODE_RGUI             231u
+#define SDL_SCANCODE_AUDIONEXT        258u
+#define SDL_SCANCODE_AUDIOPREV        259u
+#define SDL_SCANCODE_AUDIOSTOP        260u
+#define SDL_SCANCODE_AUDIOPLAY        261u
 #define SDL_SCANCODE_AUDIOMUTE        262u
+#define SDL_SCANCODE_CALCULATOR       266u
+#define SDL_SCANCODE_BRIGHTNESSDOWN   275u
+#define SDL_SCANCODE_BRIGHTNESSUP     276u
+#define SDL_SCANCODE_DISPLAYSWITCH    277u
+#define KMOD_SHIFT                    0x0003u
 #define KMOD_CTRL                     0x00c0u
 #define KMOD_ALT                      0x0300u
+#define KMOD_GUI                      0x0c00u
+#define SDL_SYSWM_WAYLAND             6u
 
 /* Trackpad MT2 logical range matching kexts/XnuInput/XnuInput.cpp. */
 #define XNU_MT2_MAX_X 8134
@@ -183,6 +199,24 @@ union sdl_event {
 
 struct sdl_version {
 	uint8_t major, minor, patch;
+};
+
+struct sdl_syswm_info {
+	struct sdl_version version;
+	uint32_t subsystem;
+	union {
+		struct {
+			void *display;
+			void *surface;
+			void *shell_surface;
+			void *egl_window;
+			void *xdg_surface;
+			void *xdg_toplevel;
+			void *xdg_popup;
+			void *xdg_positioner;
+		} wl;
+		uint8_t dummy[64];
+	} info;
 };
 
 static inline uint32_t ev_u32(const union sdl_event *e, size_t off)
@@ -289,6 +323,7 @@ struct sdl_api {
 	void (*SetWindowKeyboardGrab)(void *window, int grabbed);
 	void (*SetWindowTitle)(void *window, const char *title);
 	uint32_t (*GetWindowFlags)(void *window);
+	int (*GetWindowWMInfo)(void *window, struct sdl_syswm_info *info);
 	int (*ShowCursor)(int toggle);
 	void *(*CreateRGBSurfaceFrom)(void *pixels, int width, int height, int depth, int pitch,
 				      uint32_t rmask, uint32_t gmask, uint32_t bmask, uint32_t amask);
@@ -395,6 +430,7 @@ static int load_sdl(struct sdl_api *s)
 	*(void **)(&s->SetWindowKeyboardGrab) = dlsym(s->lib, "SDL_SetWindowKeyboardGrab");
 	*(void **)(&s->SetWindowTitle) = dlsym(s->lib, "SDL_SetWindowTitle");
 	*(void **)(&s->GetWindowFlags) = dlsym(s->lib, "SDL_GetWindowFlags");
+	*(void **)(&s->GetWindowWMInfo) = dlsym(s->lib, "SDL_GetWindowWMInfo");
 
 	if (s->GetVersion) {
 		struct sdl_version ver = {0};
@@ -496,6 +532,7 @@ struct viewer_input {
 	void *win;
 	int fullscreen;
 	int win_focused;
+	int wl_hotkeys_active;
 	int rel_grab;
 	int kbd_grab;
 	int window_w, window_h;	/* the window's size out of fullscreen, in points: one guest pixel per screen pixel */
@@ -512,7 +549,19 @@ struct viewer_input {
 	uint64_t last_scroll_ns;
 	uint8_t held_mods; /* bits 0..7: LCTRL, LSHIFT, LALT, LGUI, RCTRL, RSHIFT, RALT, RGUI */
 	uint8_t held_buttons; /* bits 0..2: BTN_LEFT, BTN_RIGHT, BTN_MIDDLE sent down to the guest through SDL */
+	uint8_t held_media; /* bits 0..3: KEY_PLAYPAUSE, KEY_NEXTSONG, KEY_PREVIOUSSONG, KEY_STOPCD sent down to the guest */
+	uint32_t mod_down_ms; /* SDL timestamp of the last modifier press, to tell a firmware chord from a typed one */
 };
+
+/* The keyboard's firmware sends some function keys as a chord (F1 = Super+P, F2 = Super+Shift+S), modifiers and key
+ * in one HID report, so they reach the viewer within a millisecond or two. A person typing the same chord holds the
+ * modifier well before the key; only the near-simultaneous one is the function key, the typed one goes to macOS. */
+#define FIRMWARE_CHORD_MS 30u
+
+static int firmware_chord(const struct viewer_input *vi, uint32_t ts_ms)
+{
+	return (uint32_t)(ts_ms - vi->mod_down_ms) <= FIRMWARE_CHORD_MS;
+}
 
 /* ---- Raw evdev touchpad passthrough (Linux MT Protocol B -> XnuInput MT2) ---- */
 
@@ -1106,7 +1155,7 @@ static int32_t tp_scale(int32_t v, int lo, int hi, int dst_max)
 	return (int32_t)(((int64_t)(v - lo) * dst_max) / (hi - lo));
 }
 
-static void tp_invoke_kwin_shortcut(const char *shortcut)
+static void invoke_kde_shortcut(const char *component, const char *shortcut)
 {
 	pid_t p = fork();
 	if (p == 0) {
@@ -1120,7 +1169,12 @@ static void tp_invoke_kwin_shortcut(const char *shortcut)
 				if (devnull > 2)
 					close(devnull);
 			}
-			execlp("qdbus6", "qdbus6", "org.kde.kglobalaccel", "/component/kwin",
+			char arg[128];
+			snprintf(arg, sizeof(arg), "string:%s", shortcut);
+			execlp("dbus-send", "dbus-send", "--session", "--type=method_call",
+			       "--dest=org.kde.kglobalaccel", component,
+			       "org.kde.kglobalaccel.Component.invokeShortcut", arg, (char *)NULL);
+			execlp("qdbus6", "qdbus6", "org.kde.kglobalaccel", component,
 			       "org.kde.kglobalaccel.Component.invokeShortcut", shortcut, (char *)NULL);
 			_exit(127);
 		}
@@ -1128,6 +1182,567 @@ static void tp_invoke_kwin_shortcut(const char *shortcut)
 	} else if (p > 0) {
 		waitpid(p, NULL, 0);
 	}
+}
+
+static void tp_invoke_kwin_shortcut(const char *shortcut)
+{
+	invoke_kde_shortcut("/component/kwin", shortcut);
+}
+
+/* ---- Wayland raw wl_keyboard hook for host function keys (F3/F4 brightness, F5 mute, F11 mic mute) ----
+ * SDL3 (behind sdl2-compat) maps Linux KEY_BRIGHTNESSDOWN (224), KEY_BRIGHTNESSUP (225) and KEY_MICMUTE (248)
+ * to SDL_SCANCODE_UNKNOWN, and with keyboard shortcuts inhibited in fullscreen KWin hands them to the viewer
+ * instead of PowerDevil/kmix. Binding a secondary wl_keyboard on our own wl_event_queue over SDL's wl_display
+ * delivers the exact Linux evdev keycodes without touching SDL's queue or requiring extra permissions/libraries. */
+
+struct wl_proxy;
+struct wl_display;
+struct wl_event_queue;
+struct wl_interface_stub { const char *name; int version; int method_count; const void *methods; int event_count; const void *events; };
+
+struct wl_registry_listener_stub {
+	void (*global)(void *data, void *registry, uint32_t name, const char *interface, uint32_t version);
+	void (*global_remove)(void *data, void *registry, uint32_t name);
+};
+
+struct wl_seat_listener_stub {
+	void (*capabilities)(void *data, void *seat, uint32_t caps);
+	void (*name)(void *data, void *seat, const char *name);
+};
+
+struct wl_keyboard_listener_stub {
+	void (*keymap)(void *data, void *kbd, uint32_t format, int32_t fd, uint32_t size);
+	void (*enter)(void *data, void *kbd, uint32_t serial, void *surface, void *keys);
+	void (*leave)(void *data, void *kbd, uint32_t serial, void *surface);
+	void (*key)(void *data, void *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state);
+	void (*modifiers)(void *data, void *kbd, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group);
+	void (*repeat_info)(void *data, void *kbd, int32_t rate, int32_t delay);
+};
+
+struct wl_hotkeys {
+	void *lib;
+	void *dpy;
+	void *surface;
+	void *queue;
+	void *registry;
+	void *seat;
+	uint32_t seat_ver;
+	void *kbd;
+	struct viewer_input *vi;
+	int active;
+	int *live_flag;	/* viewer_input's wl_hotkeys_active: follows active, so SDL's fallback takes over without a keyboard */
+	int focused;
+	uint8_t shift_held;
+	uint8_t meta_held;
+	int32_t repeat_rate;
+	int32_t repeat_delay;
+	uint32_t repeat_key;
+	uint64_t next_repeat_ns;
+
+	void *(*create_queue)(void *dpy);
+	void (*destroy_queue)(void *queue);
+	int (*dispatch_queue_pending)(void *dpy, void *queue);
+	int (*roundtrip_queue)(void *dpy, void *queue);
+	int (*flush)(void *dpy);
+	void *(*proxy_create_wrapper)(void *proxy);
+	void (*proxy_set_queue)(void *proxy, void *queue);
+	void (*proxy_wrapper_destroy)(void *proxy);
+	void *(*proxy_marshal_flags)(void *proxy, uint32_t opcode, const void *iface, uint32_t ver, uint32_t flags, ...);
+	int (*proxy_add_listener)(void *proxy, void (**impl)(void), void *data);
+	void (*proxy_destroy)(void *proxy);
+	uint32_t (*proxy_get_version)(void *proxy);
+	const void *iface_registry;
+	const void *iface_seat;
+	const void *iface_keyboard;
+};
+
+static void release_held_mods(struct viewer_input *vi);
+static void tp_set_want_grab(struct tp_ctx *tp, int want);
+static struct tp_ctx *g_tp;
+
+/* Inject a synthetic modifier+key chord directly into macOS /dev/xnu-input (Linux KEY_* codes, pre-swap). */
+static void inject_guest_chord(struct viewer_input *vi, const uint16_t *mods, size_t nmods, uint16_t key)
+{
+	if (!vi)
+		return;
+	uint8_t held = vi->held_mods;
+	release_held_mods(vi);
+	struct xnu_ev ev[8];
+	size_t n = 0;
+	for (size_t i = 0; i < nmods && n < 6; i++)
+		ev[n++] = (struct xnu_ev){ EV_KEY, mods[i], 1 };
+	ev[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+	write_events(&vi->in_fd, vi->in_path, ev, n);
+
+	struct timespec ts_mod = { 0, 8000000 }; /* 8 ms so XnuInput reports modifiers before the key */
+	nanosleep(&ts_mod, NULL);
+
+	struct xnu_ev down_ev[2] = { { EV_KEY, key, 1 }, { EV_SYN, SYN_REPORT, 0 } };
+	write_events(&vi->in_fd, vi->in_path, down_ev, 2);
+
+	struct timespec ts_hold = { 0, 35000000 }; /* 35 ms hold so macOS WindowServer/Spotlight/Screenshot latches it */
+	nanosleep(&ts_hold, NULL);
+
+	struct xnu_ev up_ev[8];
+	size_t u = 0;
+	up_ev[u++] = (struct xnu_ev){ EV_KEY, key, 0 };
+	for (size_t i = nmods; i > 0 && u < 7; i--)
+		up_ev[u++] = (struct xnu_ev){ EV_KEY, mods[i - 1], 0 };
+	up_ev[u++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+	write_events(&vi->in_fd, vi->in_path, up_ev, u);
+
+	/* Modifiers the user still holds (Shift for Shift+PrtSc, say) are down again in macOS, as they are on the
+	 * keyboard: their releases are still to come and are forwarded as usual. */
+	struct xnu_ev re[9];
+	size_t r = 0;
+	for (uint32_t i = 0; i < 8u; i++) {
+		if (held & (1u << i)) {
+			uint16_t code = map_scancode(SDL_SCANCODE_LCTRL + i, vi->swap_alt_cmd);
+			if (code)
+				re[r++] = (struct xnu_ev){ EV_KEY, code, 1 };
+		}
+	}
+	if (r) {
+		re[r++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		write_events(&vi->in_fd, vi->in_path, re, r);
+	}
+	vi->held_mods = held;
+}
+
+static void inject_guest_key(struct viewer_input *vi, uint16_t code, int down)
+{
+	if (!vi)
+		return;
+	struct xnu_ev ev[2] = { { EV_KEY, code, down ? 1 : 0 }, { EV_SYN, SYN_REPORT, 0 } };
+	write_events(&vi->in_fd, vi->in_path, ev, 2);
+}
+
+static void trigger_macos_screenshot(struct viewer_input *vi, int shift, int ctrl)
+{
+	static const uint16_t cmd_shift[2] = { KEY_LEFTMETA, KEY_LEFTSHIFT };
+	uint16_t key = shift ? KEY_3 : (ctrl ? KEY_4 : KEY_5); /* Cmd+Shift+5 toolbar, Shift+F2=3 full, Ctrl+F2=4 region */
+	inject_guest_chord(vi, cmd_shift, 2, key);
+}
+
+static void trigger_macos_spotlight(struct viewer_input *vi)
+{
+	static const uint16_t cmd[1] = { KEY_LEFTMETA };
+	inject_guest_chord(vi, cmd, 1, KEY_SPACE);
+}
+
+static const uint16_t media_keys[4] = { KEY_PLAYPAUSE, KEY_NEXTSONG, KEY_PREVIOUSSONG, KEY_STOPCD };
+
+/* The route is chosen at the press and the release follows it: Shift going down or up while the key is held must not
+ * leave the guest's key pressed (a release sent to KDE instead) or send it a release it never got the press for. */
+static void trigger_media_key(struct viewer_input *vi, uint32_t key, int down, int shift)
+{
+	if (!vi)
+		return;
+	uint8_t bit = 0;
+	for (unsigned i = 0; i < 4u; i++)
+		if (media_keys[i] == key)
+			bit = (uint8_t)(1u << i);
+	if (!down) {
+		if (vi->held_media & bit) {
+			vi->held_media &= (uint8_t)~bit;
+			inject_guest_key(vi, (uint16_t)key, 0);
+		}
+		return;
+	}
+	if (shift) {
+		const char *act = (key == KEY_PLAYPAUSE) ? "playpausemedia" :
+				  (key == KEY_NEXTSONG) ? "nextmedia" :
+				  (key == KEY_PREVIOUSSONG) ? "previousmedia" : "stopmedia";
+		invoke_kde_shortcut("/component/mediacontrol", act);
+		return;
+	}
+	if (vi->held_media & bit)
+		return;
+	vi->held_media |= bit;
+	inject_guest_key(vi, (uint16_t)key, 1);
+}
+
+/* Media keys the guest got pressed, released: when the window loses the focus their release goes elsewhere. */
+static void release_held_media(struct viewer_input *vi)
+{
+	for (unsigned i = 0; i < 4u; i++)
+		if (vi->held_media & (1u << i))
+			inject_guest_key(vi, media_keys[i], 0);
+	vi->held_media = 0;
+}
+
+/* Run a shell snippet detached (double fork, no zombie), output discarded. */
+static void spawn_sh(const char *script)
+{
+	pid_t p = fork();
+	if (p == 0) {
+		pid_t p2 = fork();
+		if (p2 == 0) {
+			int devnull = open("/dev/null", O_RDWR);
+			if (devnull >= 0) {
+				dup2(devnull, 0);
+				dup2(devnull, 1);
+				dup2(devnull, 2);
+				if (devnull > 2)
+					close(devnull);
+			}
+			execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	} else if (p > 0) {
+		waitpid(p, NULL, 0);
+	}
+}
+
+/* F12 goes back to the Linux desktop used last. mac-gui records the desktop it is started from; the viewer records
+ * the one the user goes to whenever the window loses the focus to another desktop (Ctrl+Alt+arrows, Overview, a
+ * desktop shortcut), so the record does not go stale when macOS is entered or left some other way. It also keeps
+ * mac-gui.viewer-focused, which tells mac-gui that F12 (a KWin shortcut when the keyboard is not captured) was
+ * pressed in the viewer and should go back instead of bringing the viewer forward. */
+static void note_viewer_focus_flag(int focused)
+{
+	const char *rdir = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	snprintf(path, sizeof(path), "%s/mac-gui.viewer-focused", (rdir && rdir[0]) ? rdir : "/tmp");
+	FILE *f = fopen(path, "w");
+	if (f) {
+		fprintf(f, "%d\n", focused ? 1 : 0);
+		fclose(f);
+	}
+}
+
+static void note_viewer_focus(int focused)
+{
+	note_viewer_focus_flag(focused);
+	if (focused)
+		spawn_sh("r=${XDG_RUNTIME_DIR:-/tmp}; d=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop) && "
+			 "[ -n \"$d\" ] && printf '%s\\n' \"$d\" > \"$r/mac-gui.mac-desktop\"");
+	else	/* KWin activates a window on the new desktop as it switches; give it a moment */
+		spawn_sh("sleep 0.3; r=${XDG_RUNTIME_DIR:-/tmp}; d=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.currentDesktop) || exit 0; "
+			 "m=$(cat \"$r/mac-gui.mac-desktop\" 2>/dev/null); "
+			 "[ -n \"$d\" ] && [ \"$d\" != \"$m\" ] && printf '%s\\n' \"$d\" > \"$r/mac-gui.prev-desktop\"; exit 0");
+}
+
+static void switch_back_to_linux(struct viewer_input *vi)
+{
+	if (vi) {
+		release_held_mods(vi);
+		release_held_media(vi);
+	}
+	if (g_tp) {
+		g_tp->suspended = 1;
+		tp_set_want_grab(g_tp, 0);
+	}
+	int desk = 1;
+	const char *rdir = getenv("XDG_RUNTIME_DIR");
+	char path[256];
+	snprintf(path, sizeof(path), "%s/mac-gui.prev-desktop", (rdir && rdir[0]) ? rdir : "/tmp");
+	FILE *f = fopen(path, "r");
+	if (f) {
+		int v = 0;
+		if (fscanf(f, "%d", &v) == 1 && v >= 1 && v <= 20)
+			desk = v;
+		fclose(f);
+	}
+	char sc[48];
+	snprintf(sc, sizeof(sc), "Switch to Desktop %d", desk);
+	invoke_kde_shortcut("/component/kwin", sc);
+}
+
+static void trigger_brightness(uint32_t key, int small)
+{
+	if (key == KEY_BRIGHTNESSDOWN)
+		invoke_kde_shortcut("/component/org_kde_powerdevil",
+				    small ? "Decrease Screen Brightness Small" : "Decrease Screen Brightness");
+	else if (key == KEY_BRIGHTNESSUP)
+		invoke_kde_shortcut("/component/org_kde_powerdevil",
+				    small ? "Increase Screen Brightness Small" : "Increase Screen Brightness");
+}
+
+static void on_wl_kbd_keymap(void *data, void *kbd, uint32_t format, int32_t fd, uint32_t size)
+{
+	(void)data; (void)kbd; (void)format; (void)size;
+	if (fd >= 0)
+		close(fd);
+}
+
+static void on_wl_kbd_enter(void *data, void *kbd, uint32_t serial, void *surface, void *keys)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)keys;
+	w->focused = (surface == w->surface);
+}
+
+static void on_wl_kbd_leave(void *data, void *kbd, uint32_t serial, void *surface)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)surface;
+	w->focused = 0;
+	w->shift_held = 0;
+	w->meta_held = 0;
+	w->repeat_key = 0;
+}
+
+static void on_wl_kbd_key(void *data, void *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)time;
+	int down = (state == 1);
+
+	if (key == KEY_LEFTSHIFT) {
+		w->shift_held = down ? (uint8_t)(w->shift_held | 1u) : (uint8_t)(w->shift_held & ~1u);
+		return;
+	}
+	if (key == KEY_RIGHTSHIFT) {
+		w->shift_held = down ? (uint8_t)(w->shift_held | 2u) : (uint8_t)(w->shift_held & ~2u);
+		return;
+	}
+	if (key == KEY_LEFTMETA) {
+		w->meta_held = down ? (uint8_t)(w->meta_held | 1u) : (uint8_t)(w->meta_held & ~1u);
+		return;
+	}
+	if (key == KEY_RIGHTMETA) {
+		w->meta_held = down ? (uint8_t)(w->meta_held | 2u) : (uint8_t)(w->meta_held & ~2u);
+		return;
+	}
+	if (!w->focused)
+		return;
+
+	if (key == KEY_BRIGHTNESSDOWN || key == KEY_BRIGHTNESSUP) {
+		if (down) {
+			trigger_brightness(key, w->shift_held != 0);
+			w->repeat_key = key;
+			uint64_t delay_ms = (w->repeat_delay > 0) ? (uint64_t)w->repeat_delay : 400ULL;
+			w->next_repeat_ns = monotonic_ns() + delay_ms * 1000000ULL;
+		} else if (w->repeat_key == key) {
+			w->repeat_key = 0;
+		}
+		return;
+	}
+	if (key == KEY_MUTE && down) {
+		invoke_kde_shortcut("/component/kmix", w->meta_held ? "mic_mute" : "mute");
+		return;
+	}
+	if ((key == KEY_MICMUTE || key == KEY_F20) && down) {
+		invoke_kde_shortcut("/component/kmix", "mic_mute");
+		return;
+	}
+	if (key == KEY_SWITCHVIDEOMODE && down) {
+		invoke_kde_shortcut("/component/org_kde_kscreen_desktop", "ShowOSD");
+		return;
+	}
+	/* KEY_PRINT is not handled here: SDL reports it as PrintScreen, and handle_event() turns that into the screenshot
+	 * chord (with Ctrl as well as Shift). Taking it here too sent macOS the chord twice. */
+	if (key == KEY_PLAYPAUSE || key == KEY_NEXTSONG || key == KEY_PREVIOUSSONG || key == KEY_STOPCD) {
+		trigger_media_key(w->vi, key, down, w->shift_held != 0);
+		return;
+	}
+	if (key == KEY_CALC && down) {
+		trigger_macos_spotlight(w->vi);
+		return;
+	}
+	if (key == KEY_PROG2 && down) {
+		switch_back_to_linux(w->vi);
+		return;
+	}
+}
+
+static void on_wl_kbd_modifiers(void *data, void *kbd, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group)
+{
+	/* The compositor's own modifier state, also sent on enter: right even when Shift or Super went down before the
+	 * viewer had focus (the key events above never saw them). Standard xkb masks: Shift = bit 0, Mod4 (Super) = 6. */
+	struct wl_hotkeys *w = data;
+	(void)kbd; (void)serial; (void)latched; (void)locked; (void)group;
+	w->shift_held = (depressed & 0x01u) ? 1u : 0u;
+	w->meta_held = (depressed & 0x40u) ? 1u : 0u;
+}
+
+static void on_wl_kbd_repeat_info(void *data, void *kbd, int32_t rate, int32_t delay)
+{
+	struct wl_hotkeys *w = data;
+	(void)kbd;
+	w->repeat_rate = rate;
+	w->repeat_delay = delay;
+}
+
+static const struct wl_keyboard_listener_stub wl_kbd_listener = {
+	.keymap = on_wl_kbd_keymap,
+	.enter = on_wl_kbd_enter,
+	.leave = on_wl_kbd_leave,
+	.key = on_wl_kbd_key,
+	.modifiers = on_wl_kbd_modifiers,
+	.repeat_info = on_wl_kbd_repeat_info,
+};
+
+static void on_wl_seat_caps(void *data, void *seat, uint32_t caps)
+{
+	struct wl_hotkeys *w = data;
+	if ((caps & 2u) && !w->kbd) { /* WL_SEAT_CAPABILITY_KEYBOARD = 2 */
+		w->kbd = w->proxy_marshal_flags(seat, 1u, w->iface_keyboard, w->proxy_get_version(seat), 0u, NULL);
+		if (w->kbd) {
+			w->proxy_add_listener(w->kbd, (void (**)(void))(void *)&wl_kbd_listener, w);
+			w->active = 1;
+			if (w->live_flag)
+				*w->live_flag = 1;
+		}
+	} else if (!(caps & 2u) && w->kbd) {
+		if (w->seat_ver >= 3u)
+			w->proxy_marshal_flags(w->kbd, 0u, NULL, w->proxy_get_version(w->kbd), 1u);
+		else
+			w->proxy_destroy(w->kbd);
+		w->kbd = NULL;
+		w->active = 0;
+		w->focused = 0;
+		w->shift_held = 0;
+		w->meta_held = 0;
+		w->repeat_key = 0;
+		if (w->live_flag)
+			*w->live_flag = 0;
+	}
+}
+
+static void on_wl_seat_name(void *data, void *seat, const char *name)
+{
+	(void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener_stub wl_seat_listener = {
+	.capabilities = on_wl_seat_caps,
+	.name = on_wl_seat_name,
+};
+
+static void on_wl_reg_global(void *data, void *registry, uint32_t name, const char *interface, uint32_t version)
+{
+	struct wl_hotkeys *w = data;
+	if (!w->seat && strcmp(interface, "wl_seat") == 0) {
+		uint32_t v = version < 5u ? version : 5u;
+		w->seat = w->proxy_marshal_flags(registry, 0u, w->iface_seat, v, 0u, name, "wl_seat", v, NULL);
+		if (w->seat) {
+			w->seat_ver = v;
+			w->proxy_add_listener(w->seat, (void (**)(void))(void *)&wl_seat_listener, w);
+		}
+	}
+}
+
+static void on_wl_reg_remove(void *data, void *registry, uint32_t name)
+{
+	(void)data; (void)registry; (void)name;
+}
+
+static const struct wl_registry_listener_stub wl_reg_listener = {
+	.global = on_wl_reg_global,
+	.global_remove = on_wl_reg_remove,
+};
+
+static int wl_hotkeys_init(const struct sdl_api *sdl, void *win, struct viewer_input *vi, struct wl_hotkeys *w)
+{
+	memset(w, 0, sizeof(*w));
+	w->vi = vi;
+	w->repeat_rate = 15;
+	w->repeat_delay = 400;
+	if (!sdl->GetWindowWMInfo || !sdl->GetVersion)
+		return -1;
+	struct sdl_syswm_info wmi = {0};
+	sdl->GetVersion(&wmi.version);
+	if (!sdl->GetWindowWMInfo(win, &wmi) || wmi.subsystem != SDL_SYSWM_WAYLAND ||
+	    !wmi.info.wl.display || !wmi.info.wl.surface)
+		return -1;
+
+	w->lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
+	if (!w->lib)
+		return -1;
+#define WL_SYM(field, sym)                                     \
+	do {                                                   \
+		*(void **)(&w->field) = dlsym(w->lib, sym);    \
+		if (!w->field) goto fail;                      \
+	} while (0)
+	WL_SYM(create_queue, "wl_display_create_queue");
+	WL_SYM(destroy_queue, "wl_event_queue_destroy");
+	WL_SYM(dispatch_queue_pending, "wl_display_dispatch_queue_pending");
+	WL_SYM(roundtrip_queue, "wl_display_roundtrip_queue");
+	WL_SYM(flush, "wl_display_flush");
+	WL_SYM(proxy_create_wrapper, "wl_proxy_create_wrapper");
+	WL_SYM(proxy_set_queue, "wl_proxy_set_queue");
+	WL_SYM(proxy_wrapper_destroy, "wl_proxy_wrapper_destroy");
+	WL_SYM(proxy_marshal_flags, "wl_proxy_marshal_flags");
+	WL_SYM(proxy_add_listener, "wl_proxy_add_listener");
+	WL_SYM(proxy_destroy, "wl_proxy_destroy");
+	WL_SYM(proxy_get_version, "wl_proxy_get_version");
+	WL_SYM(iface_registry, "wl_registry_interface");
+	WL_SYM(iface_seat, "wl_seat_interface");
+	WL_SYM(iface_keyboard, "wl_keyboard_interface");
+#undef WL_SYM
+
+	w->dpy = wmi.info.wl.display;
+	w->surface = wmi.info.wl.surface;
+	w->queue = w->create_queue(w->dpy);
+	if (!w->queue)
+		goto fail;
+	void *dpy_wrap = w->proxy_create_wrapper(w->dpy);
+	if (!dpy_wrap)
+		goto fail;
+	w->proxy_set_queue(dpy_wrap, w->queue);
+	w->registry = w->proxy_marshal_flags(dpy_wrap, 1u, w->iface_registry, 1u, 0u, NULL);
+	w->proxy_wrapper_destroy(dpy_wrap);
+	if (!w->registry)
+		goto fail;
+	w->proxy_add_listener(w->registry, (void (**)(void))(void *)&wl_reg_listener, w);
+	w->roundtrip_queue(w->dpy, w->queue);
+	if (w->seat)
+		w->roundtrip_queue(w->dpy, w->queue);
+	if (w->active) {
+		fprintf(stderr, "xnu-sdl-viewer: Wayland raw hotkey hook ready (F1/F2/F3/F4/F5/F8/F9/F11/F12)\n");
+		return 0;
+	}
+fail:
+	if (w->kbd) {
+		if (w->seat_ver >= 3u)
+			w->proxy_marshal_flags(w->kbd, 0u, NULL, w->proxy_get_version(w->kbd), 1u);
+		else
+			w->proxy_destroy(w->kbd);
+	}
+	if (w->seat) w->proxy_destroy(w->seat);
+	if (w->registry) w->proxy_destroy(w->registry);
+	if (w->queue) w->destroy_queue(w->queue);
+	if (w->lib) dlclose(w->lib);
+	memset(w, 0, sizeof(*w));
+	return -1;
+}
+
+static void wl_hotkeys_poll(struct wl_hotkeys *w, uint64_t now_ns)
+{
+	/* Dispatch even with no keyboard: the seat's capabilities event that brings one back arrives on this queue. */
+	if (!w->queue)
+		return;
+	w->dispatch_queue_pending(w->dpy, w->queue);
+	if (!w->active)
+		return;
+	if (w->repeat_key && w->focused && w->repeat_rate > 0 && now_ns >= w->next_repeat_ns) {
+		trigger_brightness(w->repeat_key, w->shift_held != 0);
+		uint64_t step_ns = 1000000000ULL / (uint64_t)(w->repeat_rate > 25 ? 25 : w->repeat_rate);
+		if (step_ns < 50000000ULL)
+			step_ns = 50000000ULL;
+		w->next_repeat_ns = now_ns + step_ns;
+	}
+}
+
+static void wl_hotkeys_destroy(struct wl_hotkeys *w)
+{
+	if (!w->lib)
+		return;
+	if (w->kbd) {
+		if (w->seat_ver >= 3u)
+			w->proxy_marshal_flags(w->kbd, 0u, NULL, w->proxy_get_version(w->kbd), 1u);
+		else
+			w->proxy_destroy(w->kbd);
+	}
+	if (w->seat) w->proxy_destroy(w->seat);
+	if (w->registry) w->proxy_destroy(w->registry);
+	if (w->flush && w->dpy) w->flush(w->dpy);
+	if (w->queue) w->destroy_queue(w->queue);
+	dlclose(w->lib);
+	memset(w, 0, sizeof(*w));
 }
 
 static void tp_wake(struct tp_ctx *tp)
@@ -1703,8 +2318,6 @@ static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
 	}
 }
 
-static struct tp_ctx *g_tp;
-
 /* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
  * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
 static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
@@ -1819,11 +2432,81 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 	}
 	case SDL_KEYDOWN:
 	case SDL_KEYUP: {
-		if (ev_u8(e, 13) != 0) /* key.repeat */
-			return;
+		int repeat = (ev_u8(e, 13) != 0); /* key.repeat */
 		uint32_t sc = ev_u32(e, 16);
 		uint16_t mod = ev_u16(e, 24);
 		int32_t down = (e->type == SDL_KEYDOWN) ? 1 : 0;
+		uint32_t ts_ms = ev_u32(e, 4); /* common.timestamp */
+		if (down && !repeat && mod_bit(sc))
+			vi->mod_down_ms = ts_ms;
+
+		/* Host hardware keys (F3/F4 brightness, F5 mute, F11 mic mute): never forward to guest XnuInput.
+		 * On Wayland they are handled via wl_hotkeys (raw evdev codes before SDL3 drops brightness/micmute);
+		 * on X11/native SDL2 fall back to invoking KDE shortcuts here. */
+		if (sc == SDL_SCANCODE_BRIGHTNESSDOWN || sc == SDL_SCANCODE_BRIGHTNESSUP) {
+			if (down && !vi->wl_hotkeys_active)
+				trigger_brightness(sc == SDL_SCANCODE_BRIGHTNESSDOWN ? KEY_BRIGHTNESSDOWN : KEY_BRIGHTNESSUP,
+						   (mod & KMOD_SHIFT) != 0);
+			return;
+		}
+		if (sc == SDL_SCANCODE_MUTE || sc == SDL_SCANCODE_AUDIOMUTE) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				invoke_kde_shortcut("/component/kmix", (mod & KMOD_GUI) ? "mic_mute" : "mute");
+			return;
+		}
+		if (sc == SDL_SCANCODE_F20) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				invoke_kde_shortcut("/component/kmix", "mic_mute");
+			return;
+		}
+		if (sc == SDL_SCANCODE_DISPLAYSWITCH) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				invoke_kde_shortcut("/component/org_kde_kscreen_desktop", "ShowOSD");
+			return;
+		}
+		/* F1 Projection on HP OmniBook X 14 sends Super+P (physical Meta+P; macOS Print is Alt+P when swapped).
+		 * A typed Super+P (Option+P with --swap-alt-cmd) still goes to macOS: see firmware_chord(). */
+		if (down && !repeat && sc == SDL_SCANCODE_P && (mod & KMOD_GUI) &&
+		    !(mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) && firmware_chord(vi, ts_ms)) {
+			release_held_mods(vi);
+			vi->suppress_kwin_up = sc;
+			invoke_kde_shortcut("/component/org_kde_kscreen_desktop", "ShowOSD");
+			return;
+		}
+		/* F2 PrtSc -> macOS native screenshot:
+		 * - Standard keyboards send PrintScreen (KEY_SYSRQ): Cmd+Shift+5 toolbar (Shift=3 full, Ctrl=4 region).
+		 * - HP OmniBook X 14 sends Windows Snipping Tool chord Super+Shift+S (physical Meta+Shift+S; macOS
+		 *   Save As is Alt+Shift+S when swapped): Cmd+Shift+5 toolbar (with Ctrl -> Cmd+Shift+4 region). */
+		if (sc == SDL_SCANCODE_PRINTSCREEN) {
+			if (down && !repeat)
+				trigger_macos_screenshot(vi, (mod & KMOD_SHIFT) != 0, (mod & KMOD_CTRL) != 0);
+			return;
+		}
+		if (down && !repeat && sc == SDL_SCANCODE_S && (mod & KMOD_GUI) && (mod & KMOD_SHIFT) && !(mod & KMOD_ALT) &&
+		    firmware_chord(vi, ts_ms)) {	/* a typed Super+Shift+S (Option+Shift+S) goes to macOS */
+			vi->suppress_kwin_up = sc;
+			trigger_macos_screenshot(vi, 0, (mod & KMOD_CTRL) != 0);
+			return;
+		}
+		/* F8 Play/Pause (and external media keys) -> macOS Consumer Control HID; Shift -> host KDE mediacontrol. */
+		if (sc == SDL_SCANCODE_AUDIOPLAY || sc == SDL_SCANCODE_AUDIONEXT ||
+		    sc == SDL_SCANCODE_AUDIOPREV || sc == SDL_SCANCODE_AUDIOSTOP) {
+			if (!repeat && !vi->wl_hotkeys_active) {
+				uint32_t lk = (sc == SDL_SCANCODE_AUDIOPLAY) ? KEY_PLAYPAUSE :
+					      (sc == SDL_SCANCODE_AUDIONEXT) ? KEY_NEXTSONG :
+					      (sc == SDL_SCANCODE_AUDIOPREV) ? KEY_PREVIOUSSONG : KEY_STOPCD;
+				trigger_media_key(vi, lk, down, (mod & KMOD_SHIFT) != 0);
+			}
+			return;
+		}
+		/* F9 Calculator -> macOS Spotlight (Cmd+Space). */
+		if (sc == SDL_SCANCODE_CALCULATOR) {
+			if (down && !repeat && !vi->wl_hotkeys_active)
+				trigger_macos_spotlight(vi);
+			return;
+		}
+		if (repeat)
+			return;
 
 		/* Ctrl+Alt+Q quits: in fullscreen, with the keyboard captured, nothing else closes the viewer. */
 		if (down && sc == SDL_SCANCODE_Q && (mod & KMOD_CTRL) && (mod & KMOD_ALT)) {
@@ -2730,6 +3413,11 @@ int main(int argc, char **argv)
 			if (tp.wake_pipe[1] >= 0) { close(tp.wake_pipe[1]); tp.wake_pipe[1] = -1; }
 		}
 	}
+	struct wl_hotkeys wl_hk = {0};
+	if (wl_hotkeys_init(&sdl, win, &vi, &wl_hk) == 0) {
+		vi.wl_hotkeys_active = 1;
+		wl_hk.live_flag = &vi.wl_hotkeys_active;
+	}
 	apply_keyboard_grab(&sdl, &vi);
 
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
@@ -2803,10 +3491,18 @@ int main(int argc, char **argv)
 					flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
 					release_held_mods(&vi);
 					release_held_buttons(&vi);
+					release_held_media(&vi);
+					note_viewer_focus(0);
+					/* The key-ups these wait for go to whichever window has the focus now; left set, they
+					 * would swallow the release of the next press of that key and leave it down in macOS. */
+					vi.suppress_kwin_up = 0;
+					vi.suppress_g_up = 0;
+					vi.suppress_f_up = 0;
 					if (g_tp)
 						g_tp->suspended = 0;
 				} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
 					vi.win_focused = 1;
+					note_viewer_focus(1);
 					if (g_tp)
 						g_tp->suspended = 0;
 				}
@@ -2844,6 +3540,7 @@ int main(int argc, char **argv)
 			handle_event(&sdl, &ev, coord_w, coord_h, &vi);
 		}
 		flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
+		wl_hotkeys_poll(&wl_hk, monotonic_ns());
 		if (got_input)
 			hot_frames = HOT_FRAMES_AFTER_EVENT;
 		if (g_stop)
@@ -3199,7 +3896,11 @@ int main(int argc, char **argv)
 
 		now = monotonic_ns();
 		if (use_fb_events && !fb_dirty_event && !force_full) {
-			int wait_ms = vi.scroll_touch_active ? 20 : 250;
+			/* Keys only the Wayland hook sees (SDL3 has no scancode for brightness and mic mute) may raise no SDL
+			 * event to end the wait, and their events sit on the hook's queue until the next pass: keep the wait
+			 * short while it is listening. */
+			int wait_ms = (vi.scroll_touch_active || wl_hk.repeat_key) ? 20 :
+				      (wl_hk.active && wl_hk.focused) ? 50 : 250;
 			if (sdl.WaitEventTimeout) {
 				if (sdl.WaitEventTimeout(&pending_ev, wait_ms))
 					has_pending_ev = 1;
@@ -3241,6 +3942,8 @@ int main(int argc, char **argv)
 		sdl.FreeCursor(guest_cursor);
 	free(cursor_buf);
 	release_held_mods(&vi);
+	release_held_media(&vi);
+	note_viewer_focus_flag(0);
 	free(shadow);
 
 	unmap_zc_slots(slot_maps, slot_sizes, slot_gens);
@@ -3252,6 +3955,7 @@ int main(int argc, char **argv)
 		close(vi.in_fd);
 	sdl.DestroyTexture(tex);
 	sdl.DestroyRenderer(ren);
+	wl_hotkeys_destroy(&wl_hk);
 	sdl.DestroyWindow(win);
 	sdl.Quit();
 	dlclose(sdl.lib);
