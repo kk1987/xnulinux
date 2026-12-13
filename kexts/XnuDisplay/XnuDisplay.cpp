@@ -222,9 +222,16 @@ private:
     // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): the app's window shows 120 Hz (its gpu-0
     // screen's refresh rate).
     uint32_t fRefreshHz;
-    // 114 dpi times the mode's density: WindowServer starts a mode of density 2 at 2x
-    uint32_t widthMM() const {return static_cast<uint32_t>(fVideo.v_width * 286 / (1280 * fDensity));}
-    uint32_t heightMM() const {return static_cast<uint32_t>(fVideo.v_height * 179 / (800 * fDensity));}
+    // 114 dpi times the mode's density: WindowServer starts a mode of density 2 at 2x. Of the first timing published, so the
+    // panel keeps its size whichever of the timings below is on.
+    uint32_t widthMM() const {return static_cast<uint32_t>((fTimingCount ? fTimings[0].width : fVideo.v_width) * 286 / (1280 * fDensity));}
+    uint32_t heightMM() const {return static_cast<uint32_t>((fTimingCount ? fTimings[0].height : fVideo.v_height) * 179 / (800 * fDensity));}
+    // xnulinux: the mode's own timing first, then larger ones of its aspect that fit the room (fMaxWidth x fMaxHeight), which
+    // WindowServer offers as more 2x modes ("More Space") in System Settings; set_digital_out_mode() switches the mode in place.
+    struct TimingMode {uint32_t id, width, height;};
+    static constexpr unsigned kMaxTimings = 8;
+    TimingMode fTimings[kMaxTimings];
+    uint32_t fTimingCount;
     static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
 
     bool clean_queue_gated();
@@ -339,6 +346,7 @@ private:
     IOMemoryMap *fControlMap;
     volatile FramebufferControl *fControl;
     uint32_t fMaxWidth, fMaxHeight, fDensity, fSeen[3], fNext[3];
+    uint32_t fTaken[3];   // xnulinux: the host's last request acted on (the mode may be another of the timings since)
     static constexpr uint32_t kReplugMs = 1000;
     uint64_t fReplugDue;
     void pollMode();
@@ -447,7 +455,11 @@ bool XnuDisplay::start(IOService *provider)
     }
     fMaxWidth = static_cast<uint32_t>(fVideo.v_width);
     fMaxHeight = static_cast<uint32_t>(fVideo.v_height);
-    fDensity = 1;
+    // xnulinux: a boot framebuffer of a laptop's panel (2560 or more wide) is a Retina one, unless boot-arg xnudisplay-density says
+    fDensity = fVideo.v_width >= 2560 ? 2 : 1;
+    PE_parse_boot_argn("xnudisplay-density", &fDensity, sizeof(fDensity));
+    if (fDensity < 1 || fDensity > 2)
+        fDensity = 1;
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress((fVideo.v_baseAddr & ~3UL) - kControlBytes, kControlBytes,
                                                                          kIODirectionInOut);
     if (memory) {
@@ -459,6 +471,9 @@ bool XnuDisplay::start(IOService *provider)
     if (fControl && fControl->magic == kControlMagic && fControl->maxWidth >= fMaxWidth && fControl->maxHeight >= fMaxHeight) {
         fMaxWidth = fControl->maxWidth;
         fMaxHeight = fControl->maxHeight;
+        fTaken[0] = fControl->wantWidth;
+        fTaken[1] = fControl->wantHeight;
+        fTaken[2] = fControl->wantDensity;
     } else {
         fControl = nullptr;
         OSSafeReleaseNULL(fControlMap);
@@ -656,9 +671,11 @@ void XnuDisplay::pollMode()
     const uint32_t asked[3] = {fControl->wantWidth, fControl->wantHeight, fControl->wantDensity};
     bool settled = asked[0] == fSeen[0] && asked[1] == fSeen[1] && asked[2] == fSeen[2];
     memcpy(fSeen, asked, sizeof(fSeen));
-    if (!settled || (asked[0] == fVideo.v_width && asked[1] == fVideo.v_height && asked[2] == fDensity) || !asked[0] || !asked[1] ||
+    if (!settled || !memcmp(asked, fTaken, sizeof(fTaken)) ||
+        (asked[0] == fVideo.v_width && asked[1] == fVideo.v_height && asked[2] == fDensity) || !asked[0] || !asked[1] ||
         asked[0] > fMaxWidth || asked[1] > fMaxHeight || asked[2] < 1 || asked[2] > 2)
         return;
+    memcpy(fTaken, asked, sizeof(fTaken));
     memcpy(fNext, asked, sizeof(fNext));
     IOReturn status = hotPlug_notify(0);
     IOLog("XnuDisplay: mode %ux%u density %u asked, unplugged (%#x)\n", asked[0], asked[1], asked[2], status);
@@ -1999,39 +2016,82 @@ bool XnuDisplay::createDisplayAttributes()
     OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2);
-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(1), *timingColors = OSArray::withCapacity(1);
+    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(kMaxTimings), *timingColors = OSArray::withCapacity(1);
     OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
+    fTimingCount = 0;
+    auto addTiming = [&](uint32_t tw, uint32_t th) {
+        if (fTimingCount >= kMaxTimings || !tw || !th || (fTimingCount && (tw > fMaxWidth || th > fMaxHeight)))
+            return;
+        for (uint32_t i = 0; i < fTimingCount; i++)
+            if (fTimings[i].width == tw && fTimings[i].height == th)
+                return;
+        fTimings[fTimingCount] = {kTimingID + fTimingCount, tw, th};
+        fTimingCount++;
+    };
+    addTiming(width, height);
+    if (fControl && !fGpu.ready() && width >= 2000 && height >= 1200) {   // the others need the room and a switch in place
+        if (width * 10u == height * 16u) {
+            static constexpr uint32_t k16x10Widths[] = {2560, 2880, 3072, 3200, 3360, 3840};
+            for (uint32_t tw : k16x10Widths)
+                addTiming(tw, tw * 10u / 16u);
+        } else {
+            static constexpr uint32_t kScalePct[] = {115, 125, 135, 150};
+            for (uint32_t pct : kScalePct)
+                addTiming(((width * pct / 100u) + 16u) & ~31u, ((height * pct / 100u) + 8u) & ~15u);
+        }
+    }
     // CVT reduced blanking as IOAVFamily's sCVTTimingData has it (1280x800@60: 1440x823, 71 MHz). Sync rates are 16.16 fixed point
     // (IOAVVideoTimingGetSyncRateRounded); the table leaves the horizontal one 0.
-    uint8_t timingData[80] = {};
-    uint32_t hTotal = width + 160, vTotal = height + 23;
-    at<uint32_t>(timingData, 4) = hTotal;
-    at<uint32_t>(timingData, 8) = width;
-    at<uint32_t>(timingData, 12) = 32;                   // horizontal sync width, back porch, front porch
-    at<uint32_t>(timingData, 16) = 80;
-    at<uint32_t>(timingData, 20) = 48;
-    at<uint32_t>(timingData, 28) = 1;                    // horizontal sync polarity (positive)
-    at<uint32_t>(timingData, 36) = vTotal;
-    at<uint32_t>(timingData, 40) = height;
-    at<uint32_t>(timingData, 44) = 6;                    // vertical sync width, back porch, front porch
-    at<uint32_t>(timingData, 48) = 14;
-    at<uint32_t>(timingData, 52) = 3;
-    at<uint32_t>(timingData, 56) = fRefreshHz << 16;
-    at<uint32_t>(timingData, 68) = hTotal * vTotal * fRefreshHz;   // pixel clock in Hz
-    OSObject *timing = ioavTimingWithData(timingData, 2, 4);
+    auto makeTiming = [&](const TimingMode &m) -> OSObject * {
+        uint8_t timingData[80] = {};
+        uint32_t hTotal = m.width + 160, vTotal = m.height + 23;
+        at<uint32_t>(timingData, 4) = hTotal;
+        at<uint32_t>(timingData, 8) = m.width;
+        at<uint32_t>(timingData, 12) = 32;                   // horizontal sync width, back porch, front porch
+        at<uint32_t>(timingData, 16) = 80;
+        at<uint32_t>(timingData, 20) = 48;
+        at<uint32_t>(timingData, 28) = 1;                    // horizontal sync polarity (positive)
+        at<uint32_t>(timingData, 36) = vTotal;
+        at<uint32_t>(timingData, 40) = m.height;
+        at<uint32_t>(timingData, 44) = 6;                    // vertical sync width, back porch, front porch
+        at<uint32_t>(timingData, 48) = 14;
+        at<uint32_t>(timingData, 52) = 3;
+        at<uint32_t>(timingData, 56) = fRefreshHz << 16;
+        at<uint32_t>(timingData, 68) = static_cast<uint32_t>(static_cast<uint64_t>(hTotal) * vTotal * fRefreshHz);   // pixel clock in Hz
+        OSObject *t = ioavTimingWithData(timingData, 2, 4);
+        if (t) {
+            at<uint64_t>(t, kElementID) = m.id;
+            // the larger the score the more WindowServer prefers the timing's 2x mode over 1x ones scaled from smaller timings
+            at<uint32_t>(t, kElementScore) = m.width;
+            ioavTimingSetColorElements(t, timingColors);
+        }
+        return t;
+    };
+    uint32_t nativeWidth = width, nativeHeight = height;   // the largest timing: WindowServer finds all 2x modes usable then
+    for (uint32_t i = 0; i < fTimingCount; i++) {
+        if (fTimings[i].width > nativeWidth) {
+            nativeWidth = fTimings[i].width;
+            nativeHeight = fTimings[i].height;
+        }
+    }
     const char *failed = "allocating the dictionaries or IOAV's color and timing elements";
     do {
         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !colors ||
-            !timings || !timingColors || !color || !timing)
+            !timings || !timingColors || !color || !fTimingCount)
             break;
         failed = "putting the elements in their arrays";
         at<uint64_t>(color, kElementID) = kColorID;
         at<uint32_t>(color, kElementScore) = kColorID;
-        at<uint64_t>(timing, kElementID) = kTimingID;
-        at<uint32_t>(timing, kElementScore) = kTimingID;
-        if (!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))
+        if (!colors->setObject(color) || !timingColors->setObject(color))
             break;
-        ioavTimingSetColorElements(timing, timingColors);
+        bool timingsDone = true;
+        for (uint32_t i = 0; i < fTimingCount && timingsDone; i++) {
+            OSObject *t = makeTiming(fTimings[i]);
+            timingsDone = t && timings->setObject(t);
+            OSSafeReleaseNULL(t);
+        }
+        if (!timingsDone)
+            break;
         failed = "the product attributes";
         if (!(appendString(product, "ManufacturerID", "APP") && appendNumber(product, "ProductID", 0) &&
               appendNumber(product, "SerialNumber", 0) && appendString(product, "ProductName", "xnulinux Display") &&
@@ -2050,8 +2110,9 @@ bool XnuDisplay::createDisplayAttributes()
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
               appendNumber(attributes, "MaxHorizontalImageSize", (widthMM() + 5) / 10) &&
               appendNumber(attributes, "MaxVerticalImageSize", (heightMM() + 5) / 10) &&
-              appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
-              appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
+              appendNumber(attributes, "NativeFormatHorizontalPixels", nativeWidth) &&
+              appendNumber(attributes, "NativeFormatVerticalPixels", nativeHeight) &&
+              appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(nativeWidth) << 16) / nativeHeight)))
             break;
         failed = "the transport";
         if (!(appendString(transport, "Upstream", "Other") && appendString(transport, "Downstream", "Other")))
@@ -2061,9 +2122,10 @@ bool XnuDisplay::createDisplayAttributes()
               appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
-        // no scaler: WindowServer offers the display's own size only
+        // no scaler: WindowServer offers the display's own size only (xnulinux: the scaling the timings above were published with)
         failed = "the scaling limits";
-        if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 1) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 1)))
+        const uint32_t scale = fTimingCount > 1 ? 4 : 1;
+        if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", scale) && appendNumber(scalingLimits, "RGBLayer_MaxScale", scale)))
             break;
         failed = "the properties";
         setProperty("IOMFBUUID", "44726F69-6456-4D00-0000-000000000001");
@@ -2088,7 +2150,6 @@ bool XnuDisplay::createDisplayAttributes()
     OSSafeReleaseNULL(timings);
     OSSafeReleaseNULL(timingColors);
     OSSafeReleaseNULL(color);
-    OSSafeReleaseNULL(timing);
     if (done) {
         failed = "setting the digital out mode";
         done = set_digital_out_mode(kColorID, kTimingID) == kIOReturnSuccess;
@@ -2097,14 +2158,28 @@ bool XnuDisplay::createDisplayAttributes()
         IOLog("XnuDisplay: createDisplayAttributes failed at %s\n", failed);
         return false;
     }
+    IOLog("XnuDisplay: %u timing(s) published, the first %ux%u at %u Hz, density %u\n", fTimingCount, width, height, fRefreshHz, fDensity);
     return true;
 }
 
 // The mode of a color and a timing element (the IDs published above); AppleParavirtDisplay's block takes the timing's active size.
 IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
-    if (colorID != kColorID || timingID != kTimingID)
+    const TimingMode *mode = nullptr;
+    for (uint32_t i = 0; i < fTimingCount; i++)
+        if (fTimings[i].id == timingID)
+            mode = &fTimings[i];
+    if (colorID != kColorID || !mode)
         return kIOReturnBadArgument;
+    // xnulinux: another of the timings is the mode now, in place: the scanout (and the host's /dev/xnu-fb) take its size
+    if (mode->width != fVideo.v_width || mode->height != fVideo.v_height) {
+        if (!fControl)
+            return kIOReturnBadArgument;
+        IOLockLock(fCopyLock);
+        setMode(mode->width, mode->height);
+        IOLockUnlock(fCopyLock);
+        IOLog("XnuDisplay: timing %u, mode %ux%u\n", timingID, mode->width, mode->height);
+    }
     at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
     setProperty("DisplayWidth", fVideo.v_width, 32);
