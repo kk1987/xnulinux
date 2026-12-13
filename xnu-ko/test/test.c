@@ -271,6 +271,7 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_set_calls++; }
 void fki_fb_export(unsigned long pa, unsigned long size, unsigned int w, unsigned int h, unsigned int s)
 { (void)pa; (void)size; (void)w; (void)h; (void)s; }
+void fki_fb_export_ctl(void *ctl, unsigned long size) { (void)ctl; (void)size; }
 void fki_fb_unexport(void) {}
 void fki_fb_notify(void) {}
 void fki_fb_set_cursor(unsigned int w, unsigned int h, int hx, int hy, int v, const void *b)
