@@ -376,6 +376,7 @@ private:
     uint32_t fCachedSurface;                // boot-arg xnudisplay-cached=1: map IOSurfaces copyback-cached on coherent hosts
     uint32_t fNoYuvOverlay;                 // boot-arg xnudisplay-no-yuv-overlay=1: reject detached YUV video layers so WindowServer composites them
     uint64_t fYuvRejected;
+    uint64_t fFormatRejected;               // detached layers refused for a format the copy cannot show
     uint8_t *fHostCursorBuf;                // 128x128x4 tightly-packed BGRA cursor buffer for linux64_fb_cursor
     uint64_t fWaitFailures;                 // diagnostic: swap_wait calls that failed (WindowServer's display readiness)
     uint64_t fWaitReleased;                 // swap_wait calls answered for the swap on screen (swap_wait)
@@ -2253,6 +2254,24 @@ IOReturn XnuDisplay::verify_swap(IOMFBSwapIORequest *swap)   // AppleParavirtDis
                     IOLog("XnuDisplay: rejected detached YUV layer %u (%#x), forcing composite\n", layer, fmt);
                 return 0;
             }
+        }
+    }
+    // A fullscreen app's own surface arrives here detached, in whatever format it draws (e.g. 'l10r' for a BGR10A2 CAMetalLayer).
+    // The copy shows only the formats below and leaves the last frame up for any other, so refuse the swap: WindowServer then
+    // composites the layer into its own framebuffer.
+    if (swap) {
+        uint8_t layers = at<uint8_t>(swap, kSwapLayers);
+        for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
+            IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
+            if (!candidate || layer == 1)   // the cursor
+                continue;
+            uint32_t fmt = ioSurfacePixelFormat(candidate);
+            if (fmt == kFormatBGRA || fmt == kFormatLosslessBGRA || fmt == kFormatRGhA || fmt == kFormatB3A8 ||
+                (fmt == kFormat420v && layer == 2))
+                continue;
+            if (++fFormatRejected <= 5)
+                IOLog("XnuDisplay: rejected detached layer %u of format %#x, forcing composite\n", layer, fmt);
+            return 0;
         }
     }
     return 1;
