@@ -206,6 +206,12 @@ static void *hd_file; static fki_u64 hd_size;
 static int console_open;
 static volatile unsigned int xnu_chans;
 /*
+ * Host device events (NET, INPUT, DISK) are only posted once the matching guest driver has called in (after
+ * sched_startup + IOKit init). Posting any bit earlier sets linux64_ipi_pending[0] before CPU signals are enabled and
+ * trips cpu_signal_handler_internal's SIGPdisabled assertion in sched_startup.
+ */
+static volatile unsigned int xnu_dev_events;
+/*
  * The host's events for XNU (fki_events()): at the return of every call on XNU's CPU 0, the events of XNU's channels
  * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
  */
@@ -762,7 +768,7 @@ static void host_events_post(unsigned slot)
 
 	if (linux_cpu_of_slot[slot] != 0)
 		return;
-	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT | FKI_EVENT_DISK);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	ev = fki_events() & (xnu_chans | xnu_dev_events);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
 	if (!ev || !xnu_host_events)
 		return;
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
@@ -1203,6 +1209,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	}
 	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: /dev/xnu-input ring first, then fallback to input_in file */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		__atomic_fetch_or(&xnu_dev_events, FKI_EVENT_INPUT, __ATOMIC_RELEASE);
 		if (!q) return 0;
 		q->result = 0;
 		if (q->len >= 8) {
@@ -1220,6 +1227,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_SEND_BATCH ||
 	    call == LINUX64_CALL_NET_RECV || call == LINUX64_CALL_NET_RECV_BATCH) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		__atomic_fetch_or(&xnu_dev_events, FKI_EVENT_NET, __ATOMIC_RELEASE);
 		if (!q) return 0;
 		if (call == LINUX64_CALL_NET_SEND)
 			q->result = fki_net_send(q->buf, (unsigned long)q->len);
@@ -1265,10 +1273,12 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		return 0;
 	}
 	if (call == LINUX64_CALL_DISK_SUBMIT) {		/* async zero-copy scatter-gather disk I/O */
+		__atomic_fetch_or(&xnu_dev_events, FKI_EVENT_DISK, __ATOMIC_RELEASE);
 		xnu_handle_disk_submit((struct linux64_disk_submit_req *)a1);
 		return 0;
 	}
 	if (call == LINUX64_CALL_DISK_POLL) {		/* drain async disk completions */
+		__atomic_fetch_or(&xnu_dev_events, FKI_EVENT_DISK, __ATOMIC_RELEASE);
 		xnu_handle_disk_poll((struct linux64_disk_poll_req *)a1);
 		return 0;
 	}
@@ -2771,6 +2781,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	stop_state = STOP_ACTIVE_ONE;
 	suspend_run = 0;
 	suspend_state = 0;
+	xnu_dev_events = 0;
+	(void)fki_events();	/* drop stale host events from before this run */
 	fki_pm_register(xnu_pm_suspend, xnu_pm_resume);
 	cpu_hot[0].in_xnu_state = 1;
 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
@@ -2786,6 +2798,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
+	xnu_dev_events = 0;
 	xnu_chans_close();
 	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (!el0_mode)
@@ -2961,6 +2974,7 @@ static void xnu_cleanup(void)
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
+	xnu_dev_events = 0;
 	xnu_chans_close();
 	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
