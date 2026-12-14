@@ -4077,8 +4077,14 @@ int main(int argc, char **argv)
 				} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
 					vi.win_focused = 1;
 					note_viewer_focus(1);
+					/* KWin can hand the window the focus while its Grid View or Overview is still on
+					 * screen (a 4-finger swipe on another desktop): grabbing the touchpad then would send
+					 * the rest of the gesture, and every touch in that UI, to macOS, which opened Mission
+					 * Control and failed a 3DMark run with "Workload focus lost". Wait instead for a host
+					 * pointer event in the window, which KWin's effects don't deliver (as after a
+					 * 3-finger swipe, see struct tp_ctx's suspended). */
 					if (g_tp)
-						g_tp->suspended = 0;
+						g_tp->suspended = 1;
 				}
 				if (wev == SDL_WINDOWEVENT_EXPOSED ||
 				    wev == SDL_WINDOWEVENT_RESIZED ||
