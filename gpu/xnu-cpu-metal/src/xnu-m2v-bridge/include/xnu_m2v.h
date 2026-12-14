@@ -293,8 +293,20 @@ void xm2v_compute_pipeline_release(Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_max_threads(const Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_thread_width(const Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_static_tg_mem(const Xm2vComputePipeline *pso);
+/* With reflection (MTLPipelineOption in `options`): *reflection gets the pipeline's
+ * reflection as JSON ({"bindings":[...]}), or NULL where `options` asks for none;
+ * free it with xm2v_string_free. The JSON's shape is documented in the bridge. */
+Xm2vComputePipeline *xm2v_compute_pipeline_new_reflected(Xm2vDevice *dev, Xm2vFunction *fn,
+                                                         Xm2vFunction *const *linked_fns, uint32_t linked_count,
+                                                         Xm2vFunction *const *private_fns, uint32_t private_count,
+                                                         uint64_t options, char **reflection);
 
 Xm2vRenderPipeline *xm2v_render_pipeline_new(Xm2vDevice *dev, const Xm2vRenderPipelineDesc *desc);
+/* With reflection: *reflection gets {"vertex":[...],"fragment":[...]} or NULL. */
+Xm2vRenderPipeline *xm2v_render_pipeline_new_reflected(Xm2vDevice *dev, const Xm2vRenderPipelineDesc *desc,
+                                                       uint64_t options, char **reflection);
+/* Frees a string a bridge call returned. */
+void xm2v_string_free(char *s);
 void xm2v_render_pipeline_release(Xm2vRenderPipeline *pso);
 
 Xm2vSampler *xm2v_sampler_new(Xm2vDevice *dev, const Xm2vSamplerDesc *desc);

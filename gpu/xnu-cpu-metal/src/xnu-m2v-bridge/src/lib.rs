@@ -22,7 +22,7 @@ use metal2vulkan_runtime::{
     DepthStencilState, Device, DeviceOptions, Event, EventRef, Fence, Function,
     FunctionDescriptor, HeapDescriptor, HeapType, HostBacking, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
     Library, LoadAction, MessageSeverity, MessageSink, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
-    PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
+    PipelineOption, PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
     SharedEventHandle, SharedEventListener, Size, StoreAction, StoreActionOptions,
     SurfaceYCbCrMatrix, Texture, TextureDescriptor, TextureLevelQuery, Viewport,
@@ -1465,6 +1465,256 @@ pub extern "C" fn xm2v_compute_pipeline_new_with_linked(
     })
 }
 
+/// `newComputePipelineStateWithFunction:options:reflection:error:` (no linked functions) and
+/// `newComputePipelineStateWithDescriptor:options:reflection:error:`: the pipeline, and in
+/// `*reflection` (when not null) its reflection as JSON (see `reflection_json`) that the caller
+/// frees with `xm2v_string_free`, or null where `options` asks for none.
+#[no_mangle]
+pub extern "C" fn xm2v_compute_pipeline_new_reflected(
+    dev: *mut Device,
+    f: *mut Function,
+    linked_fns: *const *mut Function,
+    linked_count: u32,
+    private_fns: *const *mut Function,
+    private_count: u32,
+    options: u64,
+    reflection: *mut *mut c_char,
+) -> *mut ComputePipelineState {
+    if !reflection.is_null() {
+        unsafe { *reflection = std::ptr::null_mut() };
+    }
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let f = get(f)?;
+        let linked = build_linked(linked_fns, linked_count, private_fns, private_count)?;
+        let fd = if linked.is_empty() {
+            f.function_descriptor()
+        } else {
+            f.function_descriptor().with_linked(linked)
+        };
+        let cpd = ComputePipelineDescriptor::new(StageSource::Function(fd));
+        let mut opts = PipelineOptions::default();
+        opts.options = PipelineOption::from_raw(options);
+        let (pso, refl) = dev
+            .new_compute_pipeline_state_with_reflection(&cpd, &opts)
+            .map_err(|e| format!("compute pipeline: {e:?}"))?;
+        if let (Some(r), false) = (refl, reflection.is_null()) {
+            let mut j = String::from("{\"bindings\":");
+            json_bindings(&mut j, r.bindings());
+            j.push('}');
+            unsafe { *reflection = malloc_str(&j) };
+        }
+        Ok(boxed(pso))
+    })
+}
+
+/// `s` in memory from `malloc`, NUL-terminated, for C to free (`xm2v_string_free`).
+fn malloc_str(s: &str) -> *mut c_char {
+    let p = unsafe { libc::malloc(s.len() + 1) }.cast::<u8>();
+    if !p.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len());
+            *p.add(s.len()) = 0;
+        }
+    }
+    p.cast()
+}
+
+/// Frees a string a bridge call returned (`xm2v_*_new_reflected`).
+#[no_mangle]
+pub extern "C" fn xm2v_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        unsafe { libc::free(s.cast()) };
+    }
+}
+
+// Reflection as JSON, in Metal's shape, for the plugin to build its `MTLBinding` objects from.
+// Enumerations are Metal's raw values. A binding:
+//   {"name","type","access","index","used","argument",
+//    "buffer":{"alignment","dataSize","dataType","struct":S?,"pointer":P?}?,
+//    "texture":{"textureType","dataType","depth","arrayLength"}?,
+//    "threadgroup":{"alignment","dataSize"}?, "payload":{"alignment","dataSize"}?}
+// S: {"members":[{"name","offset","dataType","argumentIndex","struct":S?,"array":A?,
+//                 "textureReference":T?,"pointer":P?}]}
+// A: {"elementType","arrayLength","stride","argumentIndexStride",
+//     "struct":S?,"array":A?,"textureReference":T?,"pointer":P?}
+// P: {"elementType","access","alignment","dataSize","elementIsArgumentBuffer","struct":S?,"array":A?}
+// T: {"dataType","textureType","access","depth"}
+
+fn json_str(j: &mut String, s: &str) {
+    j.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => j.push_str("\\\""),
+            '\\' => j.push_str("\\\\"),
+            c if (c as u32) < 0x20 => j.push_str(&format!("\\u{:04x}", c as u32)),
+            c => j.push(c),
+        }
+    }
+    j.push('"');
+}
+
+fn json_key(j: &mut String, k: &str) {
+    if !j.ends_with('{') {
+        j.push(',');
+    }
+    json_str(j, k);
+    j.push(':');
+}
+
+fn json_num(j: &mut String, k: &str, v: u64) {
+    json_key(j, k);
+    j.push_str(&v.to_string());
+}
+
+fn json_bool(j: &mut String, k: &str, v: bool) {
+    json_key(j, k);
+    j.push_str(if v { "true" } else { "false" });
+}
+
+fn json_bindings(j: &mut String, bindings: &[metal2vulkan::reflection::Binding]) {
+    j.push('[');
+    for (n, b) in bindings.iter().enumerate() {
+        if n > 0 {
+            j.push(',');
+        }
+        j.push('{');
+        json_key(j, "name");
+        json_str(j, b.name());
+        json_num(j, "type", u64::from(b.binding_type().as_raw()));
+        json_num(j, "access", u64::from(b.access().as_raw()));
+        json_num(j, "index", u64::from(b.index()));
+        json_bool(j, "used", b.is_used());
+        json_bool(j, "argument", b.is_argument());
+        if let Some(buf) = b.buffer() {
+            json_key(j, "buffer");
+            j.push('{');
+            json_num(j, "alignment", buf.buffer_alignment());
+            json_num(j, "dataSize", buf.buffer_data_size());
+            json_num(j, "dataType", u64::from(buf.buffer_data_type().as_raw()));
+            if let Some(st) = buf.buffer_struct_type() {
+                json_key(j, "struct");
+                json_struct(j, st);
+            }
+            if let Some(pt) = buf.buffer_pointer_type() {
+                json_key(j, "pointer");
+                json_pointer(j, pt);
+            }
+            j.push('}');
+        }
+        if let Some(t) = b.texture() {
+            json_key(j, "texture");
+            j.push('{');
+            json_num(j, "textureType", u64::from(t.texture_type().as_raw()));
+            json_num(j, "dataType", u64::from(t.texture_data_type().as_raw()));
+            json_bool(j, "depth", t.is_depth_texture());
+            json_num(j, "arrayLength", u64::from(t.array_length()));
+            j.push('}');
+        }
+        if let Some(t) = b.threadgroup() {
+            json_key(j, "threadgroup");
+            j.push('{');
+            json_num(j, "alignment", t.threadgroup_memory_alignment());
+            json_num(j, "dataSize", t.threadgroup_memory_data_size());
+            j.push('}');
+        }
+        if let Some(p) = b.object_payload() {
+            json_key(j, "payload");
+            j.push('{');
+            json_num(j, "alignment", p.object_payload_alignment());
+            json_num(j, "dataSize", p.object_payload_data_size());
+            j.push('}');
+        }
+        j.push('}');
+    }
+    j.push(']');
+}
+
+fn json_struct(j: &mut String, st: &metal2vulkan::reflection::StructType) {
+    j.push_str("{\"members\":[");
+    for (n, m) in st.members().iter().enumerate() {
+        if n > 0 {
+            j.push(',');
+        }
+        j.push('{');
+        json_key(j, "name");
+        json_str(j, m.name());
+        json_num(j, "offset", m.offset());
+        json_num(j, "dataType", u64::from(m.data_type().as_raw()));
+        json_num(j, "argumentIndex", u64::from(m.argument_index()));
+        if let Some(s) = m.struct_type() {
+            json_key(j, "struct");
+            json_struct(j, s);
+        }
+        if let Some(a) = m.array_type() {
+            json_key(j, "array");
+            json_array(j, a);
+        }
+        if let Some(t) = m.texture_reference_type() {
+            json_key(j, "textureReference");
+            json_texture_reference(j, t);
+        }
+        if let Some(p) = m.pointer_type() {
+            json_key(j, "pointer");
+            json_pointer(j, p);
+        }
+        j.push('}');
+    }
+    j.push_str("]}");
+}
+
+fn json_array(j: &mut String, a: &metal2vulkan::reflection::ArrayType) {
+    j.push('{');
+    json_num(j, "elementType", u64::from(a.element_type().as_raw()));
+    json_num(j, "arrayLength", u64::from(a.array_length()));
+    json_num(j, "stride", a.stride());
+    json_num(j, "argumentIndexStride", u64::from(a.argument_index_stride()));
+    if let Some(s) = a.element_struct_type() {
+        json_key(j, "struct");
+        json_struct(j, s);
+    }
+    if let Some(e) = a.element_array_type() {
+        json_key(j, "array");
+        json_array(j, e);
+    }
+    if let Some(t) = a.element_texture_reference_type() {
+        json_key(j, "textureReference");
+        json_texture_reference(j, t);
+    }
+    if let Some(p) = a.element_pointer_type() {
+        json_key(j, "pointer");
+        json_pointer(j, p);
+    }
+    j.push('}');
+}
+
+fn json_pointer(j: &mut String, p: &metal2vulkan::reflection::PointerType) {
+    j.push('{');
+    json_num(j, "elementType", u64::from(p.element_type().as_raw()));
+    json_num(j, "access", u64::from(p.access().as_raw()));
+    json_num(j, "alignment", p.alignment());
+    json_num(j, "dataSize", p.data_size());
+    json_bool(j, "elementIsArgumentBuffer", p.element_is_argument_buffer());
+    if let Some(s) = p.element_struct_type() {
+        json_key(j, "struct");
+        json_struct(j, s);
+    }
+    if let Some(a) = p.element_array_type() {
+        json_key(j, "array");
+        json_array(j, a);
+    }
+    j.push('}');
+}
+
+fn json_texture_reference(j: &mut String, t: &metal2vulkan::reflection::TextureReferenceType) {
+    j.push('{');
+    json_num(j, "dataType", u64::from(t.texture_data_type().as_raw()));
+    json_num(j, "textureType", u64::from(t.texture_type().as_raw()));
+    json_num(j, "access", u64::from(t.access().as_raw()));
+    json_bool(j, "depth", t.is_depth_texture());
+    j.push('}');
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_compute_pipeline_release(pso: *mut ComputePipelineState) {
     release(pso);
@@ -1485,6 +1735,107 @@ pub extern "C" fn xm2v_compute_pipeline_static_tg_mem(pso: *const ComputePipelin
     guard(0, || Ok(get(pso)?.static_threadgroup_memory_length() as u64))
 }
 
+/// The runtime's descriptor for the render pipeline `d` describes.
+fn render_descriptor(d: &Xm2vRenderPipelineDesc) -> Result<RenderPipelineDescriptor, String> {
+    let vfn = get(d.vertex_function)?;
+    let vlinked = build_linked(
+        d.vertex_linked_functions,
+        d.vertex_linked_function_count,
+        d.vertex_private_linked_functions,
+        d.vertex_private_linked_function_count,
+    )?;
+    let vfd = if vlinked.is_empty() {
+        vfn.function_descriptor()
+    } else {
+        vfn.function_descriptor().with_linked(vlinked)
+    };
+    let mut rpd = RenderPipelineDescriptor::new(StageSource::Function(vfd));
+    if !d.fragment_function.is_null() {
+        let ffn = get(d.fragment_function)?;
+        let flinked = build_linked(
+            d.fragment_linked_functions,
+            d.fragment_linked_function_count,
+            d.fragment_private_linked_functions,
+            d.fragment_private_linked_function_count,
+        )?;
+        let ffd = if flinked.is_empty() {
+            ffn.function_descriptor()
+        } else {
+            ffn.function_descriptor().with_linked(flinked)
+        };
+        rpd.fragment = Some(StageSource::Function(ffd));
+    }
+    let count = (d.color_attachment_count as usize).min(8);
+    for i in 0..count {
+        let ca = &d.color_attachments[i];
+        if ca.pixel_format == 0 {
+            continue;
+        }
+        let pf: PixelFormat = raw_enum(ca.pixel_format, "PixelFormat")?;
+        let mut cad = ColorAttachmentDescriptor::new(pf);
+        cad.blending_enabled = ca.blending_enabled;
+        if ca.blending_enabled {
+            cad.rgb_blend_operation = raw_enum::<BlendOperation>(ca.rgb_blend_op, "BlendOp")?;
+            cad.alpha_blend_operation = raw_enum::<BlendOperation>(ca.alpha_blend_op, "BlendOp")?;
+            cad.source_rgb_blend_factor = raw_enum::<BlendFactor>(ca.src_rgb_blend, "BlendFactor")?;
+            cad.destination_rgb_blend_factor = raw_enum::<BlendFactor>(ca.dst_rgb_blend, "BlendFactor")?;
+            cad.source_alpha_blend_factor = raw_enum::<BlendFactor>(ca.src_alpha_blend, "BlendFactor")?;
+            cad.destination_alpha_blend_factor = raw_enum::<BlendFactor>(ca.dst_alpha_blend, "BlendFactor")?;
+        }
+        cad.write_mask = raw_enum::<ColorWriteMask>(ca.write_mask, "ColorWriteMask")?;
+        rpd.color_attachments[i] = Some(cad);
+    }
+    if d.depth_attachment_pixel_format != 0 {
+        rpd.depth_format = Some(raw_enum(d.depth_attachment_pixel_format, "DepthFormat")?);
+    }
+    if d.stencil_attachment_pixel_format != 0 {
+        rpd.stencil_format = Some(raw_enum(d.stencil_attachment_pixel_format, "StencilFormat")?);
+    }
+    if d.sample_count > 1 {
+        rpd.raster_sample_count = d.sample_count as u32;
+    }
+    rpd.alpha_to_coverage = d.alpha_to_coverage;
+    rpd.alpha_to_one = d.alpha_to_one;
+    rpd.rasterization_enabled = d.rasterization_enabled;
+    rpd.input_primitive_topology =
+        raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
+    if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
+        || (d.vertex_layout_count > 0 && !d.vertex_layouts.is_null())
+    {
+        let mut vd = VertexDescriptor::new();
+        if d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null() {
+            let attrs = unsafe {
+                std::slice::from_raw_parts(d.vertex_attributes, d.vertex_attribute_count as usize)
+            };
+            for a in attrs {
+                let fmt: VertexFormat = raw_enum(a.format, "VertexFormat")?;
+                vd.attributes.insert(
+                    a.index,
+                    VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
+                );
+            }
+        }
+        if d.vertex_layout_count > 0 && !d.vertex_layouts.is_null() {
+            let layouts = unsafe {
+                std::slice::from_raw_parts(d.vertex_layouts, d.vertex_layout_count as usize)
+            };
+            for l in layouts {
+                let stride = if l.dynamic_stride {
+                    None
+                } else {
+                    Some(l.stride as u32)
+                };
+                let mut ld = VertexBufferLayoutDescriptor::new(stride);
+                ld.step_function = raw_enum::<VertexStepFunction>(l.step_function, "VertexStepFunction")?;
+                ld.step_rate = l.step_rate;
+                vd.layouts.insert(l.index, ld);
+            }
+        }
+        rpd.vertex_descriptor = Some(vd);
+    }
+    Ok(rpd)
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_render_pipeline_new(
     dev: *mut Device,
@@ -1492,106 +1843,43 @@ pub extern "C" fn xm2v_render_pipeline_new(
 ) -> *mut RenderPipelineState {
     guard(std::ptr::null_mut(), || {
         let dev = get(dev)?;
-        let d = get(desc)?;
-        let vfn = get(d.vertex_function)?;
-        let vlinked = build_linked(
-            d.vertex_linked_functions,
-            d.vertex_linked_function_count,
-            d.vertex_private_linked_functions,
-            d.vertex_private_linked_function_count,
-        )?;
-        let vfd = if vlinked.is_empty() {
-            vfn.function_descriptor()
-        } else {
-            vfn.function_descriptor().with_linked(vlinked)
-        };
-        let mut rpd = RenderPipelineDescriptor::new(StageSource::Function(vfd));
-        if !d.fragment_function.is_null() {
-            let ffn = get(d.fragment_function)?;
-            let flinked = build_linked(
-                d.fragment_linked_functions,
-                d.fragment_linked_function_count,
-                d.fragment_private_linked_functions,
-                d.fragment_private_linked_function_count,
-            )?;
-            let ffd = if flinked.is_empty() {
-                ffn.function_descriptor()
-            } else {
-                ffn.function_descriptor().with_linked(flinked)
-            };
-            rpd.fragment = Some(StageSource::Function(ffd));
-        }
-        let count = (d.color_attachment_count as usize).min(8);
-        for i in 0..count {
-            let ca = &d.color_attachments[i];
-            if ca.pixel_format == 0 {
-                continue;
-            }
-            let pf: PixelFormat = raw_enum(ca.pixel_format, "PixelFormat")?;
-            let mut cad = ColorAttachmentDescriptor::new(pf);
-            cad.blending_enabled = ca.blending_enabled;
-            if ca.blending_enabled {
-                cad.rgb_blend_operation = raw_enum::<BlendOperation>(ca.rgb_blend_op, "BlendOp")?;
-                cad.alpha_blend_operation = raw_enum::<BlendOperation>(ca.alpha_blend_op, "BlendOp")?;
-                cad.source_rgb_blend_factor = raw_enum::<BlendFactor>(ca.src_rgb_blend, "BlendFactor")?;
-                cad.destination_rgb_blend_factor = raw_enum::<BlendFactor>(ca.dst_rgb_blend, "BlendFactor")?;
-                cad.source_alpha_blend_factor = raw_enum::<BlendFactor>(ca.src_alpha_blend, "BlendFactor")?;
-                cad.destination_alpha_blend_factor = raw_enum::<BlendFactor>(ca.dst_alpha_blend, "BlendFactor")?;
-            }
-            cad.write_mask = raw_enum::<ColorWriteMask>(ca.write_mask, "ColorWriteMask")?;
-            rpd.color_attachments[i] = Some(cad);
-        }
-        if d.depth_attachment_pixel_format != 0 {
-            rpd.depth_format = Some(raw_enum(d.depth_attachment_pixel_format, "DepthFormat")?);
-        }
-        if d.stencil_attachment_pixel_format != 0 {
-            rpd.stencil_format = Some(raw_enum(d.stencil_attachment_pixel_format, "StencilFormat")?);
-        }
-        if d.sample_count > 1 {
-            rpd.raster_sample_count = d.sample_count as u32;
-        }
-        rpd.alpha_to_coverage = d.alpha_to_coverage;
-        rpd.alpha_to_one = d.alpha_to_one;
-        rpd.rasterization_enabled = d.rasterization_enabled;
-        rpd.input_primitive_topology =
-            raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
-        if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
-            || (d.vertex_layout_count > 0 && !d.vertex_layouts.is_null())
-        {
-            let mut vd = VertexDescriptor::new();
-            if d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null() {
-                let attrs = unsafe {
-                    std::slice::from_raw_parts(d.vertex_attributes, d.vertex_attribute_count as usize)
-                };
-                for a in attrs {
-                    let fmt: VertexFormat = raw_enum(a.format, "VertexFormat")?;
-                    vd.attributes.insert(
-                        a.index,
-                        VertexAttributeDescriptor::new(fmt, a.offset, a.buffer_index),
-                    );
-                }
-            }
-            if d.vertex_layout_count > 0 && !d.vertex_layouts.is_null() {
-                let layouts = unsafe {
-                    std::slice::from_raw_parts(d.vertex_layouts, d.vertex_layout_count as usize)
-                };
-                for l in layouts {
-                    let stride = if l.dynamic_stride {
-                        None
-                    } else {
-                        Some(l.stride as u32)
-                    };
-                    let mut ld = VertexBufferLayoutDescriptor::new(stride);
-                    ld.step_function = raw_enum::<VertexStepFunction>(l.step_function, "VertexStepFunction")?;
-                    ld.step_rate = l.step_rate;
-                    vd.layouts.insert(l.index, ld);
-                }
-            }
-            rpd.vertex_descriptor = Some(vd);
-        }
+        let rpd = render_descriptor(get(desc)?)?;
         let pso = dev
             .new_render_pipeline_state(&rpd, &PipelineOptions::default())
             .map_err(|e| format!("render pipeline: {e:?}"))?;
+        Ok(boxed(pso))
+    })
+}
+
+/// `newRenderPipelineStateWithDescriptor:options:reflection:error:`: the pipeline, and in
+/// `*reflection` (when not null) its reflection as JSON (see `reflection_json`) in memory the
+/// caller frees with `xm2v_string_free`, or null where `options` asks for none.
+#[no_mangle]
+pub extern "C" fn xm2v_render_pipeline_new_reflected(
+    dev: *mut Device,
+    desc: *const Xm2vRenderPipelineDesc,
+    options: u64,
+    reflection: *mut *mut c_char,
+) -> *mut RenderPipelineState {
+    if !reflection.is_null() {
+        unsafe { *reflection = std::ptr::null_mut() };
+    }
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let rpd = render_descriptor(get(desc)?)?;
+        let mut opts = PipelineOptions::default();
+        opts.options = PipelineOption::from_raw(options);
+        let (pso, refl) = dev
+            .new_render_pipeline_state_with_reflection(&rpd, &opts)
+            .map_err(|e| format!("render pipeline: {e:?}"))?;
+        if let (Some(r), false) = (refl, reflection.is_null()) {
+            let mut j = String::from("{\"vertex\":");
+            json_bindings(&mut j, r.vertex_bindings());
+            j.push_str(",\"fragment\":");
+            json_bindings(&mut j, r.fragment_bindings());
+            j.push('}');
+            unsafe { *reflection = malloc_str(&j) };
+        }
         Ok(boxed(pso))
     })
 }

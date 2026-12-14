@@ -1,0 +1,31 @@
+diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
+index ebd79bd..7d61bc6 100644
+--- a/crates/metal2vulkan/src/reflection/derive.rs
++++ b/crates/metal2vulkan/src/reflection/derive.rs
+@@ -479,6 +479,12 @@ impl Cx<'_> {
+             )),
+             None => {
+                 let name = self.type_name(arg, ty)?;
++                // xnulinux: a `void` pointee (SPIRV-Cross pads argument buffers with
++                // `constant void* _m0_pad`) answers `MTLDataTypeNone` instead of refusing the
++                // whole reflection. Unmeasured against Metal.
++                if name == "void" {
++                    return Ok((DataType::None, TypeDetail::Plain));
++                }
+                 let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
+                 Ok((dt, TypeDetail::Plain))
+             }
+@@ -589,8 +595,12 @@ impl Cx<'_> {
+                     ParamRole::Sampler { .. } => (DataType::Sampler, TypeDetail::Plain),
+                     ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) => {
+                         let nested = matches!(ia.role, ParamRole::ArgumentBuffer(_));
+-                        let (size, align) = self.size_align(arg, &ia.ty)?;
+                         let (pointee, detail) = self.pointee(arg, &ia.ty, b.layout, nested)?;
++                        // xnulinux: a `void` pointee states no size; answer 0 (see `pointee`).
++                        let (size, align) = match self.size_align(arg, &ia.ty) {
++                            Err(_) if pointee == DataType::None => (0, 1),
++                            r => r?,
++                        };
+                         let pointer = PointerType::new(
+                             pointee,
+                             binding_access(b.access),
