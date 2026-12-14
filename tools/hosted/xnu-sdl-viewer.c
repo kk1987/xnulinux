@@ -1473,14 +1473,12 @@ static void switch_back_to_linux(struct viewer_input *vi)
 	invoke_kde_shortcut("/component/kwin", sc);
 }
 
-static void trigger_brightness(uint32_t key, int small)
+static void trigger_brightness(uint32_t key)
 {
 	if (key == KEY_BRIGHTNESSDOWN)
-		invoke_kde_shortcut("/component/org_kde_powerdevil",
-				    small ? "Decrease Screen Brightness Small" : "Decrease Screen Brightness");
+		invoke_kde_shortcut("/component/org_kde_powerdevil", "Decrease Screen Brightness");
 	else if (key == KEY_BRIGHTNESSUP)
-		invoke_kde_shortcut("/component/org_kde_powerdevil",
-				    small ? "Increase Screen Brightness Small" : "Increase Screen Brightness");
+		invoke_kde_shortcut("/component/org_kde_powerdevil", "Increase Screen Brightness");
 }
 
 static void on_wl_kbd_keymap(void *data, void *kbd, uint32_t format, int32_t fd, uint32_t size)
@@ -1534,7 +1532,7 @@ static void on_wl_kbd_key(void *data, void *kbd, uint32_t serial, uint32_t time,
 
 	if (key == KEY_BRIGHTNESSDOWN || key == KEY_BRIGHTNESSUP) {
 		if (down) {
-			trigger_brightness(key, w->shift_held != 0);
+			trigger_brightness(key);
 			w->repeat_key = key;
 			uint64_t delay_ms = (w->repeat_delay > 0) ? (uint64_t)w->repeat_delay : 400ULL;
 			w->next_repeat_ns = monotonic_ns() + delay_ms * 1000000ULL;
@@ -1742,7 +1740,7 @@ static void wl_hotkeys_poll(struct wl_hotkeys *w, uint64_t now_ns)
 	if (!w->active)
 		return;
 	if (w->repeat_key && w->focused && w->repeat_rate > 0 && now_ns >= w->next_repeat_ns) {
-		trigger_brightness(w->repeat_key, w->shift_held != 0);
+		trigger_brightness(w->repeat_key);
 		uint64_t step_ns = 1000000000ULL / (uint64_t)(w->repeat_rate > 25 ? 25 : w->repeat_rate);
 		if (step_ns < 50000000ULL)
 			step_ns = 50000000ULL;
@@ -2623,8 +2621,7 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		 * on X11/native SDL2 fall back to invoking KDE shortcuts here. */
 		if (sc == SDL_SCANCODE_BRIGHTNESSDOWN || sc == SDL_SCANCODE_BRIGHTNESSUP) {
 			if (down && !vi->wl_hotkeys_active)
-				trigger_brightness(sc == SDL_SCANCODE_BRIGHTNESSDOWN ? KEY_BRIGHTNESSDOWN : KEY_BRIGHTNESSUP,
-						   (mod & KMOD_SHIFT) != 0);
+				trigger_brightness(sc == SDL_SCANCODE_BRIGHTNESSDOWN ? KEY_BRIGHTNESSDOWN : KEY_BRIGHTNESSUP);
 			return;
 		}
 		if (sc == SDL_SCANCODE_MUTE || sc == SDL_SCANCODE_AUDIOMUTE) {
