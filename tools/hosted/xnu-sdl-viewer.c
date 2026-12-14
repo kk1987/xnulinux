@@ -21,7 +21,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -3275,6 +3278,378 @@ static int env_truthy(const char *name)
 	return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
 }
 
+/*
+ * Screenshots for automated tests: `xnu-sdl-viewer --screenshot FILE.png` asks the running viewer, over the Unix socket
+ * $XNU_VIEWER_SOCK (default $XDG_RUNTIME_DIR/xnu-sdl-viewer.sock), for the frame its window shows and writes it as a
+ * PNG ("-": standard output). No window switching and no second reader of /dev/xnu-fb, so the display path under test
+ * (zero-copy or copied) stays as it is. The frame is the guest's framebuffer at its own resolution, without the pointer.
+ *
+ * Protocol, one request per connection: the client sends "screenshot\n"; the viewer answers "ok WIDTH HEIGHT LENGTH\n"
+ * followed by LENGTH bytes of PNG, or "error REASON\n".
+ */
+struct shot_ctl {
+	int listen_fd;
+	int (*push_event)(union sdl_event *);
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	int want;		/* a client waits for the main thread's copy */
+	int done;		/* 1: pix holds a frame; -1: there was none to give */
+	uint8_t *pix;		/* BGRA rows of stride bytes, owned by the client thread once done */
+	uint32_t w, h, stride;
+};
+
+static void shot_sock_path(char *buf, size_t sz)
+{
+	const char *env = getenv("XNU_VIEWER_SOCK");
+	const char *rdir = getenv("XDG_RUNTIME_DIR");
+	if (env && env[0])
+		snprintf(buf, sz, "%s", env);
+	else if (rdir && rdir[0])
+		snprintf(buf, sz, "%s/xnu-sdl-viewer.sock", rdir);
+	else
+		snprintf(buf, sz, "/tmp/xnu-sdl-viewer-%u.sock", (unsigned)getuid());
+}
+
+static uint32_t png_crc_table[256];
+
+static uint32_t png_crc(uint32_t crc, const uint8_t *p, size_t n)
+{
+	if (!png_crc_table[1])
+		for (uint32_t i = 0; i < 256; i++) {
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++)
+				c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
+			png_crc_table[i] = c;
+		}
+	crc = ~crc;
+	while (n--)
+		crc = png_crc_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
+	return ~crc;
+}
+
+static uint8_t *png_put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+	return p + 4;
+}
+
+/* Deflate through zlib when the host has it (dlopen, like SDL: no build dependency), else stored blocks. */
+static uint8_t *shot_deflate(const uint8_t *raw, size_t n, size_t *out_n)
+{
+	static void *zlib;
+	static unsigned long (*z_bound)(unsigned long);
+	static int (*z_compress2)(uint8_t *, unsigned long *, const uint8_t *, unsigned long, int);
+	if (!zlib && (zlib = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL))) {
+		*(void **)&z_bound = dlsym(zlib, "compressBound");
+		*(void **)&z_compress2 = dlsym(zlib, "compress2");
+	}
+	if (z_bound && z_compress2) {
+		unsigned long cap = z_bound((unsigned long)n);
+		uint8_t *out = malloc(cap);
+		if (out && z_compress2(out, &cap, raw, (unsigned long)n, 1) == 0) {
+			*out_n = cap;
+			return out;
+		}
+		free(out);
+	}
+	size_t blocks = n / 65535 + 1;
+	uint8_t *out = malloc(2 + n + blocks * 5 + 4), *p = out;
+	if (!out)
+		return NULL;
+	*p++ = 0x78;
+	*p++ = 0x01;
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < n; i++) {
+		a = (a + raw[i]) % 65521u;
+		b = (b + a) % 65521u;
+	}
+	size_t off = 0;
+	do {
+		size_t len = n - off > 65535 ? 65535 : n - off;
+		*p++ = off + len == n;
+		*p++ = (uint8_t)len;
+		*p++ = (uint8_t)(len >> 8);
+		*p++ = (uint8_t)~len;
+		*p++ = (uint8_t)(~len >> 8);
+		memcpy(p, raw + off, len);
+		p += len;
+		off += len;
+	} while (off < n);
+	p = png_put32(p, b << 16 | a);
+	*out_n = (size_t)(p - out);
+	return out;
+}
+
+/* BGRA rows to an RGB PNG (the framebuffer's alpha is not meaningful). */
+static uint8_t *shot_png(const uint8_t *pix, uint32_t w, uint32_t h, uint32_t stride, size_t *len)
+{
+	size_t row = (size_t)w * 3 + 1, raw_n = row * h;
+	uint8_t *raw = malloc(raw_n);
+	if (!raw)
+		return NULL;
+	for (uint32_t y = 0; y < h; y++) {
+		const uint8_t *s = pix + (size_t)y * stride;
+		uint8_t *d = raw + row * y;
+		*d++ = 0;	/* filter: none */
+		for (uint32_t x = 0; x < w; x++, s += 4) {
+			*d++ = s[2];
+			*d++ = s[1];
+			*d++ = s[0];
+		}
+	}
+	size_t z_n = 0;
+	uint8_t *z = shot_deflate(raw, raw_n, &z_n);
+	free(raw);
+	if (!z)
+		return NULL;
+	size_t n = 8 + (12 + 13) + (12 + z_n) + 12;
+	uint8_t *png = malloc(n), *p = png;
+	if (png) {
+		static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+		memcpy(p, sig, 8);
+		p += 8;
+		p = png_put32(p, 13);
+		uint8_t *t = p;
+		memcpy(p, "IHDR", 4);
+		p = png_put32(p + 4, w);
+		p = png_put32(p, h);
+		*p++ = 8;	/* bit depth */
+		*p++ = 2;	/* colour type: RGB */
+		*p++ = 0;
+		*p++ = 0;
+		*p++ = 0;
+		p = png_put32(p, png_crc(0, t, (size_t)(p - t)));
+		p = png_put32(p, (uint32_t)z_n);
+		t = p;
+		memcpy(p, "IDAT", 4);
+		memcpy(p + 4, z, z_n);
+		p += 4 + z_n;
+		p = png_put32(p, png_crc(0, t, (size_t)(p - t)));
+		p = png_put32(p, 0);
+		t = p;
+		memcpy(p, "IEND", 4);
+		p += 4;
+		p = png_put32(p, png_crc(0, t, 4));
+		*len = (size_t)(p - png);
+	}
+	free(z);
+	return png;
+}
+
+static int write_all(int fd, const void *buf, size_t n)
+{
+	const uint8_t *p = buf;
+	while (n) {
+		ssize_t w = write(fd, p, n);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			return -1;
+		p += w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
+static void shot_answer(struct shot_ctl *sc, int cfd)
+{
+	char req[64];
+	size_t got = 0;
+	while (got < sizeof(req) - 1) {
+		ssize_t r = read(cfd, req + got, sizeof(req) - 1 - got);
+		if (r <= 0)
+			return;
+		got += (size_t)r;
+		if (memchr(req, '\n', got))
+			break;
+	}
+	req[got] = 0;
+	if (strncmp(req, "screenshot", 10) != 0) {
+		dprintf(cfd, "error unknown request\n");
+		return;
+	}
+	/* The main thread copies the frame it shows (the shadow of its texture) when it next runs; wake it. */
+	pthread_mutex_lock(&sc->lock);
+	sc->want = 1;
+	sc->done = 0;
+	pthread_mutex_unlock(&sc->lock);
+	union sdl_event uev = {0};
+	uev.type = SDL_USEREVENT;
+	if (sc->push_event)
+		sc->push_event(&uev);
+	struct timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += 3;
+	pthread_mutex_lock(&sc->lock);
+	while (!sc->done && !g_stop)
+		if (pthread_cond_timedwait(&sc->cond, &sc->lock, &until) == ETIMEDOUT)
+			break;
+	int done = sc->done;
+	uint8_t *pix = sc->pix;
+	uint32_t w = sc->w, h = sc->h, stride = sc->stride;
+	sc->want = 0;
+	sc->done = 0;
+	sc->pix = NULL;
+	pthread_mutex_unlock(&sc->lock);
+	if (done != 1) {
+		free(pix);
+		dprintf(cfd, "error %s\n", done ? "no frame shown yet" : "the viewer did not answer");
+		return;
+	}
+	size_t len = 0;
+	uint8_t *png = shot_png(pix, w, h, stride, &len);
+	free(pix);
+	if (!png) {
+		dprintf(cfd, "error out of memory\n");
+		return;
+	}
+	char head[64];
+	int hn = snprintf(head, sizeof(head), "ok %u %u %zu\n", w, h, len);
+	if (write_all(cfd, head, (size_t)hn) == 0)
+		write_all(cfd, png, len);
+	free(png);
+}
+
+static void *shot_thread(void *arg)
+{
+	struct shot_ctl *sc = arg;
+	struct pollfd pfd = { .fd = sc->listen_fd, .events = POLLIN };
+	while (!g_stop) {
+		if (poll(&pfd, 1, 250) <= 0)
+			continue;
+		int cfd = accept(sc->listen_fd, NULL, NULL);
+		if (cfd < 0)
+			continue;
+		fcntl(cfd, F_SETFD, FD_CLOEXEC);
+		struct timeval tv = { 5, 0 };
+		setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		shot_answer(sc, cfd);
+		close(cfd);
+	}
+	return NULL;
+}
+
+/* Listen on the screenshot socket; another viewer's stale socket is replaced. Returns 0 if the thread runs. */
+static int shot_start(struct shot_ctl *sc, pthread_t *tid)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	shot_sock_path(sa.sun_path, sizeof(sa.sun_path));
+	sc->listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (sc->listen_fd < 0)
+		return -1;
+	unlink(sa.sun_path);
+	mode_t old = umask(077);
+	int ok = bind(sc->listen_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(sc->listen_fd, 4) == 0;
+	umask(old);
+	if (!ok || pthread_create(tid, NULL, shot_thread, sc) != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: no screenshot socket at %s: %s\n", sa.sun_path, strerror(errno));
+		close(sc->listen_fd);
+		sc->listen_fd = -1;
+		return -1;
+	}
+	return 0;
+}
+
+static void shot_stop(struct shot_ctl *sc, pthread_t tid)
+{
+	char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+	pthread_join(tid, NULL);
+	shot_sock_path(path, sizeof(path));
+	unlink(path);
+	close(sc->listen_fd);
+}
+
+/* Main thread: hand a waiting client a copy of the frame the window shows. */
+static void shot_serve(struct shot_ctl *sc, const uint8_t *shadow, size_t shadow_bytes, uint32_t w, uint32_t h,
+		       uint32_t stride)
+{
+	if (sc->listen_fd < 0)
+		return;
+	pthread_mutex_lock(&sc->lock);
+	if (sc->want && !sc->done) {
+		size_t n = (size_t)stride * h;
+		sc->pix = shadow && shadow_bytes >= n && n ? malloc(n) : NULL;
+		if (sc->pix) {
+			memcpy(sc->pix, shadow, n);
+			sc->w = w;
+			sc->h = h;
+			sc->stride = stride;
+		}
+		sc->done = sc->pix ? 1 : -1;
+		pthread_cond_broadcast(&sc->cond);
+	}
+	pthread_mutex_unlock(&sc->lock);
+}
+
+/* `--screenshot FILE`: the client side. */
+static int shot_request(const char *out_path)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	shot_sock_path(sa.sun_path, sizeof(sa.sun_path));
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: no viewer listening at %s: %s\n", sa.sun_path, strerror(errno));
+		return 1;
+	}
+	struct timeval tv = { 10, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (write_all(fd, "screenshot\n", 11) != 0) {
+		fprintf(stderr, "xnu-sdl-viewer: request failed: %s\n", strerror(errno));
+		return 1;
+	}
+	char head[128];
+	size_t hn = 0;
+	while (hn < sizeof(head) - 1) {
+		ssize_t r = read(fd, head + hn, 1);
+		if (r <= 0)
+			break;
+		if (head[hn++] == '\n')
+			break;
+	}
+	head[hn] = 0;
+	unsigned w = 0, h = 0;
+	size_t len = 0;
+	if (sscanf(head, "ok %u %u %zu", &w, &h, &len) != 3 || !len) {
+		fprintf(stderr, "xnu-sdl-viewer: %s", hn ? head : "no answer\n");
+		return 1;
+	}
+	uint8_t *png = malloc(len);
+	size_t got = 0;
+	while (png && got < len) {
+		ssize_t r = read(fd, png + got, len - got);
+		if (r <= 0)
+			break;
+		got += (size_t)r;
+	}
+	close(fd);
+	if (!png || got != len) {
+		fprintf(stderr, "xnu-sdl-viewer: short screenshot (%zu of %zu bytes)\n", got, len);
+		return 1;
+	}
+	int rc = 0;
+	if (!strcmp(out_path, "-")) {
+		rc = write_all(STDOUT_FILENO, png, len);
+	} else {
+		char tmp[4096];
+		snprintf(tmp, sizeof(tmp), "%s.part", out_path);
+		int ofd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		rc = ofd < 0 || write_all(ofd, png, len) != 0 || close(ofd) != 0 || rename(tmp, out_path) != 0 ? -1 : 0;
+		if (rc)
+			unlink(tmp);
+	}
+	free(png);
+	if (rc) {
+		fprintf(stderr, "xnu-sdl-viewer: cannot write %s: %s\n", out_path, strerror(errno));
+		return 1;
+	}
+	fprintf(stderr, "%ux%u\n", w, h);
+	return 0;
+}
+
 static void usage(const char *argv0)
 {
 	printf("Usage: %s [OPTIONS]\n"
@@ -3294,6 +3669,8 @@ static void usage(const char *argv0)
 	       "  --touchpad PATH    Pass this evdev touchpad through (implies --touchpad-passthrough; default: auto or $XNU_TOUCHPAD)\n"
 	       "  --no-touchpad      Never pass the touchpad through (or $XNU_NO_TOUCHPAD=1)\n"
 	       "  --touchpad-all-gestures Forward 3-finger swipes to macOS too (disables 3-finger KWin desktop switch)\n"
+	       "  --screenshot FILE  Save the frame the running viewer shows as a PNG (\"-\": stdout) and exit; for tests.\n"
+	       "                     The viewer listens on $XNU_VIEWER_SOCK or $XDG_RUNTIME_DIR/xnu-sdl-viewer.sock\n"
 	       "  -h, --help         Show this help\n"
 	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
 	       "      Ctrl+Alt+Q quit, Ctrl+Alt+Up/Down KWin Overview/Grid View, Ctrl+Alt+Left/Right previous/next desktop\n",
@@ -3331,6 +3708,8 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			usage(argv[0]);
 			return 0;
+		} else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
+			return shot_request(argv[i + 1]);
 		} else if (!strcmp(argv[i], "--fullscreen")) {
 			fullscreen = 1;
 		} else if (!strcmp(argv[i], "--swap-alt-cmd")) {
@@ -3636,6 +4015,10 @@ int main(int argc, char **argv)
 	if (is_dev_fb && fb_fd >= 0 && sdl.PushEvent &&
 	    pthread_create(&watcher_tid, NULL, fb_watcher_thread, &watcher_ctx) == 0)
 		watcher_started = 1;
+	struct shot_ctl shot = { .listen_fd = -1, .push_event = sdl.PushEvent, .lock = PTHREAD_MUTEX_INITIALIZER,
+				 .cond = PTHREAD_COND_INITIALIZER };
+	pthread_t shot_tid;
+	int shot_started = shot_start(&shot, &shot_tid) == 0;
 	/* Only enable pure event-driven idle once the guest actually increments fb_info.seq via fki_fb_notify(). */
 	int use_fb_events = (watcher_started && fb_info.seq > 0);
 	uint8_t *shadow = NULL;
@@ -4088,6 +4471,8 @@ int main(int argc, char **argv)
 					zc_active);
 		}
 
+		shot_serve(&shot, shadow, shadow_bytes, (uint32_t)width, (uint32_t)height, (uint32_t)fb_stride);
+
 		now = monotonic_ns();
 		if (use_fb_events && !fb_dirty_event && !force_full) {
 			/* Keys only the Wayland hook sees (SDL3 has no scancode for brightness and mic mute) may raise no SDL
@@ -4130,6 +4515,8 @@ int main(int argc, char **argv)
 	}
 	if (watcher_started)
 		pthread_join(watcher_tid, NULL);
+	if (shot_started)
+		shot_stop(&shot, shot_tid);
 	if (cur_ov.tex)
 		sdl.DestroyTexture(cur_ov.tex);
 	if (guest_cursor && sdl.FreeCursor)
