@@ -367,7 +367,37 @@ void fki_shm_withdraw(void);
 #define FKI_EVENT_NET     (1U << 8)
 #define FKI_EVENT_INPUT   (1U << 9)
 #define FKI_EVENT_DISK    (1U << 10)
+#define FKI_EVENT_POWER   (1U << 11)
 unsigned int fki_events(void);
+
+/* Host power supply / battery snapshot (fki_power.c). Safe from atomic foreign context. */
+#define FKI_POWER_PRESENT     (1U << 0)
+#define FKI_POWER_AC_ONLINE   (1U << 1)
+#define FKI_POWER_CHARGING    (1U << 2)
+#define FKI_POWER_DISCHARGING (1U << 3)
+#define FKI_POWER_FULL        (1U << 4)
+#define FKI_POWER_ADAPTER_PD  (1U << 5)
+
+struct fki_power_info {
+	unsigned int flags;
+	unsigned int capacity_pct;
+	unsigned int current_mah;
+	unsigned int max_mah;
+	unsigned int design_mah;
+	unsigned int voltage_mv;
+	int amperage_ma;
+	int time_remaining_min;
+	unsigned int cycle_count;
+	int temp_deci_c;
+	unsigned int adapter_watts;
+	unsigned int adapter_mv;
+	unsigned int adapter_ma;
+	unsigned int seq;
+	char manufacturer[32];
+	char model[32];
+	char serial[32];
+};
+long fki_power_read(struct fki_power_info *out);
 
 /*
  * Host suspend/resume (s2idle) coordination:
