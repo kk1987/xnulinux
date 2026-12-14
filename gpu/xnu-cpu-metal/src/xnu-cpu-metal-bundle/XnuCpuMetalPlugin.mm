@@ -62,6 +62,9 @@ static NSError *xcmError(NSString *domain, NSInteger code, const char *fallback)
     const char *msg = xm2v_last_error();
     NSString *desc = (msg && msg[0]) ? [NSString stringWithUTF8String:msg]
                                      : [NSString stringWithUTF8String:(fallback ?: "XnuCpuMetal error")];
+    // Every error the device hands back is logged too: a caller such as WindowServer may abort on it, and its
+    // stderr is not kept
+    os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: %{public}@ %ld: %{public}@", domain, (long)code, desc);
     return [NSError errorWithDomain:domain code:code userInfo:@{NSLocalizedDescriptionKey: desc}];
 }
 
@@ -2359,6 +2362,20 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     @synchronized(self) {
         if (!_handlersFired) [_scheduledHandlers addObject:[block copy]];
     }
+}
+// A drawable is shown once the frame drawn into it is in its surface: the handlers run after the command buffer's
+// IOSurface textures are flushed (_flushIOSurfacesOnce before _fireHandlersOnce)
+- (void)presentDrawable:(id<MTLDrawable>)drawable {
+    if (!drawable) return;
+    [self addCompletedHandler:^(id<MTLCommandBuffer>) { [drawable present]; }];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
+    if (!drawable) return;
+    [self addCompletedHandler:^(id<MTLCommandBuffer>) { [drawable presentAtTime:presentationTime]; }];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    if (!drawable) return;
+    [self addCompletedHandler:^(id<MTLCommandBuffer>) { [drawable presentAfterMinimumDuration:duration]; }];
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
     if (!block) return;
