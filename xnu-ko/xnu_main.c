@@ -615,6 +615,9 @@ static inline void acct_add(int c, unsigned long call, u64_t ticks)
 }
 
 _Static_assert(sizeof(struct fki_utcb_regs) == 36 * sizeof(fki_u64), "fki_utcb_regs size");
+_Static_assert(FKI_SENSORS_MAX == LINUX64_SENSORS_MAX && FKI_SENSOR_TEMP == LINUX64_SENSOR_TEMP &&
+	       FKI_SENSOR_VOLTAGE == LINUX64_SENSOR_VOLTAGE && FKI_SENSOR_CURRENT == LINUX64_SENSOR_CURRENT &&
+	       sizeof(((struct fki_sensor *)0)->name) == sizeof(((struct linux64_sensor *)0)->name), "host sensors");
 _Static_assert(__builtin_offsetof(struct linux64_utcb_req, sp) - __builtin_offsetof(struct linux64_utcb_req, x) ==
 	       __builtin_offsetof(struct fki_utcb_regs, sp), "utcb_req sp offset");
 _Static_assert(__builtin_offsetof(struct linux64_utcb_req, pc) - __builtin_offsetof(struct linux64_utcb_req, x) ==
@@ -1317,6 +1320,27 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 				x_memcpy(q->serial, p.serial, sizeof(q->serial));
 			}
 			q->result = r;
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_SENSORS_READ) {	/* host hwmon sensors: q->count of them, q->result 0 or -errno */
+		struct linux64_sensors_info *q = (struct linux64_sensors_info *)a1;
+		if (q) {
+			unsigned int n = 0;
+			long r = 0;
+			while (n < LINUX64_SENSORS_MAX) {
+				struct fki_sensor s;
+				r = fki_sensor_read(n, &s);
+				if (r)
+					break;
+				q->s[n].kind = s.kind;
+				q->s[n].value = s.value;
+				x_memcpy(q->s[n].name, s.name, sizeof(q->s[n].name));
+				q->s[n].name[sizeof(q->s[n].name) - 1] = 0;
+				n++;
+			}
+			q->count = n;
+			q->result = r == -2 ? 0 : r;	/* -ENOENT: past the host's last sensor */
 		}
 		return 0;
 	}
