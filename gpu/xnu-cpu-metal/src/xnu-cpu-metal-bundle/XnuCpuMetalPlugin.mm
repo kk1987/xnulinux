@@ -2831,6 +2831,350 @@ static id xcmDev_newLibraryWithURL(id self, SEL, NSURL *, NSError **) NS_RETURNS
 static id xcmDev_newLibraryWithFile(id self, SEL, NSString *, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newLibraryWithStitched(id self, SEL, MTLStitchedLibraryDescriptor *, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newLibraryWithStitchedArchive(id self, SEL, MTLStitchedLibraryDescriptor *, id, NSError **) NS_RETURNS_RETAINED;
+// ---------------------------------------------------------------------------
+// Pipeline reflection
+//
+// Engines that compile their shaders at run time (3DMark's among them) ask for a
+// pipeline's reflection (MTLPipelineOptionBindingInfo / BufferTypeInfo) and look up
+// each argument's [[buffer(n)]] / [[texture(n)]] index by name. A nil reflection
+// leaves them binding everything at an invalid index, so nothing reaches the shaders.
+// metal2vulkan answers the reflection from the functions' AIR; the bridge hands it
+// over as JSON (shape documented in xnu-m2v-bridge), built into these objects here.
+// They subclass Metal's own classes so isKindOfClass: holds, and one binding object
+// serves both the MTLBinding protocols and the deprecated MTLArgument interface.
+// ---------------------------------------------------------------------------
+
+@class XcmStructType, XcmArrayType, XcmPointerType, XcmTextureReferenceType;
+static XcmStructType *xcmReflStruct(NSDictionary *d);
+static XcmArrayType *xcmReflArray(NSDictionary *d);
+static XcmPointerType *xcmReflPointer(NSDictionary *d);
+static XcmTextureReferenceType *xcmReflTextureRef(NSDictionary *d);
+
+static inline NSUInteger xcmReflU(NSDictionary *d, NSString *k) {
+    id v = d[k];
+    return [v isKindOfClass:[NSNumber class]] ? (NSUInteger)[v unsignedLongLongValue] : 0;
+}
+static inline BOOL xcmReflB(NSDictionary *d, NSString *k) {
+    id v = d[k];
+    return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : NO;
+}
+static inline NSDictionary *xcmReflD(NSDictionary *d, NSString *k) {
+    id v = d[k];
+    return [v isKindOfClass:[NSDictionary class]] ? v : nil;
+}
+
+@interface XcmStructMember : MTLStructMember {
+@public
+    NSString *_xName;
+    NSUInteger _xOffset, _xArgumentIndex;
+    MTLDataType _xDataType;
+    MTLStructType *_xStruct;
+    MTLArrayType *_xArray;
+    MTLTextureReferenceType *_xTexRef;
+    MTLPointerType *_xPointer;
+}
+@end
+@implementation XcmStructMember
+- (NSString *)name { return _xName; }
+- (NSUInteger)offset { return _xOffset; }
+- (MTLDataType)dataType { return _xDataType; }
+- (NSUInteger)argumentIndex { return _xArgumentIndex; }
+- (MTLStructType *)structType { return _xStruct; }
+- (MTLArrayType *)arrayType { return _xArray; }
+- (MTLTextureReferenceType *)textureReferenceType { return _xTexRef; }
+- (MTLPointerType *)pointerType { return _xPointer; }
+@end
+
+@interface XcmStructType : MTLStructType {
+@public
+    NSArray<MTLStructMember *> *_xMembers;
+}
+@end
+@implementation XcmStructType
+- (MTLDataType)dataType { return MTLDataTypeStruct; }
+- (NSArray<MTLStructMember *> *)members { return _xMembers; }
+- (MTLStructMember *)memberByName:(NSString *)name {
+    for (MTLStructMember *m in _xMembers)
+        if ([m.name isEqualToString:name]) return m;
+    return nil;
+}
+@end
+
+@interface XcmArrayType : MTLArrayType {
+@public
+    MTLDataType _xElementType;
+    NSUInteger _xLength, _xStride, _xArgumentIndexStride;
+    MTLStructType *_xStruct;
+    MTLArrayType *_xArray;
+    MTLTextureReferenceType *_xTexRef;
+    MTLPointerType *_xPointer;
+}
+@end
+@implementation XcmArrayType
+- (MTLDataType)dataType { return MTLDataTypeArray; }
+- (MTLDataType)elementType { return _xElementType; }
+- (NSUInteger)arrayLength { return _xLength; }
+- (NSUInteger)stride { return _xStride; }
+- (NSUInteger)argumentIndexStride { return _xArgumentIndexStride; }
+- (MTLStructType *)elementStructType { return _xStruct; }
+- (MTLArrayType *)elementArrayType { return _xArray; }
+- (MTLTextureReferenceType *)elementTextureReferenceType { return _xTexRef; }
+- (MTLPointerType *)elementPointerType { return _xPointer; }
+@end
+
+@interface XcmPointerType : MTLPointerType {
+@public
+    MTLDataType _xElementType;
+    MTLBindingAccess _xAccess;
+    NSUInteger _xAlignment, _xDataSize;
+    BOOL _xArgumentBuffer;
+    MTLStructType *_xStruct;
+    MTLArrayType *_xArray;
+}
+@end
+@implementation XcmPointerType
+- (MTLDataType)dataType { return MTLDataTypePointer; }
+- (MTLDataType)elementType { return _xElementType; }
+- (MTLBindingAccess)access { return _xAccess; }
+- (NSUInteger)alignment { return _xAlignment; }
+- (NSUInteger)dataSize { return _xDataSize; }
+- (BOOL)elementIsArgumentBuffer { return _xArgumentBuffer; }
+- (MTLStructType *)elementStructType { return _xStruct; }
+- (MTLArrayType *)elementArrayType { return _xArray; }
+@end
+
+@interface XcmTextureReferenceType : MTLTextureReferenceType {
+@public
+    MTLDataType _xTexDataType;
+    MTLTextureType _xTexType;
+    MTLBindingAccess _xAccess;
+    BOOL _xDepth;
+}
+@end
+@implementation XcmTextureReferenceType
+- (MTLDataType)dataType { return MTLDataTypeTexture; }
+- (MTLDataType)textureDataType { return _xTexDataType; }
+- (MTLTextureType)textureType { return _xTexType; }
+- (MTLBindingAccess)access { return _xAccess; }
+- (BOOL)isDepthTexture { return _xDepth; }
+@end
+
+// One binding: MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding and
+// MTLObjectPayloadBinding by its type, and MTLArgument for the deprecated arrays.
+@interface XcmBinding : MTLArgument <MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding, MTLObjectPayloadBinding> {
+@public
+    NSString *_xName;
+    MTLBindingType _xType;
+    MTLBindingAccess _xAccess;
+    NSUInteger _xIndex;
+    BOOL _xUsed, _xArgument;
+    NSUInteger _xBufAlignment, _xBufDataSize;
+    MTLDataType _xBufDataType;
+    MTLStructType *_xBufStruct;
+    MTLPointerType *_xBufPointer;
+    MTLTextureType _xTexType;
+    MTLDataType _xTexDataType;
+    BOOL _xTexDepth;
+    NSUInteger _xArrayLength;
+    NSUInteger _xTgAlignment, _xTgDataSize;
+    NSUInteger _xPayloadAlignment, _xPayloadDataSize;
+}
+@end
+@implementation XcmBinding
+- (NSString *)name { return _xName; }
+- (MTLBindingType)type { return _xType; }
+- (MTLBindingAccess)access { return _xAccess; }
+- (NSUInteger)index { return _xIndex; }
+- (BOOL)isUsed { return _xUsed; }
+- (BOOL)isActive { return _xUsed; }
+- (BOOL)isArgument { return _xArgument; }
+- (NSUInteger)bufferAlignment { return _xBufAlignment; }
+- (NSUInteger)bufferDataSize { return _xBufDataSize; }
+- (MTLDataType)bufferDataType { return _xBufDataType; }
+- (MTLStructType *)bufferStructType { return _xBufStruct; }
+- (MTLPointerType *)bufferPointerType { return _xBufPointer; }
+- (MTLTextureType)textureType { return _xTexType; }
+- (MTLDataType)textureDataType { return _xTexDataType; }
+- (BOOL)isDepthTexture { return _xTexDepth; }
+- (NSUInteger)arrayLength { return _xArrayLength; }
+- (NSUInteger)threadgroupMemoryAlignment { return _xTgAlignment; }
+- (NSUInteger)threadgroupMemoryDataSize { return _xTgDataSize; }
+- (NSUInteger)objectPayloadAlignment { return _xPayloadAlignment; }
+- (NSUInteger)objectPayloadDataSize { return _xPayloadDataSize; }
+- (NSString *)description {
+    return [NSString stringWithFormat:@"<XcmBinding %@ type=%lu index=%lu used=%d>", _xName,
+            (unsigned long)_xType, (unsigned long)_xIndex, _xUsed];
+}
+@end
+
+static XcmStructType *xcmReflStruct(NSDictionary *d) {
+    if (!d) return nil;
+    NSMutableArray *members = [NSMutableArray array];
+    id list = d[@"members"];
+    if ([list isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *md in (NSArray *)list) {
+            if (![md isKindOfClass:[NSDictionary class]]) continue;
+            XcmStructMember *m = [XcmStructMember new];
+            m->_xName = [md[@"name"] isKindOfClass:[NSString class]] ? md[@"name"] : @"";
+            m->_xOffset = xcmReflU(md, @"offset");
+            m->_xDataType = (MTLDataType)xcmReflU(md, @"dataType");
+            m->_xArgumentIndex = xcmReflU(md, @"argumentIndex");
+            m->_xStruct = xcmReflStruct(xcmReflD(md, @"struct"));
+            m->_xArray = xcmReflArray(xcmReflD(md, @"array"));
+            m->_xTexRef = xcmReflTextureRef(xcmReflD(md, @"textureReference"));
+            m->_xPointer = xcmReflPointer(xcmReflD(md, @"pointer"));
+            [members addObject:m];
+        }
+    }
+    XcmStructType *s = [XcmStructType new];
+    s->_xMembers = members;
+    return s;
+}
+static XcmArrayType *xcmReflArray(NSDictionary *d) {
+    if (!d) return nil;
+    XcmArrayType *a = [XcmArrayType new];
+    a->_xElementType = (MTLDataType)xcmReflU(d, @"elementType");
+    a->_xLength = xcmReflU(d, @"arrayLength");
+    a->_xStride = xcmReflU(d, @"stride");
+    a->_xArgumentIndexStride = xcmReflU(d, @"argumentIndexStride");
+    a->_xStruct = xcmReflStruct(xcmReflD(d, @"struct"));
+    a->_xArray = xcmReflArray(xcmReflD(d, @"array"));
+    a->_xTexRef = xcmReflTextureRef(xcmReflD(d, @"textureReference"));
+    a->_xPointer = xcmReflPointer(xcmReflD(d, @"pointer"));
+    return a;
+}
+static XcmPointerType *xcmReflPointer(NSDictionary *d) {
+    if (!d) return nil;
+    XcmPointerType *p = [XcmPointerType new];
+    p->_xElementType = (MTLDataType)xcmReflU(d, @"elementType");
+    p->_xAccess = (MTLBindingAccess)xcmReflU(d, @"access");
+    p->_xAlignment = xcmReflU(d, @"alignment");
+    p->_xDataSize = xcmReflU(d, @"dataSize");
+    p->_xArgumentBuffer = xcmReflB(d, @"elementIsArgumentBuffer");
+    p->_xStruct = xcmReflStruct(xcmReflD(d, @"struct"));
+    p->_xArray = xcmReflArray(xcmReflD(d, @"array"));
+    return p;
+}
+static XcmTextureReferenceType *xcmReflTextureRef(NSDictionary *d) {
+    if (!d) return nil;
+    XcmTextureReferenceType *t = [XcmTextureReferenceType new];
+    t->_xTexDataType = (MTLDataType)xcmReflU(d, @"dataType");
+    t->_xTexType = (MTLTextureType)xcmReflU(d, @"textureType");
+    t->_xAccess = (MTLBindingAccess)xcmReflU(d, @"access");
+    t->_xDepth = xcmReflB(d, @"depth");
+    return t;
+}
+static NSArray<id<MTLBinding>> *xcmReflBindings(id list) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (![list isKindOfClass:[NSArray class]]) return out;
+    for (NSDictionary *bd in (NSArray *)list) {
+        if (![bd isKindOfClass:[NSDictionary class]]) continue;
+        XcmBinding *b = [XcmBinding new];
+        b->_xName = [bd[@"name"] isKindOfClass:[NSString class]] ? bd[@"name"] : @"";
+        b->_xType = (MTLBindingType)xcmReflU(bd, @"type");
+        b->_xAccess = (MTLBindingAccess)xcmReflU(bd, @"access");
+        b->_xIndex = xcmReflU(bd, @"index");
+        b->_xUsed = xcmReflB(bd, @"used");
+        b->_xArgument = xcmReflB(bd, @"argument");
+        b->_xArrayLength = 1;
+        if (NSDictionary *buf = xcmReflD(bd, @"buffer")) {
+            b->_xBufAlignment = xcmReflU(buf, @"alignment");
+            b->_xBufDataSize = xcmReflU(buf, @"dataSize");
+            b->_xBufDataType = (MTLDataType)xcmReflU(buf, @"dataType");
+            b->_xBufStruct = xcmReflStruct(xcmReflD(buf, @"struct"));
+            b->_xBufPointer = xcmReflPointer(xcmReflD(buf, @"pointer"));
+        }
+        if (NSDictionary *tex = xcmReflD(bd, @"texture")) {
+            b->_xTexType = (MTLTextureType)xcmReflU(tex, @"textureType");
+            b->_xTexDataType = (MTLDataType)xcmReflU(tex, @"dataType");
+            b->_xTexDepth = xcmReflB(tex, @"depth");
+            b->_xArrayLength = xcmReflU(tex, @"arrayLength");
+        }
+        if (NSDictionary *tg = xcmReflD(bd, @"threadgroup")) {
+            b->_xTgAlignment = xcmReflU(tg, @"alignment");
+            b->_xTgDataSize = xcmReflU(tg, @"dataSize");
+        }
+        if (NSDictionary *pl = xcmReflD(bd, @"payload")) {
+            b->_xPayloadAlignment = xcmReflU(pl, @"alignment");
+            b->_xPayloadDataSize = xcmReflU(pl, @"dataSize");
+        }
+        [out addObject:b];
+    }
+    return out;
+}
+
+@interface XcmRenderPipelineReflection : MTLRenderPipelineReflection {
+@public
+    NSArray<id<MTLBinding>> *_xVertex, *_xFragment;
+}
+@end
+@implementation XcmRenderPipelineReflection
+- (NSArray<id<MTLBinding>> *)vertexBindings { return _xVertex; }
+- (NSArray<id<MTLBinding>> *)fragmentBindings { return _xFragment; }
+- (NSArray<id<MTLBinding>> *)tileBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)objectBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)meshBindings { return @[]; }
+- (NSArray<MTLArgument *> *)vertexArguments { return (NSArray<MTLArgument *> *)_xVertex; }
+- (NSArray<MTLArgument *> *)fragmentArguments { return (NSArray<MTLArgument *> *)_xFragment; }
+- (NSArray<MTLArgument *> *)tileArguments { return @[]; }
+@end
+
+@interface XcmComputePipelineReflection : MTLComputePipelineReflection {
+@public
+    NSArray<id<MTLBinding>> *_xBindings;
+}
+@end
+@implementation XcmComputePipelineReflection
+- (NSArray<id<MTLBinding>> *)bindings { return _xBindings; }
+- (NSArray<MTLArgument *> *)arguments { return (NSArray<MTLArgument *> *)_xBindings; }
+@end
+
+static NSDictionary *xcmReflParse(char *json) {
+    if (!json) return nil;
+    NSData *data = [NSData dataWithBytesNoCopy:json length:strlen(json) freeWhenDone:NO];
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [root isKindOfClass:[NSDictionary class]] ? root : nil;
+}
+
+// The bridge's reflected creations, looked up at run time: an arm64e slice of the
+// plugin may sit beside an older libxnu_m2v that lacks them, and then answers no
+// reflection as before.
+typedef Xm2vRenderPipeline *(*XcmRenderReflectedFn)(Xm2vDevice *, const Xm2vRenderPipelineDesc *, uint64_t, char **);
+typedef Xm2vComputePipeline *(*XcmComputeReflectedFn)(Xm2vDevice *, Xm2vFunction *, Xm2vFunction *const *, uint32_t,
+                                                      Xm2vFunction *const *, uint32_t, uint64_t, char **);
+typedef void (*XcmStringFreeFn)(char *);
+// Metal loads the plugin bundle RTLD_LOCAL, so its libxnu_m2v is not in the global
+// namespace: look the symbols up in the image that holds a bridge call it links.
+static void *xcmBridgeSym(const char *name) {
+    static void *handle = [] {
+        Dl_info info = {};
+        if (!dladdr((const void *)&xm2v_last_error, &info) || !info.dli_fname) return (void *)nullptr;
+        return dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    }();
+    return handle ? dlsym(handle, name) : nullptr;
+}
+static XcmRenderReflectedFn xcmRenderReflectedFn() {
+    static XcmRenderReflectedFn fn = (XcmRenderReflectedFn)xcmBridgeSym("xm2v_render_pipeline_new_reflected");
+    return fn;
+}
+static XcmComputeReflectedFn xcmComputeReflectedFn() {
+    static XcmComputeReflectedFn fn = (XcmComputeReflectedFn)xcmBridgeSym("xm2v_compute_pipeline_new_reflected");
+    return fn;
+}
+static void xcmReflFree(char *s) {
+    static XcmStringFreeFn fn = (XcmStringFreeFn)xcmBridgeSym("xm2v_string_free");
+    if (s && fn) fn(s);
+}
+// Metal answers a reflection for any options word but MTLPipelineOptionNone.
+// Whether the bridge's last failure was metal2vulkan refusing the reflection itself.
+static bool xcmReflectionRefused() {
+    const char *err = xm2v_last_error();
+    return err && strstr(err, "feature: Reflection");
+}
+static inline bool xcmWantsReflection(MTLPipelineOption opts, void *refl) {
+    return refl && opts != MTLPipelineOptionNone;
+}
+
 static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction>, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newComputePSOOpts(id self, SEL, id<MTLFunction>, MTLPipelineOption, MTLComputePipelineReflection **, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLComputePipelineReflection **, NSError **) NS_RETURNS_RETAINED;
@@ -3498,8 +3842,13 @@ static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction> fn, NSError **error
     }
     return [[XcmComputePipeline alloc] initWithHandle:pso device:self];
 }
-static id xcmDev_newComputePSOOpts(id self, SEL, id<MTLFunction> fn, MTLPipelineOption, MTLComputePipelineReflection **refl, NSError **error) {
+static id xcmDev_newComputePSOOpts(id self, SEL, id<MTLFunction> fn, MTLPipelineOption opts, MTLComputePipelineReflection **refl, NSError **error) {
     if (refl) *refl = nil;
+    if (xcmWantsReflection(opts, refl) && xcmComputeReflectedFn()) {
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        return xcmDev_newComputePSODesc(self, nullptr, desc, opts, refl, error);
+    }
     return xcmDev_newComputePSO(self, nullptr, fn, error);
 }
 static void xcmCollectLinkedFunctions(MTLLinkedFunctions *linked,
@@ -3518,7 +3867,6 @@ static void xcmCollectLinkedFunctions(MTLLinkedFunctions *linked,
 }
 
 static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, MTLComputePipelineReflection **refl, NSError **error) {
-    (void)opts;
     if (refl) *refl = nil;
     if (!gXm2vDevice || !desc || ![desc.computeFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.computeFunction)->_handle) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "Invalid compute pipeline descriptor");
@@ -3526,7 +3874,19 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
     }
     std::vector<Xm2vFunction *> pubLinked, privLinked;
     xcmCollectLinkedFunctions(desc.linkedFunctions, pubLinked, privLinked);
-    Xm2vComputePipeline *pso = (pubLinked.empty() && privLinked.empty())
+    char *reflJson = nullptr;
+    Xm2vComputePipeline *pso = nullptr;
+    bool makePlain = true;
+    if (xcmWantsReflection(opts, refl) && xcmComputeReflectedFn()) {
+        pso = xcmComputeReflectedFn()(
+            gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle,
+            pubLinked.empty() ? nullptr : pubLinked.data(), (uint32_t)pubLinked.size(),
+            privLinked.empty() ? nullptr : privLinked.data(), (uint32_t)privLinked.size(),
+            (uint64_t)opts, &reflJson);
+        // Only a refused reflection retries without one; a real failure is reported below.
+        makePlain = !pso && xcmReflectionRefused();
+    }
+    if (makePlain) pso = (pubLinked.empty() && privLinked.empty())
         ? xm2v_compute_pipeline_new(gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle)
         : xm2v_compute_pipeline_new_with_linked(
               gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle,
@@ -3549,6 +3909,15 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "Compute PSO failed");
         return nil;
     }
+    if (NSDictionary *r = xcmReflParse(reflJson)) {
+        XcmComputePipelineReflection *x = [XcmComputePipelineReflection new];
+        x->_xBindings = xcmReflBindings(r[@"bindings"]);
+        if (xcmTraceOn())
+            fprintf(stderr, "XCM newComputePSODesc reflection(%s): %s\n",
+                    desc.computeFunction.name.UTF8String ?: "?", reflJson);
+        if (refl) *refl = x;
+    }
+    xcmReflFree(reflJson);
     return [[XcmComputePipeline alloc] initWithHandle:pso device:self];
 }
 static void xcmDev_newComputePSOAsync(id self, SEL, id<MTLFunction> fn, void (^handler)(id<MTLComputePipelineState>, NSError *)) {
@@ -3571,16 +3940,35 @@ static void xcmDev_newComputePSODescAsync(id self, SEL, MTLComputePipelineDescri
 static void xcmDev_newComputePSODescOptsAsync(id self, SEL, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts,
                                               void (^handler)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *)) {
     NSError *err = nil;
-    id pso = xcmDev_newComputePSODesc(self, nullptr, desc, opts, nullptr, &err);
-    if (handler) handler(pso, nil, err);
+    MTLComputePipelineReflection *refl = nil;
+    id pso = xcmDev_newComputePSODesc(self, nullptr, desc, opts, &refl, &err);
+    if (handler) handler(pso, refl, err);
 }
-static void xcmDev_newComputePSOOptsAsync(id self, SEL, id<MTLFunction> fn, MTLPipelineOption,
+static void xcmDev_newComputePSOOptsAsync(id self, SEL, id<MTLFunction> fn, MTLPipelineOption opts,
                                           void (^handler)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *)) {
     NSError *err = nil;
-    id pso = xcmDev_newComputePSO(self, nullptr, fn, &err);
-    if (handler) handler(pso, nil, err);
+    MTLComputePipelineReflection *refl = nil;
+    id pso = xcmDev_newComputePSOOpts(self, nullptr, fn, opts, &refl, &err);
+    if (handler) handler(pso, refl, err);
 }
-static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, NSError **error) {
+static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                          MTLRenderPipelineReflection **refl, NSError **error) NS_RETURNS_RETAINED;
+static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                          MTLRenderPipelineReflection **refl, NSError **error) {
+    if (refl) *refl = nil;
+    const bool wantRefl = xcmWantsReflection(opts, refl) && xcmRenderReflectedFn();
+    char *reflJson = nullptr;
+    auto makePSO = [&](const Xm2vRenderPipelineDesc *d) -> Xm2vRenderPipeline * {
+        if (!wantRefl) return xm2v_render_pipeline_new(gXm2vDevice, d);
+        xcmReflFree(reflJson);
+        reflJson = nullptr;
+        Xm2vRenderPipeline *made = xcmRenderReflectedFn()(gXm2vDevice, d, (uint64_t)opts, &reflJson);
+        // A reflection metal2vulkan cannot answer must not cost the pipeline: make it
+        // without one, as before reflection was answered at all.
+        if (!made && xcmReflectionRefused())
+            made = xm2v_render_pipeline_new(gXm2vDevice, d);
+        return made;
+    };
     if (!gXm2vDevice || !desc || ![desc.vertexFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.vertexFunction)->_handle) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "Invalid render pipeline descriptor");
         return nil;
@@ -3651,7 +4039,7 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     rd.vertex_attribute_count = (uint32_t)vattrs.size();
     rd.vertex_layouts = vlayouts.empty() ? nullptr : vlayouts.data();
     rd.vertex_layout_count = (uint32_t)vlayouts.size();
-    Xm2vRenderPipeline *pso = xm2v_render_pipeline_new(gXm2vDevice, &rd);
+    Xm2vRenderPipeline *pso = makePSO(&rd);
     if (!pso) {
         // Retry once with unspecified declared function constants defaulted to zero
         // (QuartzCore/RenderBox omit default-false constants that gate stage_in attributes / color inputs).
@@ -3675,7 +4063,7 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
             Xm2vRenderPipelineDesc rd2 = rd;
             if (zv) rd2.vertex_function = zv;
             if (zf) rd2.fragment_function = zf;
-            pso = xm2v_render_pipeline_new(gXm2vDevice, &rd2);
+            pso = makePSO(&rd2);
             if (xcmTraceOn()) {
                 fprintf(stderr, "XCM newRenderPSO zeroRest retry(v=%s,f=%s) -> %p err=%s\n",
                         desc.vertexFunction.name.UTF8String ?: "?",
@@ -3714,7 +4102,7 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
                 rd.vertex_attribute_count = (uint32_t)vattrs.size();
                 rd.vertex_layouts = vlayouts.data();
                 rd.vertex_layout_count = (uint32_t)vlayouts.size();
-                pso = xm2v_render_pipeline_new(gXm2vDevice, &rd);
+                pso = makePSO(&rd);
                 if (xcmTraceOn()) fprintf(stderr, "XCM newRenderPSO missing-vattr(%u) retry -> %p err=%s\n", missingIdx, (void *)pso, pso ? "ok" : xm2v_last_error());
                 continue;
             }
@@ -3725,7 +4113,7 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
                 uint64_t fallbackFmt = rd.color_attachments[0].pixel_format ? rd.color_attachments[0].pixel_format : (uint64_t)MTLPixelFormatRGBA16Float;
                 rd.color_attachments[missingIdx].pixel_format = fallbackFmt;
                 rd.color_attachments[missingIdx].write_mask = (uint64_t)MTLColorWriteMaskAll;
-                pso = xm2v_render_pipeline_new(gXm2vDevice, &rd);
+                pso = makePSO(&rd);
                 if (xcmTraceOn()) fprintf(stderr, "XCM newRenderPSO missing-color(%u) retry -> %p err=%s\n", missingIdx, (void *)pso, pso ? "ok" : xm2v_last_error());
                 continue;
             }
@@ -3787,22 +4175,35 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
         rp->_blendEnabled = rd.color_attachments[0].blending_enabled ? YES : NO;
         rp->_writeMask = rd.color_attachments[0].write_mask;
     }
+    if (NSDictionary *r = xcmReflParse(reflJson)) {
+        XcmRenderPipelineReflection *x = [XcmRenderPipelineReflection new];
+        x->_xVertex = xcmReflBindings(r[@"vertex"]);
+        x->_xFragment = xcmReflBindings(r[@"fragment"]);
+        if (xcmTraceOn())
+            fprintf(stderr, "XCM newRenderPSO reflection(v=%s,f=%s): %s\n",
+                    desc.vertexFunction.name.UTF8String ?: "?", desc.fragmentFunction.name.UTF8String ?: "-", reflJson);
+        if (rp && refl) *refl = x;
+    }
+    xcmReflFree(reflJson);
     return rp;
 }
-static id xcmDev_newRenderPSOOpts(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption, MTLRenderPipelineReflection **refl, NSError **error) {
-    if (refl) *refl = nil;
-    return xcmDev_newRenderPSO(self, nullptr, desc, error);
+static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, NSError **error) {
+    return xcmNewRenderPSO(self, desc, MTLPipelineOptionNone, nullptr, error);
+}
+static id xcmDev_newRenderPSOOpts(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts, MTLRenderPipelineReflection **refl, NSError **error) {
+    return xcmNewRenderPSO(self, desc, opts, refl, error);
 }
 static void xcmDev_newRenderPSOAsync(id self, SEL, MTLRenderPipelineDescriptor *desc, void (^handler)(id<MTLRenderPipelineState>, NSError *)) {
     NSError *err = nil;
     id pso = xcmDev_newRenderPSO(self, nullptr, desc, &err);
     if (handler) handler(pso, err);
 }
-static void xcmDev_newRenderPSOOptsAsync(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption,
+static void xcmDev_newRenderPSOOptsAsync(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts,
                                          void (^handler)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *)) {
     NSError *err = nil;
-    id pso = xcmDev_newRenderPSO(self, nullptr, desc, &err);
-    if (handler) handler(pso, nil, err);
+    MTLRenderPipelineReflection *refl = nil;
+    id pso = xcmNewRenderPSO(self, desc, opts, &refl, &err);
+    if (handler) handler(pso, refl, err);
 }
 static id xcmDev_newSampler(id self, SEL, MTLSamplerDescriptor *desc) {
     if (!gXm2vDevice || !desc) return nil;
