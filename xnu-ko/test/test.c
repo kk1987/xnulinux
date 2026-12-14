@@ -1400,6 +1400,24 @@ static int events_after(void)
 	return bad;
 }
 static int c_events(void) { small(); in_run = events_in_run; return insmod(0, events_after); }
+static void dev_events_in_run(void)
+{
+	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
+	int bad = 0;
+
+	/* Before a guest driver calls in, its device events are dropped, so early boot never sets ipi_pending[0]. */
+	host_events = FKI_EVENT_NET | FKI_EVENT_INPUT | FKI_EVENT_DISK;
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK(!*events && !pending[0], "device events before their drivers: events %#x, pending %u", *events, pending[0]);
+	CK(!host_events, "... and they were taken and dropped in the host");
+	xnu_hook(LINUX64_CALL_INPUT_READ, 0, 0);	/* the input driver calls in: its events are armed, the others not */
+	host_events = FKI_EVENT_NET | FKI_EVENT_INPUT | FKI_EVENT_DISK;
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK(*events == LINUX64_EVENT_INPUT && pending[0] == 1, "after the input driver called in: events %#x, pending %u", *events, pending[0]);
+	*events = 0; pending[0] = 0;
+	run_bad = bad;
+}
+static int c_dev_events(void) { small(); in_run = dev_events_in_run; return insmod(0, 0) || run_bad; }
 static int c_no_events(void)
 {
 	small();
@@ -1935,6 +1953,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
+	{ "device events (NET, INPUT, DISK) stay dropped until their driver calls in", c_dev_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
