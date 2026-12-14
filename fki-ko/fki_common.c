@@ -1184,6 +1184,7 @@ static int __init fki_init(void)
 	err = fki_fb_init();
 	if (err)
 		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
+	fki_power_init();
 	err = misc_register(&fki_input_dev);
 	if (err) {
 		fki_input_dev.this_device = NULL;
@@ -1215,6 +1216,7 @@ static void __exit fki_exit(void)
 		misc_deregister(&fki_input_dev);
 		fki_input_dev.this_device = NULL;
 	}
+	fki_power_exit();
 	fki_fb_exit();
 	fki_hostcall_exit();
 	fki_shm_exit();
