@@ -33,7 +33,7 @@ constexpr uint32_t kPowerTypeCurrent = 1, kPowerTypeVoltage = 2;	// what a Mac's
 struct HostSensor {
   uint32_t kind;
   int32_t value;
-  char name[40];
+  char name[48];
 };
 
 struct HostSensors {
@@ -42,7 +42,7 @@ struct HostSensors {
   HostSensor s[kSensorsMax];
   int64_t result;
 };
-static_assert(sizeof(HostSensors) == 8 + kSensorsMax * 48 + 8, "struct linux64_sensors_info");
+static_assert(sizeof(HostSensors) == 8 + kSensorsMax * 56 + 8, "struct linux64_sensors_info");
 
 IOFixed milliToFixed(int32_t v) { return static_cast<IOFixed>(static_cast<int64_t>(v) * 65536 / 1000); }
 

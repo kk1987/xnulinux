@@ -5,7 +5,9 @@
  *
  * hwmon has no in-kernel reader API, so its sysfs attributes are read as files: the sensors are found once at module
  * load (hwmonN/{name, tempM_input, inM_input, currM_input} and their _label), and a kworker reads their values into a
- * cache under a spinlock. fki_sensor_read() serves that cache from XNU's atomic upcall context and schedules a refresh
+ * cache under a spinlock. The _input files stay open from the load: a kernel thread resolves paths from the root it
+ * started with, the initramfs's after switch_root, where /sys is an empty directory. A sysfs file read again from
+ * offset 0 shows its attribute anew. fki_sensor_read() serves that cache from XNU's atomic upcall context and schedules a refresh
  * when it is older than a second, so the host reads its sensors only while the guest asks for them.
  */
 #include "fki.h"
@@ -23,7 +25,7 @@
 #define FKI_HWMON_CHANNELS 16	/* channels of one kind per device */
 
 struct fki_sensor_src {
-	char path[64];		/* the _input attribute */
+	struct file *input;	/* the _input attribute, opened at load */
 	unsigned int kind;
 };
 
@@ -33,17 +35,12 @@ static DEFINE_SPINLOCK(fki_sensor_lock);
 static struct fki_sensor fki_sensor_cache[FKI_SENSORS_MAX];
 static unsigned long fki_sensor_jiffies;
 
-/* path's contents without the trailing newline: its length, or a negative errno */
-static long fki_sysfs_read(const char *path, char *buf, size_t size)
+/* f's contents from offset 0 without the trailing newline: its length, or a negative errno */
+static long fki_sysfs_read_file(struct file *f, char *buf, size_t size)
 {
-	struct file *f = filp_open(path, O_RDONLY, 0);
 	loff_t pos = 0;
-	ssize_t n;
+	ssize_t n = kernel_read(f, buf, size - 1, &pos);
 
-	if (IS_ERR(f))
-		return PTR_ERR(f);
-	n = kernel_read(f, buf, size - 1, &pos);
-	filp_close(f, NULL);
 	if (n < 0)
 		return n;
 	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' '))
@@ -52,10 +49,22 @@ static long fki_sysfs_read(const char *path, char *buf, size_t size)
 	return n;
 }
 
-static long fki_sysfs_int(const char *path, int *out)
+static long fki_sysfs_read(const char *path, char *buf, size_t size)
+{
+	struct file *f = filp_open(path, O_RDONLY, 0);
+	long n;
+
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	n = fki_sysfs_read_file(f, buf, size);
+	filp_close(f, NULL);
+	return n;
+}
+
+static long fki_sysfs_int(struct file *f, int *out)
 {
 	char buf[24];
-	long n = fki_sysfs_read(path, buf, sizeof(buf));
+	long n = fki_sysfs_read_file(f, buf, sizeof(buf));
 
 	if (n < 0)
 		return n;
@@ -69,7 +78,7 @@ static void fki_sensors_find(void)
 		{ "in", 0, FKI_SENSOR_VOLTAGE },
 		{ "curr", 1, FKI_SENSOR_CURRENT },
 	};
-	char path[64], dev[24], label[24];
+	char path[64], dev[32], label[24];
 	unsigned int h, k, c;
 	int v;
 
@@ -82,14 +91,23 @@ static void fki_sensors_find(void)
 				struct fki_sensor_src *s = &fki_sensor_srcs[fki_sensor_count];
 				struct fki_sensor *e = &fki_sensor_cache[fki_sensor_count];
 
-				snprintf(s->path, sizeof(s->path), "/sys/class/hwmon/hwmon%u/%s%u_input", h, kinds[k].prefix, c);
-				if (fki_sysfs_int(s->path, &v) < 0)
+				struct file *f;
+
+				snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/%s%u_input", h, kinds[k].prefix, c);
+				f = filp_open(path, O_RDONLY, 0);
+				if (IS_ERR(f))
 					continue;
+				if (fki_sysfs_int(f, &v) < 0) {
+					filp_close(f, NULL);
+					continue;
+				}
 				if (fki_sensor_count == FKI_SENSORS_MAX) {
 					pr_warn("fki: more than %d host sensors: hwmon%u/%s%u and later ones left out\n",
 						FKI_SENSORS_MAX, h, kinds[k].prefix, c);
+					filp_close(f, NULL);
 					return;
 				}
+				s->input = f;
 				snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%u/%s%u_label", h, kinds[k].prefix, c);
 				if (fki_sysfs_read(path, label, sizeof(label)) <= 0)
 					snprintf(label, sizeof(label), "%s%u", kinds[k].prefix, c);
@@ -110,7 +128,7 @@ static void fki_sensors_work_fn(struct work_struct *work)
 
 	(void)work;
 	for (i = 0; i < fki_sensor_count; i++)
-		if (fki_sysfs_int(fki_sensor_srcs[i].path, &values[i]) < 0)
+		if (fki_sysfs_int(fki_sensor_srcs[i].input, &values[i]) < 0)
 			values[i] = INT_MIN;	/* gone (the device was unbound): the guest reports no reading */
 	spin_lock_irqsave(&fki_sensor_lock, flags);
 	for (i = 0; i < fki_sensor_count; i++)
@@ -157,5 +175,10 @@ int fki_sensors_init(void)
 
 void fki_sensors_exit(void)
 {
+	unsigned int i;
+
 	cancel_work_sync(&fki_sensors_work);
+	for (i = 0; i < fki_sensor_count; i++)
+		filp_close(fki_sensor_srcs[i].input, NULL);
+	fki_sensor_count = 0;
 }

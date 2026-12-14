@@ -411,7 +411,7 @@ long fki_power_read(struct fki_power_info *out);
 struct fki_sensor {
 	unsigned int kind;
 	int value;
-	char name[40];		/* "<hwmon device> <label>", e.g. "nvme Composite" */
+	char name[48];		/* "<hwmon device> <label>", e.g. "nvme Composite" */
 };
 long fki_sensor_read(unsigned int index, struct fki_sensor *out);
 

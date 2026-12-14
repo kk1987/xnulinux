@@ -322,7 +322,7 @@ struct linux64_power_info {
 struct linux64_sensor {
 	__UINT32_TYPE__ kind;
 	__INT32_TYPE__ value;
-	char name[40];
+	char name[48];
 };
 
 struct linux64_sensors_info {
