@@ -567,13 +567,29 @@ static int firmware_chord(const struct viewer_input *vi, uint32_t ts_ms)
 
 #define TP_MAX_SLOTS 10
 
+#ifndef MT_TOOL_PALM
+#define MT_TOOL_PALM 2
+#endif
+
 enum tp_gesture_state { TP_PASS = 0, TP_3F_PEND = 1, TP_3F_CONSUMED = 2 };
+
+enum tp_palm_state {
+	TP_PALM_NONE = 0,	/* normal finger */
+	TP_PALM_HW   = 1,	/* hardware ABS_MT_TOOL_TYPE == MT_TOOL_PALM (sticky until lift) */
+	TP_PALM_DWT  = 2,	/* landed during Disable-While-Typing window */
+	TP_PALM_EDGE = 3,	/* landed in left/right edge palm exclusion zone */
+};
 
 struct tp_slot {
 	int32_t tracking_id;
 	int32_t x, y;
+	int32_t start_x, start_y;
 	int32_t major, minor, pressure;
+	int32_t tool_type;	/* Linux kernel stored ABS_MT_TOOL_TYPE (persists across touches in same slot) */
 	int active;
+	int newly_down;
+	uint64_t down_ns;	/* monotonic_ns() of the frame the contact landed in */
+	enum tp_palm_state palm;
 };
 
 /*
@@ -631,6 +647,10 @@ struct tp_ctx {
 	volatile sig_atomic_t suspended;
 	int debug;		/* XNU_TOUCHPAD_DEBUG=1: log grabs, finger-count changes and what the guest is sent */
 	int peer_resync;	/* XNU_TOUCHPAD_PEER_RESYNC=0 turns the peer resync kick off (A/B testing) */
+	int palm_enabled;	/* XNU_TOUCHPAD_PALM=0 disables 3-layer palm rejection (default 1) */
+	uint64_t dwt_ns;	/* XNU_TOUCHPAD_DWT_MS: Disable-While-Typing window in ns (default 300 ms; 0 = off) */
+	int edge_pct;		/* XNU_TOUCHPAD_EDGE_PCT: left/right edge exclusion width % (default 8; 0 = off) */
+	uint64_t last_typing_ns;/* monotonic_ns() of last non-shortcut typing keydown (atomic cross-thread) */
 	volatile sig_atomic_t stop;
 	int (*push_event)(union sdl_event *);
 };
@@ -1764,15 +1784,147 @@ static void tp_set_want_grab(struct tp_ctx *tp, int want)
 	}
 }
 
+static int sdl_scancode_is_typing(uint32_t sc)
+{
+	return (sc >= 4u && sc <= 39u) || sc == 40u ||
+	       (sc >= 42u && sc <= 56u) || sc == 100u;
+}
+
+static inline int tp_slot_visible(const struct tp_slot *s)
+{
+	return s->active && s->palm == TP_PALM_NONE;
+}
+
+static const char *tp_palm_name(enum tp_palm_state p)
+{
+	switch (p) {
+	case TP_PALM_HW:   return "hw";
+	case TP_PALM_DWT:  return "dwt";
+	case TP_PALM_EDGE: return "edge";
+	default:           return "none";
+	}
+}
+
+/*
+ * 3-layer palm rejection (mirrors libinput's PTP touchpad heuristics since EVIOCGRAB bypasses libinput):
+ *  1. Hardware MT_TOOL_PALM (ABS_MT_TOOL_TYPE == 2): sticky until contact lifts.
+ *  2. Disable-While-Typing (DWT): new contacts landing within dwt_ns of a typing key (excluding modifiers
+ *     and Cmd/Ctrl/Alt shortcuts) are suppressed until lift or an intentional post-DWT center drag.
+ *  3. Edge exclusion zones: new contacts landing in the left/right edge_pct% strips are suppressed until they
+ *     drag clearly into the center interior (with hysteresis, outside DWT).
+ * A physical click with no visible contact releases the most recently landed DWT/edge contact, the finger that
+ * most likely clicked. Only that one: with a visible finger, or a second suppressed contact, also released, the
+ * click would reach macOS with two fingers down and become a secondary click.
+ */
+static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS],
+				 int button, uint64_t now_ns)
+{
+	if (!tp->palm_enabled) {
+		for (int i = 0; i < TP_MAX_SLOTS; i++) {
+			slots[i].palm = TP_PALM_NONE;
+			slots[i].newly_down = 0;
+		}
+		return;
+	}
+
+	uint64_t last_typing = __atomic_load_n(&tp->last_typing_ns, __ATOMIC_ACQUIRE);
+	int in_dwt = (tp->dwt_ns > 0 && last_typing > 0 && now_ns >= last_typing &&
+		      (now_ns - last_typing) < tp->dwt_ns);
+	int32_t edge_w = (tp->edge_pct > 0 && tp->edge_pct < 45)
+			     ? (XNU_MT2_MAX_X * tp->edge_pct) / 100 : 0;
+	int32_t edge_exit = edge_w + edge_w / 2;
+	const int32_t dwt_move_thresh = (XNU_MT2_MAX_X * 10) / 121; /* ~10 mm on 121 mm pad */
+
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		struct tp_slot *s = &slots[i];
+		if (!s->active) {
+			s->palm = TP_PALM_NONE;
+			s->newly_down = 0;
+			continue;
+		}
+		if (s->newly_down) {
+			s->start_x = s->x;
+			s->start_y = s->y;
+			s->down_ns = now_ns;
+			s->newly_down = 0;
+			if (s->tool_type == MT_TOOL_PALM) {
+				s->palm = TP_PALM_HW;
+			} else if (in_dwt) {
+				s->palm = TP_PALM_DWT;
+			} else if (edge_w > 0 &&
+				   (s->x < edge_w || s->x > (XNU_MT2_MAX_X - edge_w))) {
+				s->palm = TP_PALM_EDGE;
+			} else {
+				s->palm = TP_PALM_NONE;
+			}
+			if (s->palm != TP_PALM_NONE && tp->debug)
+				fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d rejected (%s, x=%d y=%d)\n",
+					i, tp_palm_name(s->palm), s->x, s->y);
+			continue;
+		}
+
+		if (s->tool_type == MT_TOOL_PALM) {
+			if (s->palm != TP_PALM_HW && tp->debug)
+				fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d escalated to hw (x=%d y=%d)\n",
+					i, s->x, s->y);
+			s->palm = TP_PALM_HW;
+			continue;
+		}
+		if (s->palm == TP_PALM_HW)
+			continue;
+
+		if (s->palm == TP_PALM_EDGE) {
+			int in_center = (s->x >= edge_exit && s->x <= (XNU_MT2_MAX_X - edge_exit));
+			if (in_center && !in_dwt) {
+				if (tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d edge released (x=%d)\n",
+						i, s->x);
+				s->palm = TP_PALM_NONE;
+			}
+		} else if (s->palm == TP_PALM_DWT) {
+			int in_center = (edge_w == 0) || (s->x >= edge_w && s->x <= (XNU_MT2_MAX_X - edge_w));
+			int32_t dx = s->x - s->start_x;
+			int32_t dy = s->y - s->start_y;
+			if (dx < 0) dx = -dx;
+			if (dy < 0) dy = -dy;
+			if (!in_dwt && in_center && (dx >= dwt_move_thresh || dy >= dwt_move_thresh)) {
+				if (tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d dwt released (dx=%d dy=%d)\n",
+						i, dx, dy);
+				s->palm = TP_PALM_NONE;
+			}
+		}
+	}
+	if (!button)
+		return;
+	int clicker = -1;
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		if (tp_slot_visible(&slots[i]))
+			return;
+		if (slots[i].active && (slots[i].palm == TP_PALM_DWT || slots[i].palm == TP_PALM_EDGE) &&
+		    (clicker < 0 || slots[i].down_ns >= slots[clicker].down_ns))
+			clicker = i;
+	}
+	if (clicker >= 0) {
+		if (tp->debug)
+			fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d released by the click (%s)\n",
+				clicker, tp_palm_name(slots[clicker].palm));
+		slots[clicker].palm = TP_PALM_NONE;
+	}
+}
+
 static void tp_log_state(const char *what, const struct tp_slot slots[TP_MAX_SLOTS], int button,
 			 const int guest_active[TP_MAX_SLOTS], int guest_button, int extra)
 {
 	char buf[512];
 	int o = snprintf(buf, sizeof(buf), "xnu-sdl-viewer: tp %s (%d): touchpad", what, extra);
-	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 40; i++)
-		if (slots[i].active)
+	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 48; i++)
+		if (slots[i].active) {
 			o += snprintf(buf + o, sizeof(buf) - (size_t)o, " %d:%d@%d,%d", i, slots[i].tracking_id,
 				      slots[i].x, slots[i].y);
+			if (slots[i].palm != TP_PALM_NONE)
+				o += snprintf(buf + o, sizeof(buf) - (size_t)o, "[P:%s]", tp_palm_name(slots[i].palm));
+		}
 	o += snprintf(buf + o, sizeof(buf) - (size_t)o, " btn %d; guest", button);
 	for (int i = 0; i < TP_MAX_SLOTS && o < (int)sizeof(buf) - 12; i++)
 		if (guest_active[i])
@@ -1788,7 +1940,7 @@ static void tp_emit_guest_sync(struct tp_ctx *tp, const struct tp_slot slots[TP_
 	size_t n = 0;
 
 	for (int i = 0; i < TP_MAX_SLOTS; i++) {
-		if (slots[i].active) {
+		if (tp_slot_visible(&slots[i])) {
 			out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_SLOT, i };
 			if (!guest_active[i]) {
 				out[n++] = (struct xnu_ev){ EV_ABS, ABS_MT_TRACKING_ID, slots[i].tracking_id >= 0 ? slots[i].tracking_id : i + 1 };
@@ -1840,8 +1992,9 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 		int32_t values[TP_MAX_SLOTS];
 	} req;
 	static const uint32_t codes[] = { ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y,
-					  ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_PRESSURE };
-	int32_t vals[6][TP_MAX_SLOTS];
+					  ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_PRESSURE,
+					  ABS_MT_TOOL_TYPE };
+	int32_t vals[7][TP_MAX_SLOTS];
 
 	for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); c++) {
 		memset(&req, 0, sizeof(req));
@@ -1854,6 +2007,8 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 	}
 	for (int i = 0; i < TP_MAX_SLOTS; i++) {
 		struct tp_slot *s = &slots[i];
+		int was_active = s->active;
+		int32_t prev_id = s->tracking_id;
 		s->tracking_id = vals[0][i];
 		s->active = vals[0][i] >= 0;
 		s->x = tp_scale(vals[1][i], tp->min_x, tp->max_x, XNU_MT2_MAX_X);
@@ -1861,6 +2016,14 @@ static void tp_resync(struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS], int
 		s->major = vals[3][i];
 		s->minor = vals[4][i];
 		s->pressure = vals[5][i];
+		s->tool_type = vals[6][i];
+		if (!s->active) {
+			s->palm = TP_PALM_NONE;
+			s->newly_down = 0;
+		} else if (!was_active || s->tracking_id != prev_id) {
+			s->newly_down = 1;
+			s->palm = TP_PALM_NONE;
+		}
 	}
 	struct input_absinfo slot_info;
 	if (ioctl(tp->tp_fd, EVIOCGABS(ABS_MT_SLOT), &slot_info) == 0 &&
@@ -1990,9 +2153,10 @@ static void *touchpad_thread(void *arg)
 					for (int i = 0; i < TP_MAX_SLOTS; i++)
 						slots[i].tracking_id = -1;
 					tp_resync(tp, slots, &cur_slot, &button);
+					tp_palm_update_frame(tp, slots, button, monotonic_ns());
 					prev_active = 0;
 					for (int i = 0; i < TP_MAX_SLOTS; i++)
-						prev_active += slots[i].active;
+						prev_active += tp_slot_visible(&slots[i]);
 					if (tp->debug)
 						tp_log_state("grabbed", slots, button, guest_active, guest_button, prev_active);
 					if (tp->push_event) {
@@ -2076,13 +2240,22 @@ static void *touchpad_thread(void *arg)
 						if (e->value >= 0) {
 							slots[cur_slot].tracking_id = e->value;
 							slots[cur_slot].active = 1;
+							slots[cur_slot].newly_down = 1;
+							slots[cur_slot].palm = TP_PALM_NONE;
 							slots[cur_slot].major = 0;
 							slots[cur_slot].minor = 0;
 							slots[cur_slot].pressure = 0;
+							/* Do NOT reset tool_type: Linux input core suppresses unchanged
+							 * ABS_MT_TOOL_TYPE across touches in the same slot. */
 						} else {
 							slots[cur_slot].tracking_id = -1;
 							slots[cur_slot].active = 0;
+							slots[cur_slot].newly_down = 0;
+							slots[cur_slot].palm = TP_PALM_NONE;
 						}
+						break;
+					case ABS_MT_TOOL_TYPE:
+						slots[cur_slot].tool_type = e->value;
 						break;
 					case ABS_MT_POSITION_X:
 						slots[cur_slot].x = tp_scale(e->value, tp->min_x, tp->max_x, XNU_MT2_MAX_X);
@@ -2105,10 +2278,12 @@ static void *touchpad_thread(void *arg)
 				} else if (e->type == EV_KEY && e->code == BTN_LEFT) {
 					button = e->value ? 1 : 0;
 				} else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+					uint64_t frame_ns = monotonic_ns();
+					tp_palm_update_frame(tp, slots, button, frame_ns);
 					int active = 0;
 					int64_t sum_x = 0, sum_y = 0;
 					for (int s = 0; s < TP_MAX_SLOTS; s++) {
-						if (slots[s].active) {
+						if (tp_slot_visible(&slots[s])) {
 							active++;
 							sum_x += slots[s].x;
 							sum_y += slots[s].y;
@@ -2505,6 +2680,11 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 				trigger_macos_spotlight(vi);
 			return;
 		}
+		/* Refresh Disable-While-Typing timestamp on normal typing keys (including key repeat),
+		 * excluding modifiers and Cmd/Ctrl/Alt shortcuts so Cmd+click/drag/zoom work immediately. */
+		if (down && g_tp && sdl_scancode_is_typing(sc) && !(mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)))
+			__atomic_store_n(&g_tp->last_typing_ns, monotonic_ns(), __ATOMIC_RELEASE);
+
 		if (repeat)
 			return;
 
@@ -3380,10 +3560,23 @@ int main(int argc, char **argv)
 		.window_h = window_h,
 	};
 	const char *peer_resync_env = getenv("XNU_TOUCHPAD_PEER_RESYNC");
+	const char *palm_env = getenv("XNU_TOUCHPAD_PALM");
+	const char *dwt_env = getenv("XNU_TOUCHPAD_DWT_MS");
+	const char *edge_env = getenv("XNU_TOUCHPAD_EDGE_PCT");
+	int tp_palm = !(palm_env && palm_env[0] == '0');
+	int tp_dwt_ms = (dwt_env && dwt_env[0]) ? atoi(dwt_env) : 300;
+	if (tp_dwt_ms < 0) tp_dwt_ms = 0;
+	if (tp_dwt_ms > 2000) tp_dwt_ms = 2000;
+	int tp_edge_pct = (edge_env && edge_env[0]) ? atoi(edge_env) : 8;
+	if (tp_edge_pct < 0) tp_edge_pct = 0;
+	if (tp_edge_pct > 40) tp_edge_pct = 40;
 	struct tp_ctx tp = { .tp_fd = -1, .want_path = tp_path, .wake_pipe = { -1, -1 }, .vi = &vi,
 			     .all_gestures = tp_all_gestures, .push_event = sdl.PushEvent,
 			     .debug = env_truthy("XNU_TOUCHPAD_DEBUG"),
-			     .peer_resync = !(peer_resync_env && peer_resync_env[0] == '0') };
+			     .peer_resync = !(peer_resync_env && peer_resync_env[0] == '0'),
+			     .palm_enabled = tp_palm,
+			     .dwt_ns = (uint64_t)tp_dwt_ms * 1000000ULL,
+			     .edge_pct = tp_edge_pct };
 	pthread_t tp_tid;
 	int tp_started = 0;
 	if (!tp_disable) {
@@ -3401,9 +3594,10 @@ int main(int argc, char **argv)
 			if (pthread_create(&tp_tid, NULL, touchpad_thread, &tp) == 0) {
 				tp_started = 1;
 				g_tp = &tp;
-				fprintf(stderr, "xnu-sdl-viewer: raw touchpad passthrough ready on %s (%d..%d x %d..%d, 3f=%s)\n",
+				fprintf(stderr, "xnu-sdl-viewer: raw touchpad passthrough ready on %s (%d..%d x %d..%d, 3f=%s, palm=%s dwt=%dms edge=%d%%)\n",
 					tp.dev_path, tp.min_x, tp.max_x, tp.min_y, tp.max_y,
-					tp.all_gestures ? "macOS" : "KWin");
+					tp.all_gestures ? "macOS" : "KWin",
+					tp.palm_enabled ? "on" : "off", tp_dwt_ms, tp_edge_pct);
 			}
 		}
 		if (!tp_started) {
