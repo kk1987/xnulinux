@@ -1,0 +1,26 @@
+Add linux64_sensors_read() hostcall wrapper for the host's hardware-monitoring sensors.
+
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -272,6 +272,20 @@
+ 	out->result = -L64_ENODEV;
+ 	linux64_call(LINUX64_CALL_POWER_READ, out);
+ 	return (long)out->result;
++}
++
++/* Read the host's hwmon temperatures, voltages and currents into out (out->count of them): 0, or a negative Linux errno. */
++long linux64_sensors_read(struct linux64_sensors_info *out);
++long
++linux64_sensors_read(struct linux64_sensors_info *out)
++{
++	if (linux64_hook == 0 || out == NULL) {
++		return -L64_ENODEV;
++	}
++	out->count = 0;
++	out->result = -L64_ENODEV;
++	linux64_call(LINUX64_CALL_SENSORS_READ, out);
++	return (long)out->result;
+ }
+ 
+ /*
