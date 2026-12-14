@@ -1,0 +1,22 @@
+Enable CONFIG_APPLEDOUBLE in FILESYS_BASE to match MASTER.arm64.MacOSX.
+
+Without config_appledouble, bsd/vfs/vfs_xattr.c compiles stub default_*xattr
+functions that unconditionally return ENOTSUP (45) whenever a filesystem's
+VNOP_GETXATTR returns ENOTSUP (including NFSv3, FAT32, and exFAT). On real
+macOS, default_getxattr delegates to doubleagentd and returns ENOATTR (93)
+when no AppleDouble ._ file exists; returning ENOTSUP instead breaks macOS
+daemons such as fileproviderd when inspecting known folders (e.g. ~/Documents
+mounted over NFSv3), causing a 130% CPU domain-reload loop.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -33,7 +33,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_mount_prebootrecovery ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_mount_prebootrecovery config_appledouble ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
