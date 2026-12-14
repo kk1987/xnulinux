@@ -400,6 +400,22 @@ struct fki_power_info {
 long fki_power_read(struct fki_power_info *out);
 
 /*
+ * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages and currents, found at load.
+ * fki_sensor_read() copies sensor index's latest reading (0), or says there is no such sensor (-ENOENT, also past
+ * the last one). value is INT_MIN while the sensor cannot be read. Safe from atomic foreign context.
+ */
+#define FKI_SENSOR_TEMP     1	/* value in millidegrees Celsius */
+#define FKI_SENSOR_VOLTAGE  2	/* value in millivolts */
+#define FKI_SENSOR_CURRENT  3	/* value in milliamperes */
+#define FKI_SENSORS_MAX     24
+struct fki_sensor {
+	unsigned int kind;
+	int value;
+	char name[40];		/* "<hwmon device> <label>", e.g. "nvme Composite" */
+};
+long fki_sensor_read(unsigned int index, struct fki_sensor *out);
+
+/*
  * Host suspend/resume (s2idle) coordination:
  * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
  * quiesce all active CPUs into fki_pm_park_cpu() (a freezable Linux sleep with IRQs on)

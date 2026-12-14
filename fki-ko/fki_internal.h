@@ -29,5 +29,7 @@ int fki_fb_init(void);
 void fki_fb_exit(void);
 int fki_power_init(void);
 void fki_power_exit(void);
+int fki_sensors_init(void);
+void fki_sensors_exit(void);
 
 #endif

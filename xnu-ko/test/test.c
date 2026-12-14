@@ -160,6 +160,14 @@ int fki_shm_publish(fki_u64 pa, unsigned long len)
 	return 0;
 }
 void fki_shm_withdraw(void) { host_shm_len = 0; host_shm_withdrawn++; }
+static unsigned int host_sensor_count;
+static struct fki_sensor host_sensors[FKI_SENSORS_MAX + 2];
+long fki_sensor_read(unsigned int index, struct fki_sensor *out)
+{
+	if (index >= host_sensor_count) return -2;
+	*out = host_sensors[index];
+	return 0;
+}
 static int host_power_ok;
 static struct fki_power_info host_power;
 long fki_power_read(struct fki_power_info *out)
@@ -1466,6 +1474,39 @@ static int c_power_events(void)
 	in_run = power_events_in_run;
 	return insmod(0, 0) || run_bad;
 }
+static void sensors_in_run(void)
+{
+	struct linux64_sensors_info q;
+	int bad = 0;
+
+	memset(&q, 0xa5, sizeof(q));
+	xnu_hook(LINUX64_CALL_SENSORS_READ, (unsigned long)&q, 0);
+	CK(q.result == 0 && q.count == 3, "sensors read: result %lld count %u", (long long)q.result, q.count);
+	CK(q.s[0].kind == LINUX64_SENSOR_TEMP && q.s[0].value == 41500 && !strcmp(q.s[0].name, "nvme Composite") &&
+	   q.s[1].kind == LINUX64_SENSOR_VOLTAGE && q.s[1].value == 17864 &&
+	   q.s[2].kind == LINUX64_SENSOR_CURRENT && q.s[2].value == LINUX64_SENSOR_NONE,
+	   "sensors: %u %d '%s', %u %d, %u %d", q.s[0].kind, q.s[0].value, q.s[0].name, q.s[1].kind, q.s[1].value,
+	   q.s[2].kind, q.s[2].value);
+	host_sensor_count = FKI_SENSORS_MAX + 2;	/* a host with more than the ABI carries: the first LINUX64_SENSORS_MAX */
+	xnu_hook(LINUX64_CALL_SENSORS_READ, (unsigned long)&q, 0);
+	CK(q.result == 0 && q.count == LINUX64_SENSORS_MAX, "more sensors than fit: result %lld count %u",
+	   (long long)q.result, q.count);
+	host_sensor_count = 0;
+	xnu_hook(LINUX64_CALL_SENSORS_READ, (unsigned long)&q, 0);
+	CK(q.result == 0 && q.count == 0, "no sensors: result %lld count %u", (long long)q.result, q.count);
+	run_bad = bad;
+}
+static int c_sensors(void)
+{
+	small();
+	memset(host_sensors, 0, sizeof(host_sensors));
+	host_sensors[0] = (struct fki_sensor){ FKI_SENSOR_TEMP, 41500, "nvme Composite" };
+	host_sensors[1] = (struct fki_sensor){ FKI_SENSOR_VOLTAGE, 17864, "BAT0 in0" };
+	host_sensors[2] = (struct fki_sensor){ FKI_SENSOR_CURRENT, -2147483647 - 1, "ucsi curr1" };
+	host_sensor_count = 3;
+	in_run = sensors_in_run;
+	return insmod(0, 0) || run_bad;
+}
 static int c_no_events(void)
 {
 	small();
@@ -2003,6 +2044,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "device events (NET, INPUT, DISK) stay dropped until their driver calls in", c_dev_events },
 	{ "device events stay unarmed until their driver calls in; LINUX64_CALL_POWER_READ copies telemetry and arms FKI_EVENT_POWER", c_power_events },
+	{ "LINUX64_CALL_SENSORS_READ copies the host's sensors in order, at most LINUX64_SENSORS_MAX, none on a host without", c_sensors },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
