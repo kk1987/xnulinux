@@ -3556,6 +3556,30 @@ static void xcmDev_newComputePSOAsync(id self, SEL, id<MTLFunction> fn, void (^h
     id pso = xcmDev_newComputePSO(self, nullptr, fn, &err);
     if (handler) handler(pso, err);
 }
+// _MTLDevice implements the remaining compute entry points itself and returns nil
+// without an error for a plugin device; route them all to the descriptor path.
+// QuartzCore's compute_average_luma uses newComputePipelineStateWithDescriptor:error:.
+static id xcmDev_newComputePSODescErr(id self, SEL, MTLComputePipelineDescriptor *desc, NSError **error) NS_RETURNS_RETAINED;
+static id xcmDev_newComputePSODescErr(id self, SEL, MTLComputePipelineDescriptor *desc, NSError **error) {
+    return xcmDev_newComputePSODesc(self, nullptr, desc, MTLPipelineOptionNone, nullptr, error);
+}
+static void xcmDev_newComputePSODescAsync(id self, SEL, MTLComputePipelineDescriptor *desc, void (^handler)(id<MTLComputePipelineState>, NSError *)) {
+    NSError *err = nil;
+    id pso = xcmDev_newComputePSODesc(self, nullptr, desc, MTLPipelineOptionNone, nullptr, &err);
+    if (handler) handler(pso, err);
+}
+static void xcmDev_newComputePSODescOptsAsync(id self, SEL, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts,
+                                              void (^handler)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *)) {
+    NSError *err = nil;
+    id pso = xcmDev_newComputePSODesc(self, nullptr, desc, opts, nullptr, &err);
+    if (handler) handler(pso, nil, err);
+}
+static void xcmDev_newComputePSOOptsAsync(id self, SEL, id<MTLFunction> fn, MTLPipelineOption,
+                                          void (^handler)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *)) {
+    NSError *err = nil;
+    id pso = xcmDev_newComputePSO(self, nullptr, fn, &err);
+    if (handler) handler(pso, nil, err);
+}
 static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, NSError **error) {
     if (!gXm2vDevice || !desc || ![desc.vertexFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.vertexFunction)->_handle) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "Invalid render pipeline descriptor");
@@ -3769,6 +3793,17 @@ static id xcmDev_newRenderPSOOpts(id self, SEL, MTLRenderPipelineDescriptor *des
     if (refl) *refl = nil;
     return xcmDev_newRenderPSO(self, nullptr, desc, error);
 }
+static void xcmDev_newRenderPSOAsync(id self, SEL, MTLRenderPipelineDescriptor *desc, void (^handler)(id<MTLRenderPipelineState>, NSError *)) {
+    NSError *err = nil;
+    id pso = xcmDev_newRenderPSO(self, nullptr, desc, &err);
+    if (handler) handler(pso, err);
+}
+static void xcmDev_newRenderPSOOptsAsync(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption,
+                                         void (^handler)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *)) {
+    NSError *err = nil;
+    id pso = xcmDev_newRenderPSO(self, nullptr, desc, &err);
+    if (handler) handler(pso, nil, err);
+}
 static id xcmDev_newSampler(id self, SEL, MTLSamplerDescriptor *desc) {
     if (!gXm2vDevice || !desc) return nil;
     Xm2vSamplerDesc sd = {};
@@ -3900,6 +3935,15 @@ static void xcmDev_newTilePSOAsync(id self, SEL, id desc, void (^handler)(id, NS
     id pso = xcmDev_newTilePSO(self, nullptr, desc, &err);
     if (handler) handler(pso, err);
 }
+static id xcmDev_newTilePSOOpts(id self, SEL, id desc, MTLPipelineOption, id *refl, NSError **error) {
+    if (refl) *refl = nil;
+    return xcmDev_newTilePSO(self, nullptr, desc, error);
+}
+static void xcmDev_newTilePSOOptsAsync(id self, SEL, id desc, MTLPipelineOption, void (^handler)(id, id, NSError *)) {
+    NSError *err = nil;
+    id pso = xcmDev_newTilePSO(self, nullptr, desc, &err);
+    if (handler) handler(pso, nil, err);
+}
 static id xcmDev_newBufferWithDescriptor(id self, SEL, id desc) NS_RETURNS_RETAINED;
 static id xcmDev_newBufferWithDescriptor(id self, SEL, id desc) {
     if (!gXm2vDevice || !desc) return nil;
@@ -3997,6 +4041,8 @@ static Class createBackendDeviceClass(void) {
             {"newIndirectRenderCommandEncoderWithBuffer:", (IMP)xcmDev_nil1, "@24@0:8@16"},
             {"newRenderPipelineStateWithTileDescriptor:error:", (IMP)xcmDev_newTilePSO, "@32@0:8@16^@24"},
             {"newRenderPipelineStateWithTileDescriptor:completionHandler:", (IMP)xcmDev_newTilePSOAsync, "v32@0:8@16@?24"},
+            {"newRenderPipelineStateWithTileDescriptor:options:reflection:error:", (IMP)xcmDev_newTilePSOOpts, "@48@0:8@16Q24^@32^@40"},
+            {"newRenderPipelineStateWithTileDescriptor:options:completionHandler:", (IMP)xcmDev_newTilePSOOptsAsync, "v40@0:8@16Q24@?32"},
             {"newResourceGroupFromResources:count:", (IMP)xcmDev_nilResGrp, "@32@0:8r^@16Q24"},
             {"newTextureLayoutWithDescriptor:isHeapOrBufferBacked:", (IMP)xcmDev_nil2, "@28@0:8@16B24"},
             {"newTextureWithBytesNoCopy:length:descriptor:deallocator:", (IMP)xcmDev_nilTexNoCopy, "@48@0:8^v16Q24@32@?40"},
@@ -4026,8 +4072,14 @@ static Class createBackendDeviceClass(void) {
             {"newComputePipelineStateWithFunction:options:reflection:error:", (IMP)xcmDev_newComputePSOOpts, "@48@0:8@16Q24^@32^@40"},
             {"newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP)xcmDev_newComputePSODesc, "@48@0:8@16Q24^@32^@40"},
             {"newComputePipelineStateWithFunction:completionHandler:", (IMP)xcmDev_newComputePSOAsync, "v32@0:8@16@?24"},
+            {"newComputePipelineStateWithDescriptor:error:", (IMP)xcmDev_newComputePSODescErr, "@32@0:8@16^@24"},
+            {"newComputePipelineStateWithDescriptor:completionHandler:", (IMP)xcmDev_newComputePSODescAsync, "v32@0:8@16@?24"},
+            {"newComputePipelineStateWithDescriptor:options:completionHandler:", (IMP)xcmDev_newComputePSODescOptsAsync, "v40@0:8@16Q24@?32"},
+            {"newComputePipelineStateWithFunction:options:completionHandler:", (IMP)xcmDev_newComputePSOOptsAsync, "v40@0:8@16Q24@?32"},
             {"newRenderPipelineStateWithDescriptor:error:", (IMP)xcmDev_newRenderPSO, "@32@0:8@16^@24"},
             {"newRenderPipelineStateWithDescriptor:options:reflection:error:", (IMP)xcmDev_newRenderPSOOpts, "@48@0:8@16Q24^@32^@40"},
+            {"newRenderPipelineStateWithDescriptor:completionHandler:", (IMP)xcmDev_newRenderPSOAsync, "v32@0:8@16@?24"},
+            {"newRenderPipelineStateWithDescriptor:options:completionHandler:", (IMP)xcmDev_newRenderPSOOptsAsync, "v40@0:8@16Q24@?32"},
             {"newSamplerStateWithDescriptor:", (IMP)xcmDev_newSampler, "@24@0:8@16"},
             {"newDepthStencilStateWithDescriptor:", (IMP)xcmDev_newDepthStencil, "@24@0:8@16"},
             {"newEvent", (IMP)xcmDev_newEvent, "@16@0:8"},
