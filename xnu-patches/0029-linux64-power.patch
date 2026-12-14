@@ -1,0 +1,25 @@
+Add linux64_power_read() hostcall wrapper for host battery and AC adapter telemetry.
+
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -259,6 +259,19 @@
+ 	if (linux64_hook != 0) {
+ 		linux64_call(LINUX64_CALL_FB_CURSOR, &q);
+ 	}
++}
++
++/* Read host battery / AC / USB-C PD telemetry into out: 0 on success, negative Linux errno on error. */
++long linux64_power_read(struct linux64_power_info *out);
++long
++linux64_power_read(struct linux64_power_info *out)
++{
++	if (linux64_hook == 0 || out == NULL) {
++		return -L64_ENODEV;
++	}
++	out->result = -L64_ENODEV;
++	linux64_call(LINUX64_CALL_POWER_READ, out);
++	return (long)out->result;
+ }
+ 
+ /*

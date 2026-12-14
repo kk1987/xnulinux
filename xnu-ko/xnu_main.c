@@ -206,7 +206,7 @@ static void *hd_file; static fki_u64 hd_size;
 static int console_open;
 static volatile unsigned int xnu_chans;
 /*
- * Host device events (NET, INPUT, DISK) are only posted once the matching guest driver has called in (after
+ * Host device events (NET, INPUT, DISK, POWER) are only posted once the matching guest driver has called in (after
  * sched_startup + IOKit init). Posting any bit earlier sets linux64_ipi_pending[0] before CPU signals are enabled and
  * trips cpu_signal_handler_internal's SIGPdisabled assertion in sched_startup.
  */
@@ -1288,6 +1288,36 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (!nv_file) { q->result = -6; return 0; }
 		if (q->write == 2) q->result = fki_file_sync(nv_file);
 		else q->result = fki_file_rw(nv_file, (int)(q->write != 0), q->buf, (unsigned long)q->len, q->off);
+		return 0;
+	}
+	if (call == LINUX64_CALL_POWER_READ) {		/* host power_supply / battery telemetry */
+		struct linux64_power_info *q = (struct linux64_power_info *)a1;
+		if (q) {
+			struct fki_power_info p;
+			long r = fki_power_read(&p);
+			if (r == 0) {
+				if (p.flags & FKI_POWER_PRESENT)
+					__atomic_fetch_or(&xnu_dev_events, FKI_EVENT_POWER, __ATOMIC_RELEASE);
+				q->flags = p.flags;
+				q->capacity_pct = p.capacity_pct;
+				q->current_mah = p.current_mah;
+				q->max_mah = p.max_mah;
+				q->design_mah = p.design_mah;
+				q->voltage_mv = p.voltage_mv;
+				q->amperage_ma = p.amperage_ma;
+				q->time_remaining_min = p.time_remaining_min;
+				q->cycle_count = p.cycle_count;
+				q->temp_deci_c = p.temp_deci_c;
+				q->adapter_watts = p.adapter_watts;
+				q->adapter_mv = p.adapter_mv;
+				q->adapter_ma = p.adapter_ma;
+				q->seq = p.seq;
+				x_memcpy(q->manufacturer, p.manufacturer, sizeof(q->manufacturer));
+				x_memcpy(q->model, p.model, sizeof(q->model));
+				x_memcpy(q->serial, p.serial, sizeof(q->serial));
+			}
+			q->result = r;
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */

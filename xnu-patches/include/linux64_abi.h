@@ -68,6 +68,7 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SUBMIT    = 831,	/* a1 = struct linux64_disk_submit_req: async zero-copy scatter-gather disk I/O */
 	LINUX64_CALL_DISK_POLL      = 832,	/* a1 = struct linux64_disk_poll_req: drain async disk completions */
 	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
+	LINUX64_CALL_POWER_READ     = 834,	/* a1 = struct linux64_power_info: host battery / AC / USB-C PD telemetry */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
@@ -280,6 +281,35 @@ struct linux64_shm_req {
 #define LINUX64_EVENT_NET     (1U << 8)
 #define LINUX64_EVENT_INPUT   (1U << 9)
 #define LINUX64_EVENT_DISK    (1U << 10)
+#define LINUX64_EVENT_POWER   (1U << 11)
+
+#define LINUX64_POWER_PRESENT     (1U << 0)
+#define LINUX64_POWER_AC_ONLINE   (1U << 1)
+#define LINUX64_POWER_CHARGING    (1U << 2)
+#define LINUX64_POWER_DISCHARGING (1U << 3)
+#define LINUX64_POWER_FULL        (1U << 4)
+#define LINUX64_POWER_ADAPTER_PD  (1U << 5)
+
+struct linux64_power_info {
+	__UINT32_TYPE__ flags;
+	__UINT32_TYPE__ capacity_pct;
+	__UINT32_TYPE__ current_mah;
+	__UINT32_TYPE__ max_mah;
+	__UINT32_TYPE__ design_mah;
+	__UINT32_TYPE__ voltage_mv;
+	__INT32_TYPE__ amperage_ma;
+	__INT32_TYPE__ time_remaining_min;
+	__UINT32_TYPE__ cycle_count;
+	__INT32_TYPE__ temp_deci_c;
+	__UINT32_TYPE__ adapter_watts;
+	__UINT32_TYPE__ adapter_mv;
+	__UINT32_TYPE__ adapter_ma;
+	__UINT32_TYPE__ seq;
+	char manufacturer[32];
+	char model[32];
+	char serial[32];
+	__INT64_TYPE__ result;
+};
 
 struct linux64_cursor_req {
 	__UINT32_TYPE__ width, height;

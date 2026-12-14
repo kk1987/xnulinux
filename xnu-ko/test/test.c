@@ -160,6 +160,14 @@ int fki_shm_publish(fki_u64 pa, unsigned long len)
 	return 0;
 }
 void fki_shm_withdraw(void) { host_shm_len = 0; host_shm_withdrawn++; }
+static int host_power_ok;
+static struct fki_power_info host_power;
+long fki_power_read(struct fki_power_info *out)
+{
+	if (!host_power_ok) return -19;
+	*out = host_power;
+	return 0;
+}
 /*
  * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
  * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
@@ -1418,6 +1426,46 @@ static void dev_events_in_run(void)
 	run_bad = bad;
 }
 static int c_dev_events(void) { small(); in_run = dev_events_in_run; return insmod(0, 0) || run_bad; }
+static void power_events_in_run(void)
+{
+	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
+	struct linux64_power_info q;
+	int bad = 0;
+
+	/* Before any guest driver calls in, device events must be dropped so early boot never sets ipi_pending[0]. */
+	host_events = FKI_EVENT_NET | FKI_EVENT_INPUT | FKI_EVENT_DISK | FKI_EVENT_POWER;
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK(!*events && !pending[0], "device events before driver init: events %#x, pending %u", *events, pending[0]);
+	CK(!host_events, "unarmed device events were not drained");
+
+	memset(&q, 0, sizeof(q));
+	xnu_hook(LINUX64_CALL_POWER_READ, (unsigned long)&q, 0);
+	CK(q.result == 0 && q.capacity_pct == 82 && q.adapter_watts == 65 && !strcmp(q.manufacturer, "HP"),
+	   "power read: result %lld pct %u watts %u mfr '%s'", (long long)q.result, q.capacity_pct, q.adapter_watts, q.manufacturer);
+	host_events = FKI_EVENT_POWER;
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK(*events == LINUX64_EVENT_POWER && pending[0] == 1, "armed power event: events %#x, pending %u", *events, pending[0]);
+	*events = 0; pending[0] = 0;
+	run_bad = bad;
+}
+static int c_power_events(void)
+{
+	small();
+	host_power_ok = 1;
+	memset(&host_power, 0, sizeof(host_power));
+	host_power.flags = FKI_POWER_PRESENT | FKI_POWER_AC_ONLINE | FKI_POWER_CHARGING | FKI_POWER_ADAPTER_PD;
+	host_power.capacity_pct = 82;
+	host_power.current_mah = 4100;
+	host_power.max_mah = 5000;
+	host_power.design_mah = 5200;
+	host_power.voltage_mv = 16200;
+	host_power.amperage_ma = 1500;
+	host_power.time_remaining_min = 36;
+	host_power.adapter_watts = 65;
+	strcpy(host_power.manufacturer, "HP");
+	in_run = power_events_in_run;
+	return insmod(0, 0) || run_bad;
+}
 static int c_no_events(void)
 {
 	small();
@@ -1954,6 +2002,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "device events (NET, INPUT, DISK) stay dropped until their driver calls in", c_dev_events },
+	{ "device events stay unarmed until their driver calls in; LINUX64_CALL_POWER_READ copies telemetry and arms FKI_EVENT_POWER", c_power_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },

@@ -1,0 +1,22 @@
+{
+  "name": "XnuBattery",
+  "bundle": "org.xnulinux.driver.XnuBattery",
+  "version": "1.0.0",
+  "objects": "out/x12377/native-kexts/XnuBattery/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0"
+  },
+  "personalities": {
+    "XnuBattery": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuBattery",
+      "IOClass": "XnuBatteryManager",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "XnuBattery"
+    }
+  }
+}

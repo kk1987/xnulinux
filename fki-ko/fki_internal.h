@@ -27,5 +27,7 @@ void fki_shm_exit(void);
 void fki_event_raise(unsigned int events);
 int fki_fb_init(void);
 void fki_fb_exit(void);
+int fki_power_init(void);
+void fki_power_exit(void);
 
 #endif
