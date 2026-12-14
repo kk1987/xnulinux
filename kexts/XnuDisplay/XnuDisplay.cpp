@@ -2166,6 +2166,7 @@ bool XnuDisplay::createDisplayAttributes()
             break;
         failed = "the properties";
         setProperty("IOMFBUUID", "44726F69-6456-4D00-0000-000000000001");
+        setProperty("DisplayContainerID", "44726F69-6456-4D00-0000-000000000001");
         if (OSDictionary *prefs = OSDictionary::withCapacity(0)) {   // paravirtualized for WindowServer (see the class registration)
             setProperty("ParavirtDisplayPrefs", prefs);
             prefs->release();

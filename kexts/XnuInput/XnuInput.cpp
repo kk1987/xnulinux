@@ -12,6 +12,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDEventServiceKeys.h>
@@ -34,7 +35,11 @@ enum : uint16_t {
   btnTrackpad = 0x100,   // BTN_0: physical clickpad button (distinct from tablet BTN_LEFT)
   btnLeft = 0x110, btnRight = 0x111, btnMiddle = 0x112, btnTouch = 0x14a,
 };
-enum class Kind : uint8_t { keyboard, tablet, trackpad, actuator, consumer };
+enum class Kind : uint8_t { keyboard, tablet, trackpad, actuator, consumer, backlight };
+constexpr char kDisplayContainerUUID[] = "44726F69-6456-4D00-0000-000000000001";
+constexpr uint32_t kBacklightMinNits = 400;      // 4.00 nits (unit exponent -2)
+constexpr uint32_t kBacklightMaxNits = 50000;    // 500.00 nits
+constexpr uint32_t kBacklightDefaultNits = 22720;
 constexpr unsigned pollMs = 4;
 constexpr unsigned eventFallbackMs = 200;
 constexpr unsigned kEventInputMask = (1U << 9);   // LINUX64_EVENT_INPUT
@@ -154,6 +159,25 @@ const uint8_t consumerDescriptor[] = {
   0x75, 0x04, 0x95, 0x01, 0x81, 0x01,
   0xc0,
 };
+// Standard USB HID Monitor Control (0x80/0x01) with VESA Virtual Controls Brightness (0x82/0x10)
+// Feature Report in centi-nits (4.00 .. 500.00 nits), matching CoreBrightness BCHIDBrtControl.
+const uint8_t backlightDescriptor[] = {
+  0x05, 0x80,                   // Usage Page (Monitor)
+  0x09, 0x01,                   // Usage (Monitor Control)
+  0xa1, 0x01,                   // Collection (Application)
+  0x85, 0x01,                   //   Report ID (1)
+  0x05, 0x82,                   //   Usage Page (VESA Virtual Controls)
+  0x09, 0x10,                   //   Usage (Brightness)
+  0x16, 0x90, 0x01,             //   Logical Minimum (400)
+  0x27, 0x50, 0xc3, 0x00, 0x00, //   Logical Maximum (50000)
+  0x36, 0x90, 0x01,             //   Physical Minimum (400)
+  0x47, 0x50, 0xc3, 0x00, 0x00, //   Physical Maximum (50000)
+  0x55, 0x0e,                   //   Unit Exponent (-2 => 0.01 nits/LSB)
+  0x75, 0x20,                   //   Report Size (32)
+  0x95, 0x01,                   //   Report Count (1)
+  0xb1, 0x02,                   //   Feature (Data, Var, Abs)
+  0xc0,                         // End Collection
+};
 
 struct Event { uint16_t type, code; int32_t value; };
 static_assert(sizeof(Event) == 8, "evdev record");
@@ -182,6 +206,8 @@ class XnuHIDDevice : public IOHIDDevice {
   IOLock *fReportLock = nullptr;
   uint8_t fPending[32] = {};
   size_t fPendingLen = 0;
+  uint32_t fBacklightNits = kBacklightDefaultNits;
+  uint64_t fBacklightSeq = 0;
 
 public:
   Kind fKind = Kind::keyboard;
@@ -191,6 +217,7 @@ public:
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
   IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
+  IOReturn setProperties(OSObject *properties) override;
 
   OSString *newTransportString() const override
   {
@@ -203,11 +230,12 @@ public:
   OSString *newProductString() const override
   {
     switch (fKind) {
-      case Kind::keyboard: return OSString::withCString("xnulinux Keyboard");
-      case Kind::tablet:   return OSString::withCString("xnulinux Tablet");
-      case Kind::trackpad: return OSString::withCString("Magic Trackpad 2");
-      case Kind::actuator: return OSString::withCString("Magic Trackpad 2");
-      case Kind::consumer: return OSString::withCString("xnulinux Media");
+      case Kind::keyboard:  return OSString::withCString("xnulinux Keyboard");
+      case Kind::tablet:    return OSString::withCString("xnulinux Tablet");
+      case Kind::trackpad:  return OSString::withCString("Magic Trackpad 2");
+      case Kind::actuator:  return OSString::withCString("Magic Trackpad 2");
+      case Kind::consumer:  return OSString::withCString("xnulinux Media");
+      case Kind::backlight: return OSString::withCString("xnulinux Display Backlight");
     }
     return OSString::withCString("xnulinux");
   }
@@ -229,6 +257,8 @@ public:
       return OSNumber::withNumber(0x0281, 32);   // MacBookAir10,1 built-in SPI trackpad (AppleTopCaseDriverV2)
     if (fKind == Kind::consumer)
       return OSNumber::withNumber(0x5803, 32);
+    if (fKind == Kind::backlight)
+      return OSNumber::withNumber(0x5804, 32);
     return OSNumber::withNumber(fKind == Kind::keyboard ? 0x5801 : 0x5802, 32);
   }
   OSNumber *newVersionNumber() const override
@@ -241,6 +271,8 @@ public:
       return OSNumber::withNumber(0x14400000, 32);
     if (fKind == Kind::consumer)
       return OSNumber::withNumber(0x58550003, 32);
+    if (fKind == Kind::backlight)
+      return OSNumber::withNumber(0x58550004, 32);
     return OSNumber::withNumber(fKind == Kind::keyboard ? 0x58550001 : 0x58550002, 32);
   }
   OSNumber *newPrimaryUsagePageNumber() const override
@@ -249,6 +281,8 @@ public:
       return OSNumber::withNumber(0xFF00, 32);
     if (fKind == Kind::consumer)
       return OSNumber::withNumber(kHIDPage_Consumer, 32);
+    if (fKind == Kind::backlight)
+      return OSNumber::withNumber(0x0080, 32);   // Monitor
     return OSNumber::withNumber(kHIDPage_GenericDesktop, 32);
   }
   OSNumber *newPrimaryUsageNumber() const override
@@ -257,6 +291,8 @@ public:
       return OSNumber::withNumber(0x000D, 32);
     if (fKind == Kind::consumer)
       return OSNumber::withNumber(kHIDUsage_Csmr_ConsumerControl, 32);
+    if (fKind == Kind::backlight)
+      return OSNumber::withNumber(0x0001, 32);   // Monitor Control
     return OSNumber::withNumber(fKind == Kind::keyboard ? kHIDUsage_GD_Keyboard : kHIDUsage_GD_Mouse, 32);
   }
 };
@@ -267,6 +303,11 @@ bool XnuHIDDevice::start(IOService *provider)
 {
   if (!fReportLock)
     fReportLock = IOLockAlloc();
+  if (fKind == Kind::backlight) {
+    setProperty("kUSBContainerID", kDisplayContainerUUID);
+    setProperty("BacklightNits", fBacklightNits, 32);
+    setProperty("BacklightSeq", fBacklightSeq, 64);
+  }
   return IOHIDDevice::start(provider);
 }
 
@@ -295,6 +336,9 @@ IOReturn XnuHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) cons
   } else if (fKind == Kind::consumer) {
     bytes = consumerDescriptor;
     length = sizeof(consumerDescriptor);
+  } else if (fKind == Kind::backlight) {
+    bytes = backlightDescriptor;
+    length = sizeof(backlightDescriptor);
   }
   *descriptor = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -304,6 +348,46 @@ IOReturn XnuHIDDevice::setReport(IOMemoryDescriptor *report, IOHIDReportType rep
 {
   if (fKind == Kind::actuator)
     return kIOReturnSuccess;
+  if (fKind == Kind::backlight) {
+    if (!report)
+      return kIOReturnBadArgument;
+    uint32_t reportId = options & 0xFFu;
+    if (reportType != kIOHIDReportTypeFeature || (reportId != 0x01 && reportId != 0x00))
+      return kIOReturnUnsupported;
+    uint8_t req[8] = {};
+    IOByteCount rlen = report->getLength();
+    if (rlen > sizeof(req))
+      rlen = sizeof(req);
+    report->prepare();
+    report->readBytes(0, req, rlen);
+    report->complete();
+    const uint8_t *p = nullptr;
+    if (rlen >= 5 && req[0] == 0x01)
+      p = req + 1;
+    else if (rlen >= 4)
+      p = req;
+    else
+      return kIOReturnBadArgument;
+    uint32_t val = static_cast<uint32_t>(p[0]) |
+                   (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) |
+                   (static_cast<uint32_t>(p[3]) << 24);
+    if (val < kBacklightMinNits)
+      val = kBacklightMinNits;
+    if (val > kBacklightMaxNits)
+      val = kBacklightMaxNits;
+    uint64_t seq = 0;
+    if (fReportLock)
+      IOLockLock(fReportLock);
+    fBacklightNits = val;
+    seq = ++fBacklightSeq;
+    if (fReportLock)
+      IOLockUnlock(fReportLock);
+    setProperty("BacklightNits", val, 32);
+    setProperty("BacklightSeq", seq, 64);
+    messageClients(kIOMessageServicePropertyChange);
+    return kIOReturnSuccess;
+  }
   if (fKind != Kind::trackpad)
     return IOHIDDevice::setReport(report, reportType, options);
   if (!report)
@@ -356,6 +440,32 @@ IOReturn XnuHIDDevice::setReport(IOMemoryDescriptor *report, IOHIDReportType rep
 
 IOReturn XnuHIDDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
 {
+  if (fKind == Kind::backlight) {
+    if (!report)
+      return kIOReturnBadArgument;
+    uint32_t reportId = options & 0xFFu;
+    if (reportType != kIOHIDReportTypeFeature || (reportId != 0x01 && reportId != 0x00))
+      return kIOReturnUnsupported;
+    uint32_t val = kBacklightDefaultNits;
+    if (fReportLock)
+      IOLockLock(fReportLock);
+    val = fBacklightNits;
+    if (fReportLock)
+      IOLockUnlock(fReportLock);
+    uint8_t buf[5] = {
+      0x01,
+      static_cast<uint8_t>(val & 0xffu),
+      static_cast<uint8_t>((val >> 8) & 0xffu),
+      static_cast<uint8_t>((val >> 16) & 0xffu),
+      static_cast<uint8_t>((val >> 24) & 0xffu),
+    };
+    IOByteCount dstLen = report->getLength();
+    size_t len = dstLen < sizeof(buf) ? dstLen : sizeof(buf);
+    report->prepare();
+    report->writeBytes(0, buf, len);
+    report->complete();
+    return kIOReturnSuccess;
+  }
   if (fKind != Kind::trackpad)
     return IOHIDDevice::getReport(report, reportType, options);
   if (!report)
@@ -449,6 +559,29 @@ IOReturn XnuHIDDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType rep
   return kIOReturnSuccess;
 }
 
+IOReturn XnuHIDDevice::setProperties(OSObject *properties)
+{
+  if (fKind == Kind::backlight) {
+    if (OSDictionary *dict = OSDynamicCast(OSDictionary, properties)) {
+      if (OSNumber *num = OSDynamicCast(OSNumber, dict->getObject("HostBacklightNits"))) {
+        uint32_t val = num->unsigned32BitValue();
+        if (val < kBacklightMinNits)
+          val = kBacklightMinNits;
+        if (val > kBacklightMaxNits)
+          val = kBacklightMaxNits;
+        if (fReportLock)
+          IOLockLock(fReportLock);
+        fBacklightNits = val;
+        if (fReportLock)
+          IOLockUnlock(fReportLock);
+        setProperty("BacklightNits", val, 32);
+        return kIOReturnSuccess;
+      }
+    }
+  }
+  return IOHIDDevice::setProperties(properties);
+}
+
 // Pixel-precise scrolling as a trackpad gives it (used when host sends REL_WHEEL_HI_RES without raw touchpad grab).
 class XnuScroll : public IOHIDEventService {
   OSDeclareDefaultStructors(XnuScroll)
@@ -513,7 +646,7 @@ struct MtSlot {
 class XnuInput : public IOService {
   OSDeclareDefaultStructors(XnuInput)
 
-  XnuHIDDevice *fKeyboard = nullptr, *fTablet = nullptr, *fConsumer = nullptr;
+  XnuHIDDevice *fKeyboard = nullptr, *fTablet = nullptr, *fConsumer = nullptr, *fBacklight = nullptr;
   XnuHIDDevice *fTrackpad = nullptr, *fActuator = nullptr;
   uint8_t fModifiers = 0, fKeys[6] = {}, fLastKeyboard[8] = {};
   uint8_t fConsumerBits = 0, fLastConsumerBits = 0;
@@ -610,6 +743,7 @@ bool XnuInput::start(IOService *provider)
   fActuator = makeDevice(Kind::actuator);
   fTrackpad = makeDevice(Kind::trackpad);
   fConsumer = makeDevice(Kind::consumer);
+  fBacklight = makeDevice(Kind::backlight);
   if (!fTrackpad || !fActuator)
     IOLog("XnuInput: warning: trackpad devices incomplete (trackpad %p, actuator %p)\n", fTrackpad, fActuator);
 
