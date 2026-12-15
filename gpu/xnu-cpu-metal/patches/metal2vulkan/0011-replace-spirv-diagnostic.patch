@@ -1,0 +1,49 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/creation_log.rs b/crates/metal2vulkan-runtime/src/pipeline/creation_log.rs
+index f65013c..3a0d1fc 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/creation_log.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/creation_log.rs
+@@ -292,12 +292,29 @@ pub(crate) fn record_text(record: Option<RecordNote>) -> String {
+ 
+ /// The hash a line names a stage's SPIR-V `words` by: `DefaultHasher`'s (SipHash-1-3, its zero
+ /// keys) of the words as a slice.
+-fn spirv_hash(words: &[u32]) -> u64 {
++pub(crate) fn spirv_hash(words: &[u32]) -> u64 {
+     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+     words.hash(&mut hasher);
+     hasher.finish()
+ }
+ 
++/// xnulinux diagnostics: with `METAL2VULKAN_REPLACE_SPIRV=<dir>`, the words of `<dir>/<hash>.spv`
++/// in place of a module whose [`spirv_hash`] is `hash`, where that file exists. A hand-edited
++/// module must keep the original's interface (its bindings and push constants).
++pub(crate) fn replacement(words: &[u32]) -> Option<Vec<u32>> {
++    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
++    let dir = DIR
++        .get_or_init(|| std::env::var_os("METAL2VULKAN_REPLACE_SPIRV").map(PathBuf::from))
++        .as_deref()?;
++    let hash = spirv_hash(words);
++    let bytes = std::fs::read(dir.join(format!("{hash:016x}.spv"))).ok()?;
++    if bytes.len() % 4 != 0 {
++        return None;
++    }
++    eprintln!("metal2vulkan: module {hash:016x} replaced from {}", dir.display());
++    Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
++}
++
+ /// [`spirv_hash`] of each of `pipeline`'s stages, in its stages' order: what a line of one of its
+ /// variants' `VkPipeline`s names them by, worked out by the variant beside its objects
+ /// (`RenderVariant::of`), off the creation's path.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/objects.rs b/crates/metal2vulkan-runtime/src/pipeline/objects.rs
+index 1ef50ae..e2e10bb 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/objects.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/objects.rs
+@@ -421,7 +421,8 @@ pub(crate) fn shader_module(
+     // modules of the same words; `vkCreateShaderModule` copies the words and compiles nothing.
+     let mut modules = lock(&shared.shader_modules);
+     let made = modules.get_or_make(*digest, program, || {
+-        let info = vk::ShaderModuleCreateInfo::default().code(spirv);
++        let replaced = creation_log::replacement(spirv);
++        let info = vk::ShaderModuleCreateInfo::default().code(replaced.as_deref().unwrap_or(spirv));
+         // SAFETY: the code is live SPIR-V words for the call.
+         let raw = unsafe { shared.vk().create_shader_module(&info, None) }.map_err(vulkan)?;
+         Ok::<_, Error>(ShaderModule {

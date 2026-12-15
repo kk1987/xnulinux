@@ -1,0 +1,219 @@
+diff --git a/crates/metal2vulkan-air/src/intrinsics/llvm.rs b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+index e9848be..500f9f0 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/llvm.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+@@ -230,8 +230,9 @@ pub enum LlvmIntrinsic {
+     },
+     /// A kept integer operation on a scalar integer of a width no [`NumTy`] names (2 to 63 bits
+     /// but 8, 16 and 32), as Metal's compiler leaves OpenCL C's fences computing their flags with
+-    /// `llvm.bitreverse.i2`. Canonicalization folds it over constants; lowering refuses one that
+-    /// remains.
++    /// `llvm.bitreverse.i2`, or a shader its `llvm.bitreverse.i4`. Canonicalization folds it over
++    /// constants; lowering computes one that remains in the integer's container, as it does an
++    /// `i8` or `i16` operation.
+     NarrowInt {
+         /// The operation.
+         op: LlvmIntOp,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index e2825c3..3395f73 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -61,7 +61,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2122;
++pub const SEMANTICS_VERSION: u32 = 2123;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
+index 86e8ff9..a9da845 100644
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -1869,7 +1869,7 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
+             LlvmFloatOp::Sqrt => FloatFn::Sqrt,
+             LlvmFloatOp::CopySign => FloatFn::CopySign,
+         }),
+-        LlvmIntrinsic::Int { op, .. } => Fun::Int(match op {
++        LlvmIntrinsic::Int { op, .. } | LlvmIntrinsic::NarrowInt { op, .. } => Fun::Int(match op {
+             LlvmIntOp::SMax => IntFn::Max(Sign::Signed),
+             LlvmIntOp::SMin => IntFn::Min(Sign::Signed),
+             LlvmIntOp::UMax => IntFn::Max(Sign::Unsigned),
+@@ -1887,9 +1887,7 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
+         LlvmIntrinsic::Abs { .. } => Fun::Int(IntFn::Abs),
+         LlvmIntrinsic::Cttz { .. } => Fun::Int(IntFn::Ctz),
+         LlvmIntrinsic::Ctlz { .. } => Fun::Int(IntFn::Clz),
+-        // An operation on a narrow integer that constant propagation did not fold.
+-        LlvmIntrinsic::NarrowInt { .. }
+-        | LlvmIntrinsic::Memset { .. }
++        LlvmIntrinsic::Memset { .. }
+         | LlvmIntrinsic::Memcpy { .. }
+         | LlvmIntrinsic::Memmove { .. }
+         | LlvmIntrinsic::Agx(_) => return Err(not_lowered()),
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 1ee2754..90bae77 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -925,12 +925,12 @@ fn route_llvm(op: &LlvmIntrinsic) -> Route {
+             Route::Family(LowerFamily::Access)
+         }
+         L::Agx(_) => Route::Family(LowerFamily::Simd),
+-        L::Float { .. } | L::Int { .. } | L::Abs { .. } | L::Cttz { .. } | L::Ctlz { .. } => {
+-            Route::Family(LowerFamily::Arith)
+-        }
+-        // A narrow integer's operation canonicalization did not fold over constants: no SPIR-V
+-        // type has its width.
+-        L::NarrowInt { .. } => Route::Refuse(not_lowered(LowerFamily::Arith)),
++        L::Float { .. }
++        | L::Int { .. }
++        | L::NarrowInt { .. }
++        | L::Abs { .. }
++        | L::Cttz { .. }
++        | L::Ctlz { .. } => Route::Family(LowerFamily::Arith),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs b/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
+index 55d367f..3f4f4a8 100644
+--- a/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
++++ b/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
+@@ -629,3 +629,138 @@ fn fshl_answers_its_definition_at_every_width() {
+ fn fshr_answers_its_definition_at_every_width() {
+     family(Op::Fshr);
+ }
++
++// ---- Widths no `NumTy` names ----
++
++/// The kernel `name` applying `op` to a scalar `i<n>` of a width no `NumTy` names, as Metal's
++/// compiler leaves `llvm.bitreverse.i4` in a shader: operand `j` (and for a funnel shift its
++/// second operand and amount, `count` places on each) is an `i<w>` of the input buffer truncated
++/// to `i<n>`, and the result is zero-extended back to `i<w>` and stored at output index `j`.
++fn narrow_kernel(name: &str, op: Op, n: u32, w: u32, count: usize) -> String {
++    let (e, t) = (format!("i{n}"), format!("i{w}"));
++    let mut body = String::new();
++    for j in 0..count {
++        let mut args = Vec::new();
++        for part in 0..(if op.funnel() { 3 } else { 1 }) {
++            let index = part * count + j;
++            body.push_str(&format!(
++                "  %p{j}_{part} = getelementptr {t}, ptr addrspace(1) %1, i64 {index}\n  %x{j}_{part} = load {t}, ptr addrspace(1) %p{j}_{part}, align 1\n  %n{j}_{part} = trunc {t} %x{j}_{part} to {e}\n"
++            ));
++            args.push(format!("{e} %n{j}_{part}"));
++        }
++        body.push_str(&format!(
++            "  %r{j} = call {e} @llvm.{}.{e}({})\n  %z{j} = zext {e} %r{j} to {t}\n  %q{j} = getelementptr {t}, ptr addrspace(1) %0, i64 {j}\n  store {t} %z{j}, ptr addrspace(1) %q{j}, align 1\n",
++            op.name(),
++            args.join(", ")
++        ));
++    }
++    format!(
++        "define void @{name}(ptr addrspace(1) noundef \"air-buffer-no-alias\" %0, ptr addrspace(1) noundef \"air-buffer-no-alias\" %1) {{\nentry:\n{body}  ret void\n}}\n\n"
++    )
++}
++
++/// `op` on scalar integers of widths no `NumTy` names, from 2 bits to 63 (`bswap`: 48), answers
++/// its definition over the edge operands, with and without `shaderInt64` ([`profiles`]); the
++/// operands are runtime values, so no constant folding answers for the lowering.
++fn narrow_family(op: Op) {
++    let widths: &[u32] = match op {
++        Op::Bswap => &[48],
++        _ => &[2, 3, 4, 5, 7, 12, 24, 33, 48, 63],
++    };
++    let mut s = String::from(
++        "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n",
++    );
++    let storage = |n: u32| n.next_power_of_two().max(8);
++    let count = |n: u32| {
++        edges(n, op)
++            .len()
++            .max(if op.funnel() { amounts(n).len() } else { 0 })
++    };
++    for &n in widths {
++        s.push_str(&narrow_kernel(&format!("k_i{n}"), op, n, storage(n), count(n)));
++    }
++    for &n in widths {
++        s.push_str(&declaration(op, n, 1));
++    }
++    let refs: Vec<String> = (0..widths.len()).map(|i| format!("!{}", 20 + i)).collect();
++    s.push_str(&format!(
++        "\n!llvm.module.flags = !{{!0}}\n!air.kernel = !{{{}}}\n!air.version = !{{!17}}\n!air.language_version = !{{!18}}\n\n",
++        refs.join(", ")
++    ));
++    s.push_str("!0 = !{i32 7, !\"air.max_device_buffers\", i32 31}\n!10 = !{}\n!11 = !{!12, !13}\n!12 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 1, !\"air.arg_type_align_size\", i32 1, !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"out\"}\n!13 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 1, !\"air.arg_type_align_size\", i32 1, !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"in\"}\n!17 = !{i32 2, i32 8, i32 0}\n!18 = !{!\"Metal\", i32 4, i32 0, i32 0}\n");
++    for (i, n) in widths.iter().enumerate() {
++        s.push_str(&format!("!{} = !{{ptr @k_i{n}, !10, !11}}\n", 20 + i));
++    }
++    let bc = match llvm_assemble_text(&s) {
++        Ok(bc) => bc,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the {op:?} module: {why}"),
++    };
++    for (stem, p) in profiles() {
++        for &n in widths {
++            let (count, bytes) = (count(n), (storage(n) / 8) as usize);
++            let name = format!("k_i{n}");
++            let cycle = |v: Vec<u64>| -> Vec<u64> { (0..count).map(|i| v[i % v.len()]).collect() };
++            // Bits above the width in storage, which the truncation drops.
++            let junk = !mask(n) & 0xA5A5_A5A5_A5A5_A5A5;
++            let a = cycle(edges(n, op));
++            let b: Vec<u64> = (0..count).map(|i| a[(i + 5) % count]).collect();
++            let s = cycle(amounts(n));
++            let parts: &[&[u64]] = if op.funnel() { &[&a, &b, &s] } else { &[&a] };
++            let mut input: Vec<u8> = parts
++                .iter()
++                .flat_map(|part| part.iter())
++                .flat_map(|v| (v | junk).to_le_bytes()[..bytes].to_vec())
++                .collect();
++            input.resize(input.len().next_multiple_of(4), 0);
++            let (plan, m) = typed_module(&bc, &name, &p)
++                .unwrap_or_else(|e| panic!("{op:?} {name} on {stem}: {e:?}"));
++            let out = run_kernel(
++                &format!("{op:?} {name} on {stem}"),
++                &plan,
++                &m,
++                1,
++                &[vec![0xCD; (count * bytes).next_multiple_of(4)], input],
++            );
++            for k in 0..count {
++                let mut word = [0u8; 8];
++                word[..bytes].copy_from_slice(&out[0][k * bytes..(k + 1) * bytes]);
++                let got = u64::from_le_bytes(word);
++                let want = op.eval(a[k], b[k], s[k], n);
++                assert_eq!(
++                    got, want,
++                    "{op:?} {name} on {stem}: operand {k}: a {:#x} b {:#x} s {}",
++                    a[k], b[k], s[k]
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn narrow_bitreverse_answers_its_definition() {
++    narrow_family(Op::BitReverse);
++}
++
++#[test]
++fn narrow_bswap_answers_its_definition() {
++    narrow_family(Op::Bswap);
++}
++
++#[test]
++fn narrow_ctpop_answers_its_definition() {
++    narrow_family(Op::Ctpop);
++}
++
++#[test]
++fn narrow_fshl_answers_its_definition() {
++    narrow_family(Op::Fshl);
++}
++
++#[test]
++fn narrow_fshr_answers_its_definition() {
++    narrow_family(Op::Fshr);
++}
