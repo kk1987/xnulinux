@@ -29,6 +29,8 @@ stub make <<'EOF'
 for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
 EOF
 stub modinfo <<'EOF'
+case " $* " in *" vermagic "*)	# prebuilt: the modules in the tree were built for the running kernel
+  [ ! -e "$T/prebuilt" ] || echo "$(uname -r) SMP preempt mod_unload aarch64"; exit 0;; esac
 [ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
 EOF
 stub nproc <<'EOF'
@@ -123,7 +125,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled"; echo "${1:-run}" > "$T/scenario"
+  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled" "$T/prebuilt"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
 boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
@@ -245,6 +247,10 @@ check '... busy for good: status 1, saying so and who holds it, and no xnu.ko' \
 host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
 check 'no Module.symvers: the start fails before any build, saying which file' \
   [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
+
+host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; : > "$T/prebuilt"; boot; s=$?; boot stop
+check '... but with fki.ko and xnu.ko built earlier for the running kernel: the start reuses them, building nothing' \
+  [ $s = 0 -a "$(grep -c '^make ' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 01 ]
 
 # ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
 FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop

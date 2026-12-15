@@ -80,13 +80,30 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
 # fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
 # driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
 # built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
-# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
-FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
-if [ -n "$FKI_BUILTIN" ]; then
-  build xnu-ko
+# with the kernel's symbols.
+# Without the running kernel's build tree (its package replaced by an update before the reboot) the modules already in
+# the tree are used when modinfo shows they were built for this kernel. fki may then also be the one running (built in,
+# or loaded at boot), which is left as it is: FKI_BUILTIN skips the fki.ko load below.
+KVER=$(uname -r)
+if [ -f "$K/Module.symvers" ]; then
+  FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+  if [ -n "$FKI_BUILTIN" ]; then
+    build xnu-ko
+  else
+    build fki-ko
+    build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+  fi
 else
-  build fki-ko
-  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+  # (a module never built is not there: no version, not an error)
+  XNU_VER=$(modinfo -F vermagic xnu-ko/xnu.ko 2>/dev/null | awk '{print $1}' || true)
+  FKI_VER=$(modinfo -F vermagic fki-ko/fki.ko 2>/dev/null | awk '{print $1}' || true)
+  if [ "$XNU_VER" = "$KVER" ] && { [ "$FKI_VER" = "$KVER" ] || [ -d /sys/module/fki ]; }; then
+    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers); using the modules built earlier for $KVER" >&2
+    if [ "$FKI_VER" = "$KVER" ]; then FKI_BUILTIN=; else FKI_BUILTIN=1; fi
+  else
+    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers) to build fki.ko and xnu.ko, and none built for $KVER" >&2
+    exit 1
+  fi
 fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
