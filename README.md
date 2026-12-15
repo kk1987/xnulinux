@@ -97,8 +97,8 @@ Working on two arm64 Linux setups:
     or on the CPU (Mesa lavapipe, `GPU=off`).
 
 Shipping it as a hosted service (what is distributed, what a user installs to run Apple's macOS) is in
-[`docs/hosted-service.md`](docs/hosted-service.md). Updating macOS in A/B slots and making new disks from an IPSW are in
-[`docs/ab-upgrade.md`](docs/ab-upgrade.md).
+[`docs/hosted-service.md`](docs/hosted-service.md). Updating macOS in A/B slots, making new disks from an IPSW, factory
+reset and moving a disk to another host are in [`docs/ab-upgrade.md`](docs/ab-upgrade.md).
 
 What is still a stopgap is listed in [`docs/production.md`](docs/production.md). Notably: the OS cryptex is merged into
 the system volume, AMFI is patched and SIP relaxed, and memory access is slower than a native VM (4K pages vs 16K).

@@ -14,7 +14,8 @@ is in the running trust cache (tools/hosted/xnu-apfs). Afterwards the guest rest
 Run as the user xnulinux.service runs as. Settings from /etc/xnulinux.conf: GUEST_SSH, IPSW_CACHE, BUILD_IMAGE
 (scripts/xnulinux_host.py). The disk is installed by pointing DISK, MAC_CONF, SLOTS_CONF, KEYSTORE and NVRAM at
 DIR/{mac.img,mac.conf,slots.conf,xnu-keystore.bin,xnu-nvram.bin} and copying DIR/slots/A to /lib/firmware/xnu/slots/A
-(docs/ab-upgrade.md, "A host's first slot disk").
+(docs/ab-upgrade.md, "A host's first slot disk"); xnulinux-powerwash restore or rebuild puts a new disk in place of an
+install set up so.
 """
 
 from __future__ import annotations
@@ -277,7 +278,7 @@ def main() -> int:
     disk = conf("DISK")["DISK"]
     if disk and Path(disk).resolve().parent == out_dir:
         sys.exit(f"xnulinux-mkimage: {out_dir} holds the install (DISK in /etc/xnulinux.conf): "
-                 "make the new disk elsewhere")
+                 "make the new disk elsewhere (xnulinux-powerwash replaces the install)")
     if disk_in_use(out_dir / "mac.img"):
         sys.exit(f"xnulinux-mkimage: the running guest has {out_dir / 'mac.img'} open")
     earlier = [out_dir / f for f in (*OUT_FILES, "slots/A") if (out_dir / f).exists()]

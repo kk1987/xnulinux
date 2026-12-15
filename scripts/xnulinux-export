@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Export a portable, host-scrubbed xnulinux macOS bundle for another Linux machine.
+
+Strips host-bound state (xnu-keystore.bin, xnu-nvram.bin), preserves mac.img sparseness,
+packages mac.conf, normalized slots.conf, slot firmware (kc.bin, kernel.macho, trustcache.bin),
+SHA256SUMS, and a deployment README.txt into either a directory or a compressed .tar.zst/.tar.gz.
+
+Usage:
+  scripts/xnulinux-export --src /var/lib/xnulinux-factory/macos-27.3-26C62 --out macos-27.3.tar.zst
+  scripts/xnulinux-export --src /var/lib/xnulinux --out DIR      (the install itself, stopped)
+
+The source is an image directory (xnulinux-mkimage's output, a factory image: slot firmware in its slots/) or the
+install, the directory of DISK in /etc/xnulinux.conf (its slot firmware in /lib/firmware/xnu/slots: a slots/ it has of
+its own is that of the disk it was made as). Without its key store a used install's keychain items and
+other data-protected secrets do not open on the new machine; its user files do.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from xnulinux_host import FIRMWARE, conf, disk_in_use, parse_kv, refuse_root
+
+
+def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=check)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_readme(active_slot: str, ver: str, bld: str) -> str:
+    return f"""xnulinux Portable macOS Export Bundle
+=====================================
+macOS version : {ver or '?'} ({bld or '?'})
+Active slot   : {active_slot}
+
+Included files (host-specific keystore & NVRAM stripped):
+  - mac.img             Sparse Apple Silicon macOS disk image
+  - mac.conf            ROOT_UUID and BOOT_UUID for this disk
+  - slots.conf          A/B slot metadata (normalized to Slot {active_slot})
+  - slots/<SLOT>/       Kernel collection (kc.bin, kernel.macho) & trustcache.bin
+  - SHA256SUMS          Integrity checksums
+
+Deploying on a new Linux machine:
+  1. Verify checksums:
+       sha256sum -c SHA256SUMS
+  2. Install slot firmware:
+       sudo mkdir -p /lib/firmware/xnu/slots
+       sudo cp -a slots/* /lib/firmware/xnu/slots/
+  3. Install disk & config (e.g. into /var/lib/xnulinux/), owned by the user xnulinux.service
+     runs as (run this as that user):
+       sudo install -d -o "$USER" /var/lib/xnulinux
+       cp --sparse=always mac.img /var/lib/xnulinux/mac.img
+       cp mac.conf slots.conf /var/lib/xnulinux/
+  4. Configure /etc/xnulinux.conf with:
+       DISK=/var/lib/xnulinux/mac.img
+       MAC_CONF=/var/lib/xnulinux/mac.conf
+       SLOTS_CONF=/var/lib/xnulinux/slots.conf
+       KEYSTORE=/var/lib/xnulinux/xnu-keystore.bin
+       NVRAM=/var/lib/xnulinux/xnu-nvram.bin
+  5. Boot via `scripts/xnulinux-boot.sh` or `sudo systemctl start xnulinux`.
+     Fresh xnu-keystore.bin and xnu-nvram.bin files are created automatically on first boot.
+     To give the machine a distinct hardware identity (SERIAL/ECID), set SERIAL= and ECID=
+     in /etc/xnulinux.conf or keep the deterministic values derived from BOOT_UUID.
+"""
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Export a scrubbed, portable xnulinux macOS bundle")
+    p.add_argument("--src", required=True, help="Source directory containing mac.img, mac.conf, slots.conf")
+    p.add_argument("--out", required=True, help="Output directory, .tar.zst, or .tar.gz path")
+    p.add_argument("--slot", default="all", choices=["good", "A", "B", "all"],
+                   help="Which slots to include: all those slots.conf has a build for (the default), the good one, or A or B; "
+                        "the bundle boots the good slot, or the one named")
+    p.add_argument("--force", action="store_true", help="Overwrite existing --out")
+    args = p.parse_args()
+    refuse_root()
+
+    src = Path(args.src).resolve()
+    img_src = src / "mac.img"
+    mac_conf_src = src / "mac.conf"
+    slots_conf_src = src / "slots.conf"
+    if not img_src.is_file() or not mac_conf_src.is_file():
+        sys.exit(f"xnulinux-export: {src} must contain mac.img and mac.conf")
+
+    if disk_in_use(img_src):
+        sys.exit(f"xnulinux-export: the running guest has {img_src} open: stop xnulinux.service first, or export a "
+                 "snapshot or factory image of it")
+    if not slots_conf_src.is_file():
+        sys.exit(f"xnulinux-export: {src} has no slots.conf")
+
+    out = Path(args.out).resolve()
+    is_tar_zst = out.name.endswith(".tar.zst")
+    is_tar_gz = out.name.endswith(".tar.gz") or out.name.endswith(".tgz")
+    is_archive = is_tar_zst or is_tar_gz
+
+    if out.exists():
+        if not args.force:
+            sys.exit(f"xnulinux-export: {out} already exists (use --force to overwrite)")
+        if out.is_dir():
+            shutil.rmtree(out)
+        else:
+            out.unlink()
+
+    sc = parse_kv(slots_conf_src)
+    # the slot the bundle boots: the install's good slot, or the one slot asked for
+    active_slot = sc["GOOD_SLOT"]
+    if args.slot == "good":
+        want_slots = [active_slot]
+    elif args.slot == "all":
+        want_slots = [s for s in ("A", "B") if sc.get(f"SLOT_{s}_BUILD")]
+    else:
+        want_slots = [args.slot]
+        active_slot = args.slot
+    if not sc.get(f"SLOT_{active_slot}_BUILD"):
+        sys.exit(f"xnulinux-export: slot {active_slot} of {slots_conf_src} has no macOS build")
+
+    ver = sc[f"SLOT_{active_slot}_VERSION"]
+    bld = sc[f"SLOT_{active_slot}_BUILD"]
+
+    stage_tmp: Path | None = None
+    if is_archive:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        stage_tmp = Path(tempfile.mkdtemp(prefix="xnu-export-", dir=str(out.parent)))
+        stage = stage_tmp / out.name.removesuffix(".tar.zst").removesuffix(".tar.gz").removesuffix(".tgz")
+        stage.mkdir()
+    else:
+        stage = out
+        stage.mkdir(parents=True, exist_ok=True)
+
+    try:
+        print(f"Exporting {src} -> {out} (slots={','.join(want_slots)}, scrubbing keystore/nvram)...", flush=True)
+        # Copy sparse mac.img (using cp --sparse=always so archive/dir stays compact)
+        run(["cp", "--sparse=always", "--reflink=auto", str(img_src), str(stage / "mac.img")])
+        shutil.copy2(mac_conf_src, stage / "mac.conf")
+
+        # slots.conf for a first boot of that slot: no trial pending, and only the exported slots
+        norm_lines = []
+        for raw in slots_conf_src.read_text().splitlines():
+            key = raw.split("=", 1)[0]
+            other = next((s for s in ("A", "B") if s not in want_slots and key.startswith(f"SLOT_{s}_")), None)
+            if key == "PENDING_SLOT":
+                norm_lines.append("PENDING_SLOT=")
+            elif key == "TRIES_LEFT":
+                norm_lines.append("TRIES_LEFT=0")
+            elif key in ("ACTIVE_SLOT", "GOOD_SLOT"):
+                norm_lines.append(f"{key}={active_slot}")
+            elif other and key.endswith(("_VERSION", "_BUILD")):
+                norm_lines.append(f"{key}=")
+            else:
+                norm_lines.append(raw)
+        (stage / "slots.conf").write_text("\n".join(norm_lines) + "\n")
+
+        if (src / "build-info.json").is_file():
+            shutil.copy2(src / "build-info.json", stage / "build-info.json")
+
+        # Slot firmware: the install's in /lib/firmware, an image directory's own slots/
+        disk = conf("DISK")["DISK"]
+        fw_root = FIRMWARE / "xnu/slots" if disk and Path(disk).resolve().parent == src else src / "slots"
+        for s in want_slots:
+            s_dst = stage / "slots" / s
+            s_dst.mkdir(parents=True)
+            for fname in ("kc.bin", "kernel.macho", "trustcache.bin"):
+                shutil.copy2(fw_root / s / fname, s_dst / fname)
+
+        (stage / "README.txt").write_text(build_readme(active_slot, ver, bld))
+
+        # Generate SHA256SUMS
+        print("  [checksum] computing SHA256SUMS...", flush=True)
+        sum_lines = []
+        for fp in sorted(stage.rglob("*")):
+            if fp.is_file() and fp.name != "SHA256SUMS":
+                rel = fp.relative_to(stage).as_posix()
+                sum_lines.append(f"{sha256_file(fp)}  {rel}")
+        (stage / "SHA256SUMS").write_text("\n".join(sum_lines) + "\n")
+
+        if is_archive:
+            print(f"  [archive] packing sparse archive {out}...", flush=True)
+            if is_tar_zst:
+                if not shutil.which("zstd"):
+                    sys.exit("xnulinux-export: zstd not found in PATH")
+                run(["tar", "-C", str(stage_tmp), "--sparse", "-I", "zstd -T0 -3", "-cf", str(out), stage.name])
+            else:
+                run(["tar", "-C", str(stage_tmp), "--sparse", "-czf", str(out), stage.name])
+            sz_mb = out.stat().st_size / (1024 * 1024)
+            print(f"Export archive created: {out} ({sz_mb:.1f} MiB)", flush=True)
+        else:
+            print(f"Export directory created: {out}", flush=True)
+        return 0
+    finally:
+        if stage_tmp is not None:
+            shutil.rmtree(stage_tmp)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
-# macOS updates and fresh disks
+# macOS updates, fresh disks, factory reset and export
 
 These tools run on the Linux host and need no Mac once a hosted macOS runs. They run as the user `xnulinux.service`
 runs as (`User=` of its unit, `scripts/install-service.sh`), who owns the install and its `slots.conf` and whose ssh key
@@ -10,6 +10,8 @@ the guest takes, and use sudo for `/lib/firmware` and the service; they refuse t
 | `scripts/xnulinux-slot` | The A/B slot state (`slots.conf`): which slot boots, trial boots and rollback |
 | `scripts/xnulinux-upgrade` | Installs another macOS build into the inactive slot of the running disk and boots it on trial |
 | `scripts/xnulinux-mkimage` | Makes a new macOS disk from an IPSW: a clean install with one user |
+| `scripts/xnulinux-powerwash` | Replaces the install with a clean one of the same macOS version, from a saved factory image or newly made |
+| `scripts/xnulinux-export` | Packs a disk and its slot firmware for another Linux host |
 | `scripts/ipsw-tool.py` | What the others fetch with: the parts of an IPSW they need, by HTTP range requests, decrypted |
 
 ## 1. Slots
@@ -111,8 +113,8 @@ The new disk has no recoveryOS and is not personalized: like every xnulinux disk
 ### A host's first slot disk
 
 The first disk of a host still comes from a Mac (`scripts/mk-macvm-disk.sh`). It has no slots (no `Cryptex-A` or
-`Cryptex-B`, no slot snapshot, no `slots.conf`), so `xnulinux-upgrade` does not work on it. Running
-on it, make a disk with slots and install it in a directory of its own:
+`Cryptex-B`, no slot snapshot, no `slots.conf`), so neither `xnulinux-upgrade` nor `xnulinux-powerwash` works on it.
+Running on it, make a disk with slots and install it in a directory of its own:
 
 ```
 sudo install -d -o "$USER" /var/lib/xnulinux
@@ -120,8 +122,8 @@ scripts/xnulinux-mkimage --version 27.3 --out /var/lib/xnulinux --ssh-pubkey ~/.
 sudo mkdir -p /lib/firmware/xnu/slots && sudo cp -a /var/lib/xnulinux/slots/A /lib/firmware/xnu/slots/
 ```
 
-then point `/etc/xnulinux.conf` at it, under these names (the key store and NVRAM are made at the first boot), and
-`sudo systemctl restart xnulinux`:
+then point `/etc/xnulinux.conf` at it, under these names (the key store and NVRAM are made at the first boot; these are
+the names `xnulinux-powerwash` requires, §5), and `sudo systemctl restart xnulinux`:
 
 ```
 DISK=/var/lib/xnulinux/mac.img
@@ -130,3 +132,35 @@ SLOTS_CONF=/var/lib/xnulinux/slots.conf
 KEYSTORE=/var/lib/xnulinux/xnu-keystore.bin
 NVRAM=/var/lib/xnulinux/xnu-nvram.bin
 ```
+
+## 5. Factory reset: `xnulinux-powerwash`
+
+The install is the directory of `DISK`. `/etc/xnulinux.conf` must name its files under these names in that directory, as
+§4 sets them up: `DISK` `mac.img`, `MAC_CONF` `mac.conf`, `SLOTS_CONF` `slots.conf`, `KEYSTORE` `xnu-keystore.bin` and
+`NVRAM` `xnu-nvram.bin`; the tool refuses otherwise.
+
+```
+scripts/xnulinux-powerwash save-factory --from DIR     # keep a mkimage output as a factory image
+scripts/xnulinux-powerwash list
+scripts/xnulinux-powerwash restore --factory macos-27.3-26C62 --yes
+scripts/xnulinux-powerwash rebuild --yes [--save-factory]   # mkimage of the running slot's build, then the same swap
+```
+
+Both keep the old install as a read-only snapshot in `/var/lib/xnulinux-snapshots/pre-powerwash-<time>` (or move it
+there off btrfs; `--no-backup` drops it), with the slot firmware it booted in its `firmware-slots/`, put the clean disk
+in its place with a new key store and NVRAM, install its slot A firmware and start the service. The system version
+stays; the user, their files and settings are the factory image's. On btrfs, factory images are read-only subvolumes and
+restoring one is a reflink copy.
+
+## 6. Another host: `xnulinux-export`
+
+```
+scripts/xnulinux-export --src /var/lib/xnulinux-factory/macos-27.3-26C62 --out macos-27.3.tar.zst
+```
+
+The bundle has the sparse disk, `mac.conf`, a `slots.conf` with no trial pending, the firmware of the slots `--slot`
+picks (all with a build, the default; `good`; `A` or `B`), and boots the good slot or the one named. It also has
+`SHA256SUMS` and a `README.txt` with the steps on the other host. The key store and NVRAM stay behind. An install can be
+exported while the service is stopped; its keychain items do not open on the other host without that key store. The
+other host derives the same serial number and ECID from the disk's boot UUID unless its `/etc/xnulinux.conf` sets
+`SERIAL` and `ECID`.
