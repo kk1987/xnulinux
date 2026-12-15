@@ -149,6 +149,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 7. Sound (optional): `tools/hosted/xnu-audio/build-darwin.sh` (on the Mac, before step 3) builds the hosted system's
    speakers, which `scripts/mk-macvm-disk.sh` installs; `xnu-audio-sink` plays them through PipeWire on the Linux host
    (see its README).
+8. Host directories (optional): `tools/hosted/xnu-nfsd` shares directories of the Linux host with the hosted system over
+   NFSv3, as a user service of the host user (see its README).
 
 ## Release downloads
 
@@ -178,6 +180,7 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
 | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
 | `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only | Build, disk, boot, debugging and test tools; documentation |
+| `tools/hosted/xnu-nfsd/` | MIT | The host-directory NFS server; MIT because the Go NFS libraries it links are Apache-2.0 |
 
 `xnu.ko` is on the XNU side of the line: it runs XNU's code in its own address space, so it is APSL-2.0 like XNU, and
 Linux reports it as a non-GPL module (`MODULE_LICENSE("Proprietary")`, which taints the kernel as ZFS does). It must not

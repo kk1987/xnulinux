@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# xnu-nfsd as a user service of the host user whose directories it shares (README.md):
+#   install -D -m 644 xnu-nfsd.service ~/.config/systemd/user/xnu-nfsd.service
+#   systemctl --user enable --now xnu-nfsd
+[Unit]
+Description=xnulinux NFSv3 server for the directories in ~/.config/xnu-nfsd/exports (192.168.77.1:12049)
+
+[Service]
+ExecStart=%h/.local/bin/xnu-nfsd -listen 192.168.77.1:12049
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
