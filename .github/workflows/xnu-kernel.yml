@@ -69,7 +69,7 @@ jobs:
           print(f'{len(want)} patches applied; kernel of {len(d)} bytes built and installed')
           PY
       - name: The kexts
-        # vm-xnu-rebuild.sh leaves a kext that does not compile out of the collection and goes on: here that is an error
+        # a kext that does not compile stops vm-xnu-rebuild.sh unless KEXT_LENIENT=1, which leaves it out: never here
         run: |
           if grep -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; then exit 1; fi
           for j in kexts/*/*.json; do

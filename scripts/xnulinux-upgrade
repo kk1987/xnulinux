@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Install another macOS build into the inactive A/B slot of the running disk and boot it on trial (docs/ab-upgrade.md).
+
+Usage:
+  scripts/xnulinux-upgrade --version 27.2.1 [--slot B] [--try 2] [--no-reboot] [--mark-good]
+  scripts/xnulinux-upgrade --version latest
+  scripts/xnulinux-upgrade --ipsw URL|FILE
+
+  1. Picks the slot that is neither booted nor GOOD_SLOT (scripts/xnulinux-slot), and refuses while a trial boot is
+     pending: mark-good or rollback first.
+  2. Fetches the build's kernelcache, static trust cache, OS image and cryptexes into IPSW_CACHE/<BUILD>, decrypting the
+     AEA images (scripts/ipsw-tool.py).
+  3. Builds the slot's kc.bin and kernel.macho into /lib/firmware/xnu/slots/<SLOT>/ (scripts/build-slot.sh) and installs
+     its trust cache, with the local cdhashes added.
+  4. Serves the images read-only to the running guest over a private xnu-nfsd (no copy into the disk) and stages the slot
+     there (tools/hosted/xnu-stage-slot.py).
+  5. Records the slot in slots.conf and arms a trial boot (--try N); a failed boot counts down to GOOD_SLOT.
+  6. Unless --no-reboot, restarts xnulinux.service and checks that the guest runs the new build.
+
+Run as the user xnulinux.service runs as; /lib/firmware is written through sudo. Settings from /etc/xnulinux.conf:
+GUEST_SSH, IPSW_CACHE, SLOTS_CONF, BUILD_IMAGE (scripts/xnulinux_host.py).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from xnulinux_host import (FIRMWARE, REPO_ROOT, build_slot, conf, fetch_ipsw, guest_ssh, install_trustcache,
+                           ipsw_cache, ipsw_components, nfs_export, refuse_root, restart_service, scp, ssh)
+
+NFSD_PORT = 12050
+
+
+def run(cmd: list[str], capture: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=True, capture_output=capture, text=capture)
+
+
+def slot_get(slots_conf: str, key: str) -> str:
+    return run([str(REPO_ROOT / "scripts/xnulinux-slot"), "--conf", slots_conf, "get", key], capture=True).stdout.strip()
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Install another macOS build into the inactive A/B slot")
+    p.add_argument("--version", help="Target macOS version or build (e.g. 27.2.1, 27.3, latest)")
+    p.add_argument("--ipsw", help="Direct IPSW URL or local .ipsw path")
+    p.add_argument("--slot", choices=["A", "B", "a", "b"], help="Target slot (default: the inactive one)")
+    p.add_argument("--conf", help="Path to slots.conf (default: SLOTS_CONF of /etc/xnulinux.conf)")
+    p.add_argument("--guest", help="Guest SSH target (default: GUEST_SSH of /etc/xnulinux.conf)")
+    p.add_argument("--try", dest="try_count", type=int, default=2, help="Trial boot count before auto-rollback")
+    p.add_argument("--amfi-platform", type=int, default=0, help="Override AMFI_PLATFORM (default: macOS major version)")
+    p.add_argument("--no-reboot", action="store_true", help="Stage and arm slot without restarting xnulinux.service")
+    p.add_argument("--mark-good", action="store_true", help="Automatically mark slot GOOD after post-reboot verification")
+    args = p.parse_args()
+    refuse_root()
+
+    if not args.version and not args.ipsw:
+        sys.exit("xnulinux-upgrade: pass --version <ver|latest> or --ipsw <url|path>")
+    args.conf = args.conf or conf("SLOTS_CONF")["SLOTS_CONF"]
+    if not args.conf:
+        sys.exit("xnulinux-upgrade: /etc/xnulinux.conf sets no SLOTS_CONF and --conf was not given")
+    args.guest = args.guest or guest_ssh()
+
+    # The target is neither the booted slot nor the fallback: while a trial is pending, the other slot is GOOD_SLOT,
+    # whose snapshot and cryptex volume an upgrade would replace before arming a trial that falls back to it
+    pending = slot_get(args.conf, "PENDING_SLOT")
+    if pending:
+        sys.exit(f"xnulinux-upgrade: a trial boot of slot {pending} is pending: run `scripts/xnulinux-slot mark-good` "
+                 "or `scripts/xnulinux-slot rollback` first")
+    inactive = run([str(REPO_ROOT / "scripts/xnulinux-slot"), "--conf", args.conf, "inactive"], capture=True).stdout.strip()
+    slot = args.slot.upper() if args.slot else inactive
+    active, good = slot_get(args.conf, "ACTIVE_SLOT"), slot_get(args.conf, "GOOD_SLOT")
+    if slot in (active, good):
+        sys.exit(f"xnulinux-upgrade: slot {slot} is the {'booted' if slot == active else 'good'} slot: "
+                 "an upgrade goes into the other one")
+
+    cryptex_uuid = slot_get(args.conf, f"SLOT_{slot}_CRYPTEX_UUID")
+    if not cryptex_uuid:
+        sys.exit(f"xnulinux-upgrade: SLOT_{slot}_CRYPTEX_UUID is not configured in {args.conf}")
+    booted_snapshot = slot_get(args.conf, f"SLOT_{active}_SNAPSHOT")
+    if not booted_snapshot:
+        sys.exit(f"xnulinux-upgrade: the booted slot {active} has no SNAPSHOT in {args.conf}: the guest must run from a "
+                 "slot to stage the other one")
+    old_snapshot = slot_get(args.conf, f"SLOT_{slot}_SNAPSHOT")
+
+    # Step 1: Inspect IPSW metadata and fetch/decrypt components
+    print(f"=== [1/5] Fetching IPSW components for target Slot {slot} ===", flush=True)
+    if args.ipsw:
+        tool = [sys.executable, str(REPO_ROOT / "scripts/ipsw-tool.py")]
+        meta = json.loads(run([*tool, "info", "--ipsw", args.ipsw], capture=True).stdout)
+        cache_dir = ipsw_cache() / meta["build"]
+        run([*tool, "fetch", "--ipsw", args.ipsw, "--out", str(cache_dir)])
+    else:
+        meta, cache_dir = fetch_ipsw(args.version)
+    ver = meta["version"]
+    bld = meta["build"]
+    print(f"Target: macOS {ver} ({bld}) -> Slot {slot} (cache: {cache_dir})", flush=True)
+
+    # Step 2: Build target slot's kernel collection & install trustcache
+    slot_fw_dir = FIRMWARE / "xnu/slots" / slot
+    run(["sudo", "mkdir", "-p", str(slot_fw_dir)])
+    amfi_plat = args.amfi_platform or int(ver.split(".", 1)[0])
+    print(f"=== [2/5] Building Slot {slot} kernel collection (AMFI_PLATFORM={amfi_plat}) ===", flush=True)
+    build_slot(cache_dir, slot_fw_dir, amfi_plat)
+    with tempfile.TemporaryDirectory(prefix="xnu-upgrade-") as tmp:
+        tc = Path(tmp) / "trustcache.bin"
+        install_trustcache(cache_dir, tc)
+        run(["sudo", "install", "-m", "644", str(tc), str(slot_fw_dir / "trustcache.bin")])
+
+    # Step 3: Stage OS snapshot & Cryptex-<SLOT> volume inside live guest over temporary NFS export
+    snap_name = f"com.apple.os.update-xnulinux-{slot}-{bld}"
+    print(f"=== [3/5] Staging macOS {ver} ({bld}) into Slot {slot} inside live guest ===", flush=True)
+    dmgs = ipsw_components(cache_dir)
+    guest_mnt = f"/var/tmp/xnu-ipsw-{bld}"
+    guest_scripts = {"xnu-stage-slot.py": "/var/tmp/xnu-stage-slot.py", "xnu_guest_fs.py": "/var/tmp/xnu_guest_fs.py"}
+    for name, dst in guest_scripts.items():
+        scp(REPO_ROOT / "tools/hosted" / name, args.guest, dst)
+    with nfs_export(cache_dir, args.guest, guest_mnt, NFSD_PORT):
+        stage_cmd = (
+            f"python3 {guest_scripts['xnu-stage-slot.py']} "
+            f"--slot {slot} --build {shlex.quote(bld)} --cryptex-uuid {shlex.quote(cryptex_uuid)} "
+            f"--booted-snapshot {shlex.quote(booted_snapshot)} "
+            f"--os-dmg {shlex.quote(guest_mnt + '/' + dmgs['os'])} "
+            f"--cryptex-os-dmg {shlex.quote(guest_mnt + '/' + dmgs['cryptex_os'])} "
+            f"--cryptex-app-dmg {shlex.quote(guest_mnt + '/' + dmgs['cryptex_app'])}"
+        )
+        if old_snapshot and old_snapshot != snap_name:
+            stage_cmd += f" --old-snapshot {shlex.quote(old_snapshot)}"
+        ssh(args.guest, stage_cmd)
+    ssh(args.guest, "rm " + " ".join(guest_scripts.values()))
+
+    # Step 4: Update slots.conf and arm trial boot
+    print(f"=== [4/5] Updating {args.conf} and arming trial boot of Slot {slot} ===", flush=True)
+    run([
+        str(REPO_ROOT / "scripts/xnulinux-slot"), "--conf", args.conf, "set", slot,
+        "--version", ver,
+        "--build", bld,
+        "--image", f"xnu/slots/{slot}/kc.bin",
+        "--trustcache", f"xnu/slots/{slot}/trustcache.bin",
+        "--snapshot", snap_name,
+        "--cryptex-uuid", cryptex_uuid,
+    ])
+    run([
+        str(REPO_ROOT / "scripts/xnulinux-slot"), "--conf", args.conf, "switch", slot,
+        "--try", str(args.try_count),
+    ])
+    run([str(REPO_ROOT / "scripts/xnulinux-slot"), "--conf", args.conf, "status"])
+
+    if args.no_reboot:
+        print("Staged with --no-reboot. Run `sudo systemctl restart xnulinux` to boot the new slot.")
+        return 0
+
+    # Step 5: Restart xnulinux.service and verify live boot
+    print(f"=== [5/5] Restarting xnulinux.service to boot Slot {slot} (macOS {ver} {bld}) ===", flush=True)
+    restart_service(args.guest)
+    v_out = ssh(
+        args.guest,
+        "sw_vers && echo --- && mount | grep -E ' on / |Cryptexes' && echo --- && diskutil apfs listSnapshots / | grep Name:",
+        capture=True,
+    ).stdout
+    print(v_out, flush=True)
+    if bld not in v_out:
+        sys.exit(f"xnulinux-upgrade: guest booted but build {bld} not found in sw_vers (possible auto-rollback!)")
+    if args.mark_good:
+        run([str(REPO_ROOT / "scripts/xnulinux-slot"), "--conf", args.conf, "mark-good", slot])
+    else:
+        print(f"Slot {slot} (macOS {ver} {bld}) is live in trial mode. Run `scripts/xnulinux-slot mark-good` once verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
