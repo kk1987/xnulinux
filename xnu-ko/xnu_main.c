@@ -230,10 +230,13 @@ static void *ks_file;
 static char *nvram;		/* persistent 64 KiB CHRP NVRAM file (loaded into /chosen/nvram-proxy-data, written via LINUX64_CALL_NVRAM_RW) */
 module_param(nvram, charp, 0444);
 static void *nv_file;
-/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
+/* The hosted system's block disks (kexts/XnuDisk: IOKit media, e.g. APFS containers), read-write (LINUX64_CALL_DISK_*) */
 static char *disk;
 module_param(disk, charp, 0444);
-static void *dk_file; static fki_u64 dk_size;
+static char *disk2;
+module_param(disk2, charp, 0444);
+static void *dk_file[LINUX64_DISK_MAX_UNITS];
+static fki_u64 dk_size[LINUX64_DISK_MAX_UNITS];
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
@@ -979,10 +982,12 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 static __attribute__((__noinline__)) void xnu_handle_disk_submit(struct linux64_disk_submit_req *q)
 {
 	struct fki_disk_seg host_segs[FKI_DISK_MAX_SEGS];
+	void *f;
 	unsigned int i;
 
 	if (!q) return;
-	if (!dk_file || el0_mode || !img.region.va) { q->result = -95; return; }
+	f = (q->unit < LINUX64_DISK_MAX_UNITS) ? dk_file[q->unit] : 0;
+	if (!f || el0_mode || !img.region.va) { q->result = -95; return; }
 	if (!q->segs || q->nsegs == 0 || q->nsegs > FKI_DISK_MAX_SEGS) { q->result = -22; return; }
 	for (i = 0; i < q->nsegs; i++) {
 		u64_t pa = q->segs[i].pa, slen = q->segs[i].len;
@@ -994,7 +999,7 @@ static __attribute__((__noinline__)) void xnu_handle_disk_submit(struct linux64_
 		host_segs[i].host_va = (char *)img.region.va + (pa - img.region.pa);
 		host_segs[i].len = (unsigned long)slen;
 	}
-	q->result = fki_disk_submit(dk_file, (int)q->write, q->off, q->tag, host_segs, q->nsegs);
+	q->result = fki_disk_submit(f, (int)q->write, q->off, q->tag, host_segs, q->nsegs);
 }
 
 static __attribute__((__noinline__)) void xnu_handle_disk_poll(struct linux64_disk_poll_req *q)
@@ -1268,24 +1273,28 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (q) q->result = fki_hostcall(q->req, (unsigned long)q->len, q->reply, (unsigned long)q->max);
 		return 0;
 	}
-	if (call == LINUX64_CALL_DISK_SIZE) {		/* the block disk's size in bytes into *a1, 0 when there is none */
-		if (a1) *(u64_t *)a1 = dk_file ? dk_size : 0;
+	if (call == LINUX64_CALL_DISK_SIZE) {		/* block disk unit a2 size in bytes into *a1, 0 when none */
+		void *f = (a2 < LINUX64_DISK_MAX_UNITS) ? dk_file[a2] : 0;
+		if (a1) *(u64_t *)a1 = f ? dk_size[a2] : 0;
 		return 0;
 	}
-	if (call == LINUX64_CALL_DISK_RW) {		/* block disk I/O: q->result = bytes moved or -errno */
+	if (call == LINUX64_CALL_DISK_RW) {		/* block disk unit a2 I/O: q->result = bytes moved or -errno */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
-		if (q) q->result = dk_file ? fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
+		void *f = (a2 < LINUX64_DISK_MAX_UNITS) ? dk_file[a2] : 0;
+		if (q) q->result = f ? fki_file_rw(f, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
 		if (q && q->result > 0)
 			acct_disk_cpu[in_c] += (unsigned long)q->result;
 		return 0;
 	}
-	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
-		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
+	if (call == LINUX64_CALL_DISK_SYNC) {		/* block disk unit a2 to stable storage: *a1 = 0 or -errno */
+		void *f = (a2 < LINUX64_DISK_MAX_UNITS) ? dk_file[a2] : 0;
+		if (a1) *(long long *)a1 = f ? fki_file_sync(f) : -6;
 		return 0;
 	}
-	if (call == LINUX64_CALL_DISK_DISCARD) {	/* punch hole [off, off+len) on the system disk */
+	if (call == LINUX64_CALL_DISK_DISCARD) {	/* punch hole [off, off+len) on block disk unit a2 */
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
-		if (q) q->result = dk_file ? fki_file_discard(dk_file, q->off, (unsigned long)q->len) : -6;
+		void *f = (a2 < LINUX64_DISK_MAX_UNITS) ? dk_file[a2] : 0;
+		if (q) q->result = f ? fki_file_discard(f, q->off, (unsigned long)q->len) : -6;
 		return 0;
 	}
 	if (call == LINUX64_CALL_DISK_SUBMIT) {		/* async zero-copy scatter-gather disk I/O */
@@ -3041,7 +3050,9 @@ static void xnu_cleanup(void)
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (nv_file) { fki_file_close(nv_file); nv_file = 0; }
-	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
+	for (int i = 0; i < LINUX64_DISK_MAX_UNITS; i++) {
+		if (dk_file[i]) { fki_file_close(dk_file[i]); dk_file[i] = 0; dk_size[i] = 0; }
+	}
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
 	xnu_dev_events = 0;
@@ -3106,9 +3117,14 @@ static int __init xnu_init(void)
 		if (!in_file) logs("xnu: cannot open input_in");
 	}
 	if (disk) {
-		dk_file = fki_file_open(disk, 1, &dk_size);
-		if (!dk_file) { logs("xnu: cannot open the block disk"); err = -2; goto fail; }
-		logkv("xnu: block disk bytes", dk_size);
+		dk_file[0] = fki_file_open(disk, 1, &dk_size[0]);
+		if (!dk_file[0]) { logs("xnu: cannot open the block disk"); err = -2; goto fail; }
+		logkv("xnu: block disk bytes", dk_size[0]);
+	}
+	if (disk2 && disk2[0]) {
+		dk_file[1] = fki_file_open(disk2, 1, &dk_size[1]);
+		if (!dk_file[1]) { logs("xnu: cannot open the secondary block disk (disk2)"); err = -2; goto fail; }
+		logkv("xnu: block disk 2 bytes", dk_size[1]);
 	}
 	if (hostdisk) {
 		hd_file = fki_file_open(hostdisk, hostdisk_rw, &hd_size);
