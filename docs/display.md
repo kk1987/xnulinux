@@ -4,6 +4,11 @@
 The hosted system has one display, `kexts/XnuDisplay`. Its framebuffer is memory `xnu.ko` reserves in XNU's boot data;
 WindowServer's frames reach the host in one of two ways, and the display's mode can be changed while the system runs.
 
+XnuDisplay is an `IOMobileFramebufferLegacy` of the collection's IOMobileGraphicsFamily and uses fields of it and of its
+swap requests that no header has. Their offsets change between macOS builds: XnuDisplay knows those of macOS 27.2 and
+27.2.1 and those of 27.3, tells them apart by the family's instance size, and does not start on another build (its log
+line gives the size).
+
 ## Modes
 
 `xnu.ko` starts the display at `fb_width` x `fb_height` (1280 x 800) and reserves room for modes up to `fb_max_width` x
