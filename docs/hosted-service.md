@@ -29,6 +29,7 @@ None of it is Apple's, and every artifact comes with its source.
 | `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates; a host without the kernel's headers reuses the `fki.ko` and `xnu.ko` in the tree when `modinfo` shows they were built for the running kernel). Do not ship it prebuilt inside a kernel package |
 | `xnudrmd` | `gpu/xnu-drm/xnudrmd.c` | GPL-2.0-only | the GPU bridge's Linux service (a virtio-gpu Venus render node, or another through virglrenderer: `xnudrmd_virgl.c`) |
 | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
+| A/B slots and disk tools | `scripts/xnulinux-slot`, `xnulinux-upgrade`, `xnulinux-mkimage`, `build-slot.sh`, `ipsw-tool.py`; `tools/hosted/xnu-stage-slot.py`, `xnu-mkimage-guest.py`, `xnu_guest_fs.py`, `xnu-apfs/` | GPL-2.0-only | slot switching with a trial boot and rollback, in-place macOS upgrades and new disks (`docs/ab-upgrade.md`); the IPSW they read is Apple's and is downloaded by the user |
 | host shares | `tools/hosted/xnu-nfsd/` | GPL-2.0-only | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
@@ -146,7 +147,9 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    `xnu.ko`.
 4. **macOS updates.** The user's disk and kernel collection must come from the builds the kit supports. When we
    ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
-   macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
+   macOS's Software Update must stay off: an updated disk will not match the kernel collection. A host with the XNU
+   build tree updates in place instead: `scripts/xnulinux-upgrade` builds the new build's collection and installs it
+   into the disk's other A/B slot, with a trial boot and rollback (`docs/ab-upgrade.md`). If the disk's build is
    older than the kernelcache's, set `AMFI_PLATFORM` (default 27, the 27.3 disk's; `scripts/kc-amfi-platform.py`; 26 for a 27.0.1 disk) when running
    `link.sh`.
 
@@ -155,7 +158,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | Gap | Effect on the service |
 |---|---|
 | PureDarwin's userland `libcorecrypto` is PureDarwin's unaudited interim fork (§2.3) | replace it on the PureDarwin disk before offering it for anything that keeps secrets |
-| Making the macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`) | users need a Mac to make their macOS disk; a Linux disk maker (from the IPSW's APFS images) would remove that. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
+| Making the first macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`) | users need a Mac to make their first macOS disk. Once one runs, `xnulinux-mkimage` makes further disks from an IPSW in the running guest (`docs/ab-upgrade.md`); a disk maker that needs no running macOS would remove the Mac. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
 | One kit per macOS build, fixed segment slots | each macOS release needs a new kit before users can update |
 | AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. With `amfi_get_out_of_my_way` the Sandbox kext turns off its app protection policy (`disabling app protection policy because amfi_get_out_of_my_way is set` at boot), so TCC's file protections are off: any process reads `~/Documents`, `~/Desktop`, `~/Downloads` and `~/Library/Mail` without a prompt, the kernel never asks `tccd` for them, and an app that asks for these folders sees them stay undecided. State this in the service's documentation (`docs/production.md` §3) |
 | The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |

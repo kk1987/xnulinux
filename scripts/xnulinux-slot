@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host A/B slot manager for xnulinux (/var/lib/xnulinux/slots.conf).
+"""Host A/B slot manager for xnulinux (the slots.conf that SLOTS_CONF in /etc/xnulinux.conf names).
 
 Manages dual macOS system slots (A and B), each with its own kernel collection,
 static trustcache, APFS root snapshot name, and dedicated APFS Cryptex volume UUID.
 Supports trial boots (--try N) with automatic panic/failure rollback driven by
 scripts/xnulinux-boot.sh.
+
+The slot file is --conf, else $SLOTS_CONF, else SLOTS_CONF of /etc/xnulinux.conf. Run as the user xnulinux.service runs
+as, who owns it; only _boot-failed, which xnulinux-boot.sh calls as that user whoever it is, also runs as root.
 """
 
 from __future__ import annotations
@@ -17,7 +20,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-DEFAULT_CONF = "/var/lib/xnulinux/slots.conf"
+from xnulinux_host import CONF, conf, refuse_root
+
 VALID_SLOTS = ("A", "B")
 SLOT_FIELDS = ("VERSION", "BUILD", "IMAGE", "TRUSTCACHE", "SNAPSHOT", "CRYPTEX_UUID")
 TOP_FIELDS = ("ACTIVE_SLOT", "GOOD_SLOT", "PENDING_SLOT", "TRIES_LEFT")
@@ -326,7 +330,7 @@ def cmd_get(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Manage xnulinux A/B macOS slots")
-    p.add_argument("--conf", default=os.environ.get("SLOTS_CONF", DEFAULT_CONF), help="Path to slots.conf")
+    p.add_argument("--conf", help="Path to slots.conf (default: $SLOTS_CONF, else SLOTS_CONF of /etc/xnulinux.conf)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Show A/B slot status")
@@ -369,6 +373,11 @@ def main() -> int:
     pf.add_argument("rc")
 
     args = p.parse_args()
+    if args.cmd != "_boot-failed":
+        refuse_root()
+    args.conf = args.conf or os.environ.get("SLOTS_CONF") or conf("SLOTS_CONF")["SLOTS_CONF"]
+    if not args.conf:
+        sys.exit(f"xnulinux-slot: {CONF} sets no SLOTS_CONF, and neither --conf nor $SLOTS_CONF names the slot file")
     handlers = {
         "status": cmd_status,
         "inactive": cmd_inactive,

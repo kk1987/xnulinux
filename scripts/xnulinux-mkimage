@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Make a new macOS disk from an IPSW in the running guest, on its second disk (docs/ab-upgrade.md).
+
+Usage:
+  scripts/xnulinux-mkimage --version 27.3 --out DIR [options]
+  scripts/xnulinux-mkimage --ipsw-dir IPSW_CACHE/26C62 --out DIR [options]
+
+DIR gets mac.img (sparse, an Apple silicon partition table), mac.conf, slots.conf (slot A), build-info.json and
+slots/A/{kc.bin,kernel.macho,trustcache.bin}. The guest is restarted with mac.img as its second disk (DISK2, xnu.ko
+disk2=) and makes the disk there (tools/hosted/xnu-mkimage-guest.py): it needs /usr/local/libexec/xnu-apfs, whose cdhash
+is in the running trust cache (tools/hosted/xnu-apfs). Afterwards the guest restarts on its own disk.
+
+Run as the user xnulinux.service runs as. Settings from /etc/xnulinux.conf: GUEST_SSH, IPSW_CACHE, BUILD_IMAGE
+(scripts/xnulinux_host.py). The disk is installed by pointing DISK, MAC_CONF, SLOTS_CONF, KEYSTORE and NVRAM at
+DIR/{mac.img,mac.conf,slots.conf,xnu-keystore.bin,xnu-nvram.bin} and copying DIR/slots/A to /lib/firmware/xnu/slots/A
+(docs/ab-upgrade.md, "A host's first slot disk").
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+from xnulinux_host import (REPO_ROOT, build_slot, conf, disk_in_use, fetch_ipsw, guest_ssh, install_trustcache,
+                           ipsw_components, nfs_export, refuse_root, restart_service, scp, ssh)
+
+NFSD_PORT = 12051
+OUT_FILES = ("mac.img", "mac.conf", "slots.conf", "build-info.json")  # with slots/A: what mkimage writes into --out
+DISK2_DROPIN_DIR = Path("/run/systemd/system/xnulinux.service.d")
+DISK2_DROPIN_FILE = DISK2_DROPIN_DIR / "disk2.conf"
+
+
+def parse_size_bytes(spec: str) -> int:
+    s = spec.strip().upper()
+    mult = 1
+    if s.endswith("G") or s.endswith("GB") or s.endswith("GIB"):
+        mult = 1024 ** 3
+        s = s.rstrip("GIB")
+    elif s.endswith("M") or s.endswith("MB") or s.endswith("MIB"):
+        mult = 1024 ** 2
+        s = s.rstrip("MIB")
+    elif s.endswith("T") or s.endswith("TB") or s.endswith("TIB"):
+        mult = 1024 ** 4
+        s = s.rstrip("TIB")
+    val = int(s)
+    return val * mult
+
+
+def write_apple_silicon_gpt(img_path: Path, total_bytes: int, blk_size: int = 512) -> None:
+    """Write a standards-compliant Protective MBR + Primary & Backup Apple Silicon 3-partition GPT."""
+    total_lbas = total_bytes // blk_size
+    isc_lbas = (500 * 1024 * 1024) // blk_size
+    recov_mib = 5120 if total_bytes >= 80 * (1024 ** 3) else 512
+    recov_lbas = (recov_mib * 1024 * 1024) // blk_size
+
+    first_usable = 34
+    last_usable = total_lbas - 34
+    p1_start = 40
+    p1_end = p1_start + isc_lbas - 1
+    p2_start = p1_end + 1
+    p3_end = (last_usable & ~7) - 1
+    p3_start = (p3_end - recov_lbas + 1) & ~7
+    p2_end = p3_start - 1
+
+    parts = [
+        (uuid.UUID("69646961-6700-11AA-AA11-00306543ECAC"), uuid.uuid4(), p1_start, p1_end, "iBootSystemContainer"),
+        # Start p2 as Apple_HFS so apfs.kext doesn't pre-claim it before `diskutil apfs createContainer`
+        # cleanly formats it and switches its GPT type to Apple_APFS (7C3457EF-...).
+        (uuid.UUID("48465300-0000-11AA-AA11-00306543ECAC"), uuid.uuid4(), p2_start, p2_end, "Container"),
+        (uuid.UUID("52637672-7900-11AA-AA11-00306543ECAC"), uuid.uuid4(), p3_start, p3_end, "RecoveryOSContainer"),
+    ]
+
+    num_entries = 128
+    ent_size = 128
+    entries = bytearray(num_entries * ent_size)
+    for idx, (tguid, uguid, s_lba, e_lba, name) in enumerate(parts):
+        name_utf16 = name.encode("utf-16le")[:72].ljust(72, b"\x00")
+        ent = struct.pack("<16s16sQQQ72s", tguid.bytes_le, uguid.bytes_le, s_lba, e_lba, 0, name_utf16)
+        entries[idx * ent_size : (idx + 1) * ent_size] = ent
+
+    entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+    disk_guid = uuid.uuid4().bytes_le
+
+    def make_hdr(cur_lba: int, bak_lba: int, part_lba: int) -> bytes:
+        hdr_no_crc = struct.pack(
+            "<8sIIIIQQQQ16sQIII",
+            b"EFI PART", 0x00010000, 92, 0, 0,
+            cur_lba, bak_lba, first_usable, last_usable,
+            disk_guid, part_lba, num_entries, ent_size, entries_crc,
+        )
+        hcrc = zlib.crc32(hdr_no_crc) & 0xFFFFFFFF
+        hdr = hdr_no_crc[:16] + struct.pack("<I", hcrc) + hdr_no_crc[20:]
+        return hdr.ljust(blk_size, b"\x00")
+
+    # Protective MBR (LBA 0)
+    mbr = bytearray(blk_size)
+    mbr_lba_count = min(total_lbas - 1, 0xFFFFFFFF)
+    mbr[446:462] = struct.pack("<BBBBBBBBII", 0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF, 1, mbr_lba_count)
+    mbr[510:512] = b"\x55\xAA"
+
+    primary_hdr = make_hdr(1, total_lbas - 1, 2)
+    backup_hdr = make_hdr(total_lbas - 1, 1, total_lbas - 33)
+
+    with open(img_path, "r+b") as f:
+        f.seek(0)
+        f.write(mbr)
+        f.write(primary_hdr)
+        f.write(entries)
+        f.seek((total_lbas - 33) * blk_size)
+        f.write(entries)
+        f.write(backup_hdr)
+
+
+def _apfs_fletcher64(blk: bytes) -> int:
+    s1, s2 = 0, 0
+    for (w,) in struct.iter_unpack("<I", blk[8:]):
+        s1 = (s1 + w) % 0xFFFFFFFF
+        s2 = (s2 + s1) % 0xFFFFFFFF
+    c1 = 0xFFFFFFFF - ((s1 + s2) % 0xFFFFFFFF)
+    c2 = 0xFFFFFFFF - ((s1 + c1) % 0xFFFFFFFF)
+    return (c2 << 32) | c1
+
+
+def _apfs_omap_walk(f, p_off: int, bsz: int, node_paddr: int, out: dict[int, tuple[int, int]]) -> None:
+    f.seek(p_off + node_paddr * bsz)
+    bt = f.read(bsz)
+    flags, level, nkeys, toff, tlen = struct.unpack_from("<HHIHH", bt, 32)
+    is_root = bool(flags & 1)
+    is_fixed = bool(flags & 4)
+    base_k = 56 + toff + tlen
+    base_v = bsz - (40 if is_root else 0)
+    for i in range(nkeys):
+        if is_fixed:
+            ko, vo = struct.unpack_from("<HH", bt, 56 + toff + i * 4)
+        else:
+            ko, _, vo, _ = struct.unpack_from("<HHHH", bt, 56 + toff + i * 8)
+        oid, xid = struct.unpack_from("<QQ", bt, base_k + ko)
+        if level > 0:
+            (child_paddr,) = struct.unpack_from("<Q", bt, base_v - vo)
+            _apfs_omap_walk(f, p_off, bsz, child_paddr, out)
+        else:
+            _, _, paddr = struct.unpack_from("<IIQ", bt, base_v - vo)
+            if oid not in out or xid > out[oid][0]:
+                out[oid] = (xid, paddr)
+
+
+def link_apfs_volume_group(img_path: Path, sys_uuid_str: str, data_uuid_str: str) -> None:
+    """Link ASR-restored System volume and Data volume into an APFS Volume Group (UUID = data_uuid)."""
+    sys_uuid = uuid.UUID(sys_uuid_str)
+    data_uuid = uuid.UUID(data_uuid_str)
+    with open(img_path, "r+b") as f:
+        # Locate partition 2 (main APFS container) from primary GPT
+        f.seek(512)
+        hdr = f.read(92)
+        part_lba, num_p, ent_sz = struct.unpack_from("<QII", hdr, 72)
+        f.seek(part_lba * 512 + ent_sz)  # entry index 1 = partition 2
+        p2_start = struct.unpack_from("<Q", f.read(ent_sz), 32)[0]
+        p_off = p2_start * 512
+
+        f.seek(p_off)
+        nxsb = f.read(4096)
+        if nxsb[32:36] != b"NXSB":
+            raise RuntimeError(f"Expected NXSB at partition 2 offset {p_off:#x}")
+        bsz = struct.unpack_from("<I", nxsb, 36)[0]
+        xp_cnt, _, xp_base = struct.unpack_from("<IIQ", nxsb, 104)
+        best_xid, best_nx = 0, nxsb
+        for i in range(xp_cnt & 0x7FFFFFFF):
+            f.seek(p_off + (xp_base + i) * bsz)
+            blk = f.read(bsz)
+            if blk[32:36] == b"NXSB":
+                x = struct.unpack_from("<Q", blk, 16)[0]
+                if x > best_xid:
+                    best_xid, best_nx = x, blk
+
+        nx_omap_oid = struct.unpack_from("<Q", best_nx, 160)[0]
+        fs_oids = [x for x in struct.unpack_from("<100Q", best_nx, 184) if x]
+        f.seek(p_off + nx_omap_oid * bsz)
+        om = f.read(bsz)
+        om_tree_oid = struct.unpack_from("<Q", om, 48)[0]
+
+        oid_to_paddr: dict[int, tuple[int, int]] = {}
+        _apfs_omap_walk(f, p_off, bsz, om_tree_oid, oid_to_paddr)
+
+        linked = set()
+        for oid in fs_oids:
+            if oid not in oid_to_paddr:
+                continue
+            paddr = oid_to_paddr[oid][1]
+            f.seek(p_off + paddr * bsz)
+            sb = bytearray(f.read(bsz))
+            if sb[32:36] != b"APSB":
+                continue
+            vu = uuid.UUID(bytes=bytes(sb[240:256]))
+            if vu not in (sys_uuid, data_uuid):
+                continue
+            orig_ck = struct.unpack_from("<Q", sb, 0)[0]
+            if orig_ck != _apfs_fletcher64(bytes(sb)):
+                raise RuntimeError(f"APSB Fletcher-64 checksum mismatch for volume {vu}")
+            sb[1008:1024] = data_uuid.bytes
+            struct.pack_into("<Q", sb, 0, _apfs_fletcher64(bytes(sb)))
+            f.seek(p_off + paddr * bsz)
+            f.write(sb)
+            linked.add(vu)
+
+        if linked != {sys_uuid, data_uuid}:
+            raise RuntimeError(f"Failed to link both System & Data volumes into Volume Group (linked={linked})")
+        f.flush()
+        os.fsync(f.fileno())
+    print(f"  [apfs] linked System ({sys_uuid_str}) + Data ({data_uuid_str}) into Volume Group {data_uuid_str}", flush=True)
+
+
+def attach_disk2(img_path: Path, guest: str) -> None:
+    """Restart the guest with img_path as its second disk (DISK2 of xnulinux-boot.sh, a runtime drop-in)."""
+    print(f"=== [3/6] Attaching {img_path} as disk2= on xnulinux.service ===", flush=True)
+    subprocess.run(["sudo", "mkdir", "-p", str(DISK2_DROPIN_DIR)], check=True)
+    subprocess.run(["sudo", "tee", str(DISK2_DROPIN_FILE)], input=f'[Service]\nEnvironment="DISK2={img_path}"\n'.encode(),
+                   stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+    restart_service(guest)
+    for _ in range(30):  # XnuDisk publishes the second disk after BSD is up
+        if ssh(guest, "diskutil info -all | grep -q 'xnulinux Disk 2'",
+               check=False).returncode == 0:
+            return
+        time.sleep(1)
+    sys.exit("xnulinux-mkimage: the guest shows no 'xnulinux Disk 2' 30 s after it booted")
+
+
+def detach_disk2(guest: str, *, restart: bool) -> None:
+    print("=== [6/6] Detaching disk2= and restoring xnulinux.service ===", flush=True)
+    subprocess.run(["sudo", "rm", "-f", str(DISK2_DROPIN_FILE)], check=True)
+    subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+    if restart:
+        restart_service(guest)
+    else:
+        subprocess.run(["sudo", "systemctl", "stop", "xnulinux.service"], check=True)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Build a fresh standalone macOS disk image without a Mac")
+    p.add_argument("--version", default="", help="Target macOS version or build (e.g. 27.3, 26C62, latest)")
+    p.add_argument("--ipsw-dir", default="", help="Use an existing fetched IPSW cache directory directly")
+    p.add_argument("--out", required=True, help="Output directory for mac.img, mac.conf, slots.conf, and slots/A/")
+    p.add_argument("--size", default="64G", help="Virtual disk size (default: 64G, min 40G)")
+    p.add_argument("--user", default="xnu", help="Local admin username (default: xnu)")
+    p.add_argument("--password", default="xnulinux", help="Local admin password (default: xnulinux)")
+    p.add_argument("--ssh-pubkey", default="", help="Optional SSH public key file to authorize & enable sshd")
+    p.add_argument("--guest", help="Guest SSH target (default: GUEST_SSH of /etc/xnulinux.conf)")
+    p.add_argument("--kc-prebuilt", default="", help="Reuse kc.bin & kernel.macho from this directory (the same build's slot) instead of building them")
+    p.add_argument("--amfi-platform", type=int, default=0, help="Override AMFI_PLATFORM (default: macOS major version)")
+    p.add_argument("--no-guest-tools", action="store_true",
+                   help="Do not install the running guest's Metal plugin and audio driver on the new disk")
+    p.add_argument("--no-restore-service", action="store_true", help="Leave xnulinux.service stopped at the end instead of restarting it")
+    p.add_argument("--force", action="store_true", help="Replace the files of an earlier mkimage in --out")
+    args = p.parse_args()
+    refuse_root()
+
+    if bool(args.ipsw_dir) == bool(args.version):
+        sys.exit("xnulinux-mkimage: specify one of --version <VER|BUILD|latest> or --ipsw-dir <DIR>")
+    guest = args.guest or guest_ssh()
+
+    size_bytes = parse_size_bytes(args.size)
+    if size_bytes < 40 * (1024 ** 3):
+        sys.exit(f"xnulinux-mkimage: --size {args.size} is too small (minimum 40G)")
+
+    out_dir = Path(args.out).resolve()
+    disk = conf("DISK")["DISK"]
+    if disk and Path(disk).resolve().parent == out_dir:
+        sys.exit(f"xnulinux-mkimage: {out_dir} holds the install (DISK in /etc/xnulinux.conf): "
+                 "make the new disk elsewhere")
+    if disk_in_use(out_dir / "mac.img"):
+        sys.exit(f"xnulinux-mkimage: the running guest has {out_dir / 'mac.img'} open")
+    earlier = [out_dir / f for f in (*OUT_FILES, "slots/A") if (out_dir / f).exists()]
+    if earlier:
+        if not args.force:
+            sys.exit(f"xnulinux-mkimage: {out_dir} has the files of an earlier image ({', '.join(map(str, earlier))}): "
+                     "--force replaces them")
+        for f in earlier:
+            if f.is_dir():
+                shutil.rmtree(f)
+            else:
+                f.unlink()
+
+    ssh_pubkey_str = ""
+    if args.ssh_pubkey:
+        pk_path = Path(args.ssh_pubkey).expanduser()
+        if not pk_path.is_file():
+            sys.exit(f"xnulinux-mkimage: --ssh-pubkey not found: {pk_path}")
+        ssh_pubkey_str = pk_path.read_text().strip()
+
+    # Step 1: Fetch / locate IPSW artifacts
+    if args.ipsw_dir:
+        cache_dir = Path(args.ipsw_dir).resolve()
+        manifest_path = cache_dir / "manifest.json"
+        if not manifest_path.is_file():
+            sys.exit(f"xnulinux-mkimage: missing manifest.json in {cache_dir}")
+        meta = json.loads(manifest_path.read_text())
+        print(f"=== [1/6] Using IPSW cache {cache_dir} (macOS {meta['version']} {meta['build']}) ===", flush=True)
+    else:
+        print(f"=== [1/6] Fetching macOS {args.version} IPSW artifacts ===", flush=True)
+        meta, cache_dir = fetch_ipsw(args.version)
+    ver, bld = meta["version"], meta["build"]
+    dmgs = ipsw_components(cache_dir)
+
+    # Step 2: Build or copy Slot A KC + trustcache
+    slot_a_dir = out_dir / "slots" / "A"
+    slot_a_dir.mkdir(parents=True)
+    if args.kc_prebuilt:
+        pre = Path(args.kc_prebuilt).resolve()
+        print(f"=== [2/6] Copying prebuilt KC from {pre} ===", flush=True)
+        shutil.copy2(pre / "kc.bin", slot_a_dir / "kc.bin")
+        shutil.copy2(pre / "kernel.macho", slot_a_dir / "kernel.macho")
+    else:
+        amfi_plat = args.amfi_platform or int(ver.split(".", 1)[0])
+        print(f"=== [2/6] Building Slot A kernel collection for macOS {ver} ({bld}, AMFI_PLATFORM={amfi_plat}) ===", flush=True)
+        build_slot(cache_dir, slot_a_dir, amfi_plat)
+    install_trustcache(cache_dir, slot_a_dir / "trustcache.bin")
+
+    # Create sparse target disk image with Apple Silicon 3-partition GPT
+    img_path = out_dir / "mac.img"
+    with open(img_path, "wb") as f:
+        f.truncate(size_bytes)
+    write_apple_silicon_gpt(img_path, size_bytes)
+    print(f"  [image] created sparse {img_path} ({size_bytes / (1024**3):.1f} GiB) with Apple Silicon GPT", flush=True)
+
+    # Step 3: Attach disk2= and run guest builder over temporary NFS
+    guest_mnt = "/var/tmp/xnu-mkimage-ipsw"
+    guest_files = {"xnu-mkimage-guest.py": "/var/tmp/xnu-mkimage-guest.py", "xnu_guest_fs.py": "/var/tmp/xnu_guest_fs.py",
+                   "gui-user.py": "/var/tmp/xnu-mkimage-gui-user.py"}
+    guest_json = "/var/tmp/xnu-mkimage-result.json"
+    try:
+        attach_disk2(img_path, guest)
+        print(f"=== [4/6] Serving {cache_dir} read-only via xnu-nfsd (port {NFSD_PORT}) ===", flush=True)
+        for name, dst in guest_files.items():
+            scp(REPO_ROOT / "tools/hosted" / name, guest, dst)
+        with nfs_export(cache_dir, guest, guest_mnt, NFSD_PORT):
+            print("=== [5/6] Building fresh macOS disk image inside guest ===", flush=True)
+            cmd_parts = [
+                "python3", guest_files["xnu-mkimage-guest.py"],
+                "--os-dmg", shlex.quote(f"{guest_mnt}/{dmgs['os']}"),
+                "--cryptex-os-dmg", shlex.quote(f"{guest_mnt}/{dmgs['cryptex_os']}"),
+                "--cryptex-app-dmg", shlex.quote(f"{guest_mnt}/{dmgs['cryptex_app']}"),
+                "--gui-user-script", guest_files["gui-user.py"],
+                "--out-json", guest_json,
+                "--user", shlex.quote(args.user),
+                "--password", shlex.quote(args.password),
+            ]
+            if ssh_pubkey_str:
+                cmd_parts += ["--ssh-pubkey", shlex.quote(ssh_pubkey_str)]
+            if args.no_guest_tools:
+                cmd_parts.append("--no-guest-tools")
+            ssh(guest, " ".join(cmd_parts))
+        result = json.loads(ssh(guest, f"cat {guest_json}", capture=True).stdout)
+        ssh(guest, "rm " + " ".join([*guest_files.values(), guest_json]))
+    finally:
+        detach_disk2(guest, restart=not args.no_restore_service)
+
+    # Finalize APFS Volume Group (System + Data share BOOT_UUID) on the quiesced image
+    link_apfs_volume_group(img_path, result["root_uuid"], result["boot_uuid"])
+
+    (out_dir / "mac.conf").write_text(f"ROOT_UUID={result['root_uuid']}\nBOOT_UUID={result['boot_uuid']}\n")
+    slots_conf = str(out_dir / "slots.conf")
+    slot_tool = str(REPO_ROOT / "scripts/xnulinux-slot")
+    subprocess.run([slot_tool, "--conf", slots_conf, "init", "--active", "A", "--version", result["version"],
+                    "--build", result["build"], "--snapshot", result["snapshot"],
+                    "--cryptex-a", result["cryptex_a_uuid"], "--cryptex-b", result["cryptex_b_uuid"]],
+                   check=True, stdout=subprocess.DEVNULL)
+    (out_dir / "build-info.json").write_text(json.dumps(result, indent=2) + "\n")
+
+    print("\n=== Fresh macOS image ready ===", flush=True)
+    print(f"  Output dir : {out_dir}")
+    print(f"  macOS      : {result['version']} ({result['build']})")
+    print(f"  User       : {result['user']} (auto-login enabled)")
+    print(f"  ROOT_UUID  : {result['root_uuid']}")
+    print(f"  BOOT_UUID  : {result['boot_uuid']}")
+    print(f"  Snapshot   : {result['snapshot']}")
+    print(f"  Cryptex-A  : {result['cryptex_a_uuid']}")
+    print(f"  Cryptex-B  : {result['cryptex_b_uuid']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

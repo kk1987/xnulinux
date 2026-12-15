@@ -8,7 +8,11 @@ set -e -o pipefail	# a failed kernel build stops here: never repackage the previ
 POC=${POC:-$(cd "$(dirname "$0")/.." && pwd)}	# this repository: its patches, kexts and linker
 cd ~/w/dvm
 # A release kit uses a temporary kernelcache for slot placement and leaves the combined link to the user.
-KC=${KERNELCACHE_FOR_KIT:-out/kc/kc27.bin}
+# An A/B slot's collection (scripts/build-slot.sh): KC_IN is that macOS build's kernelcache, OUT_DIR the slot's directory
+# instead of /lib/firmware/xnu.
+KC=${KERNELCACHE_FOR_KIT:-${KC_IN:-out/kc/kc27.bin}}
+OUT_DIR=${OUT_DIR:-/lib/firmware/xnu}
+JOBS=${JOBS:-12}	# the kernel build's jobs
 if [ -n "${KERNELCACHE_FOR_KIT:-}" ] && [ ! -s "$KC" ]; then
   echo "$KC: missing kernelcache for kit slot placement" >&2
   exit 1
@@ -53,9 +57,9 @@ mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
 # the measuring link, without slots (k27/segaddrs.sh is this script's output): slots left from an earlier kernel can be too
 # small for this one, and ld stops on them. The measured kernel is moved aside, where nothing packages it
 : > k27/segaddrs.sh
-t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
+t=$SECONDS; JOBS=$JOBS bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 mv out/k27/kernel-k27.macho out/k27/kernel-measure.macho
-sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
+sudo mkdir -p "$OUT_DIR"	# where xnu.ko takes the kernel and the collection from: a new host has none
 # the kernel's slots in the collection, from layout.json and the measured kernel's sizes; with the kernelcache the script
 # also checks that layout.json is of that one's macOS build
 SLOTS_OF=(); [ -e "$KC" ] && SLOTS_OF=(--kernelcache "$KC")
@@ -64,7 +68,7 @@ python3 "$POC"/scripts/free-kc/kernel-slots.py "$POC"/scripts/free-kc/layout.jso
 rm out/k27/kernel-measure.macho
 [ -s k27/segaddrs.sh ] || { echo "k27/segaddrs.sh: kernel-slots.py wrote no slots" >&2; exit 1; }
 echo "linking the kernel at its slots"
-JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
+JOBS=$JOBS bash k27/build-kernel27.sh 2>&1 | tail -3
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
 # kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm, XnuChan and
 # XnuShm too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
@@ -111,8 +115,8 @@ if [ -e "$KC" ] && [ -z "${KERNELCACHE_FOR_KIT:-}" ]; then
   # carry their own (a macOS 27.0.1 disk's carry 26 where 27.3's AMFI expects 27: AMFI_PLATFORM=26; 27.3's own disk carries 27).
   # SLOT_KC=1: a collection that boots an A/B slot, whose APFS roots from the slot's snapshot (docs/ab-upgrade.md)
   python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-27} ${SLOT_KC:+--root-snapshot}
-  sudo cp out/k27/kc-k27.bin /lib/firmware/xnu/kc.bin
+  sudo cp out/k27/kc-k27.bin "$OUT_DIR/kc.bin"
 fi
 ls -la out/k27/kernel-k27.macho
-sudo cp out/k27/kernel-k27.macho /lib/firmware/xnu/kernel.macho
+sudo cp out/k27/kernel-k27.macho "$OUT_DIR/kernel.macho"
 sync	# the VM may be stopped from the host right after (tart/krunkit stop): unsynced pages of the collection would be lost
