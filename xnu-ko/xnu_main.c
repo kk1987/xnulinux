@@ -40,6 +40,8 @@ static int quiet_line(const char *l, unsigned n)
 	}
 	for (unsigned k = 0; k + 18 <= n; k++)	/* "... triggered unnest of range ..." */
 		if (!x_strncmp(l + k, "triggered unnest", 16)) return 1;
+	for (unsigned k = 0; k + 28 <= n; k++)	/* AppleVPCredentialManager's noisy non-fatal accounting macro */
+		if (!x_strncmp(l + k, "AssertMacros: _allocatedMem.", 28)) return 1;
 	return 0;
 }
 /*
@@ -1297,32 +1299,43 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		return 0;
 	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE) {		/* XNU console bytes (/dev/console): line-buffered into the host log */
-		static char line[1000]; static unsigned n;
-		const char *b = (const char *)a1; unsigned long i;
-		for (i = 0; b && i < a2; i++) {
-			char c = b[i];
-			if (c == '\r') continue;
-			if (c != '\n') line[n++] = c;
-			if (c == '\n' || n == sizeof(line) - 1) {
-				static char m[1024]; unsigned j = 0, k;
-				const char *p = "darwin console: ";
-				while (*p) m[j++] = *p++;
-				for (k = 0; k < n; k++) m[j++] = line[k];
-				m[j] = 0;
-				/* quiet_console: launchd's and AppleImage4's chatter (thousands of lines a second) stays out */
-				if (!(quiet_console && quiet_line(line, n)))
-					logs(m);
-				n = 0;
+		static char line[1000]; static unsigned n; static volatile int cons_lock;
+		const char *b = (const char *)a1; unsigned long i = 0;
+		while (b && i < a2) {
+			char m[1024]; unsigned len = 0; int do_log = 0;
+			while (__atomic_test_and_set(&cons_lock, __ATOMIC_ACQUIRE)) {}
+			for (; i < a2; i++) {
+				char c = b[i];
+				if (c == '\r') continue;
+				if (c != '\n' && n < sizeof(line) - 1) line[n++] = c;
+				if (c == '\n' || n >= sizeof(line) - 1) {
+					i++;
+					len = n;
+					n = 0;
+					if (!(quiet_console && quiet_line(line, len))) {
+						static const char p[] = "darwin console: ";
+						unsigned j = 0, k;
+						for (k = 0; k < sizeof(p) - 1; k++) m[j++] = p[k];
+						for (k = 0; k < len && j < sizeof(m) - 1; k++) m[j++] = line[k];
+						m[j] = 0;
+						do_log = 1;
+					}
+					break;
+				}
 			}
-		}
-		/* a prompt (a write that ends in "# ", "$ " or "> " without a newline): show it now */
-		if (n >= 2 && line[n - 1] == ' ' && (line[n - 2] == '#' || line[n - 2] == '$' || line[n - 2] == '>')) {
-			static char m[1024]; unsigned j = 0, k;
-			const char *p = "darwin console: ";
-			while (*p) m[j++] = *p++;
-			for (k = 0; k < n; k++) m[j++] = line[k];
-			m[j] = 0; n = 0;
-			logs(m);
+			/* a prompt (a write that ends in "# ", "$ " or "> " without a newline): show it now */
+			if (!do_log && i >= a2 && n >= 2 && line[n - 1] == ' ' &&
+			    (line[n - 2] == '#' || line[n - 2] == '$' || line[n - 2] == '>')) {
+				static const char p[] = "darwin console: ";
+				unsigned j = 0, k;
+				len = n; n = 0;
+				for (k = 0; k < sizeof(p) - 1; k++) m[j++] = p[k];
+				for (k = 0; k < len && j < sizeof(m) - 1; k++) m[j++] = line[k];
+				m[j] = 0;
+				do_log = 1;
+			}
+			__atomic_clear(&cons_lock, __ATOMIC_RELEASE);
+			if (do_log) logs(m);
 		}
 		return 0;
 	}
