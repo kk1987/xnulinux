@@ -135,6 +135,8 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_WINDOWEVENT_EXPOSED       3u
 #define SDL_WINDOWEVENT_RESIZED       5u
 #define SDL_WINDOWEVENT_SIZE_CHANGED  6u
+#define SDL_WINDOWEVENT_ENTER         10u
+#define SDL_WINDOWEVENT_LEAVE         11u
 #define SDL_WINDOWEVENT_FOCUS_GAINED  12u
 #define SDL_WINDOWEVENT_FOCUS_LOST    13u
 
@@ -535,6 +537,7 @@ struct viewer_input {
 	void *win;
 	int fullscreen;
 	int win_focused;
+	int enter_motion_pending; /* next SDL_MOUSEMOTION is the synthetic one from wl_pointer.enter */
 	int wl_hotkeys_active;
 	int rel_grab;
 	int kbd_grab;
@@ -644,10 +647,12 @@ struct tp_ctx {
 	int min_x, max_x, min_y, max_y;
 	volatile sig_atomic_t want_grab;
 	volatile sig_atomic_t is_grabbed;
-	/* Set by the touchpad thread after a 3-finger swipe ran a KWin shortcut (Overview, Grid View, another desktop):
-	 * the touchpad is released to KWin, which shows its own UI while the viewer keeps the focus. Cleared by the main
-	 * thread on the next host pointer event in the window or focus change, which means KWin is done. */
+	/* Set by the touchpad thread after a 3-finger swipe ran a KWin shortcut (Overview, Grid View, another desktop),
+	 * or by the main thread on F12 / Ctrl+Alt+arrows / focus while a KWin overlay is active: the touchpad stays
+	 * released to KWin while the viewer may still have focus. Cleared by the main thread once KWin's overlay is
+	 * gone and a genuine in-window host pointer/wheel/key event arrives (or on focus gain with no KWin overlay). */
 	volatile sig_atomic_t suspended;
+	uint64_t yield_until_ns;/* monotonic_ns() grace deadline after an explicit KWin yield (atomic cross-thread) */
 	int debug;		/* XNU_TOUCHPAD_DEBUG=1: log grabs, finger-count changes and what the guest is sent */
 	int peer_resync;	/* XNU_TOUCHPAD_PEER_RESYNC=0 turns the peer resync kick off (A/B testing) */
 	int palm_enabled;	/* XNU_TOUCHPAD_PALM=0 disables 3-layer palm rejection (default 1) */
@@ -1281,6 +1286,7 @@ struct wl_hotkeys {
 
 static void release_held_mods(struct viewer_input *vi);
 static void tp_set_want_grab(struct tp_ctx *tp, int want);
+static void tp_suspend_for_kwin(struct tp_ctx *tp, uint64_t now_ns);
 static struct tp_ctx *g_tp;
 
 /* Inject a synthetic modifier+key chord directly into macOS /dev/xnu-input (Linux KEY_* codes, pre-swap). */
@@ -1453,10 +1459,8 @@ static void switch_back_to_linux(struct viewer_input *vi)
 		release_held_mods(vi);
 		release_held_media(vi);
 	}
-	if (g_tp) {
-		g_tp->suspended = 1;
-		tp_set_want_grab(g_tp, 0);
-	}
+	if (g_tp)
+		tp_suspend_for_kwin(g_tp, monotonic_ns());
 	int desk = 1;
 	const char *rdir = getenv("XDG_RUNTIME_DIR");
 	char path[256];
@@ -1783,6 +1787,19 @@ static void tp_set_want_grab(struct tp_ctx *tp, int want)
 		tp->want_grab = want;
 		tp_wake(tp);
 	}
+}
+
+/* Grace period after an explicit KWin yield (F12, Ctrl+Alt+arrows, 3-finger KWin swipe) so KWin has time to switch
+ * desktops or activate Overview before incidental pointer motion re-grabs the touchpad. */
+#define TP_KWIN_YIELD_NS 250000000ULL
+
+static void tp_suspend_for_kwin(struct tp_ctx *tp, uint64_t now_ns)
+{
+	if (!tp)
+		return;
+	__atomic_store_n(&tp->yield_until_ns, now_ns + TP_KWIN_YIELD_NS, __ATOMIC_RELEASE);
+	tp->suspended = 1;
+	tp_set_want_grab(tp, 0);
 }
 
 static int sdl_scancode_is_typing(uint32_t sc)
@@ -2170,10 +2187,11 @@ static void *touchpad_thread(void *arg)
 				/* Every release goes through here: focus loss, the KWin suspend after a 3-finger swipe,
 				 * Ctrl+Alt+arrows, SIGUSR1 and keyboard-grab changes all only clear want_grab. */
 				tp_release_guest_touches(tp, guest_active, &guest_button);
+				int susp = tp->suspended;
 				if (tp->debug)
-					tp_log_state(tp->suspended ? "released (KWin)" : "released", slots, button, guest_active,
+					tp_log_state(susp ? "released (KWin)" : "released", slots, button, guest_active,
 						     guest_button, 0);
-				if (tp_handover_release(tp->tp_fd, &tp->ho, tp->suspended ? "release, KWin" : "release") < 0 &&
+				if (tp_handover_release(tp->tp_fd, &tp->ho, susp ? "release, KWin" : "release") < 0 &&
 				    errno == ENODEV) {
 					tp_lost(tp, &grabbed, guest_active, &guest_button);
 					continue;
@@ -2311,6 +2329,9 @@ static void *touchpad_thread(void *arg)
 								/* KWin's Overview or Grid View is up, or another desktop: it needs the touchpad
 								 * and the viewer may still have the focus. */
 								ran_shortcut = 0;
+								__atomic_store_n(&tp->yield_until_ns,
+										 monotonic_ns() + TP_KWIN_YIELD_NS,
+										 __ATOMIC_RELEASE);
 								tp->suspended = 1;
 								tp->want_grab = 0;
 								break;
@@ -2494,6 +2515,116 @@ static void flush_motion(struct viewer_input *vi, int coord_w, int coord_h,
 	}
 }
 
+/*
+ * Query KWin's org.kde.kwin.Effects.activeEffects over session D-Bus via dlopen("libsystemd.so.0") (no build
+ * dependency, ~0.2 ms roundtrip, 100 ms timeout).
+ *
+ * When the user switches virtual desktops inside KWin Overview (e.g. clicking VD2 in the top bar while Overview stays
+ * open), KWin activates the fullscreen viewer on VD2 (wl_keyboard.enter -> SDL_WINDOWEVENT_FOCUS_GAINED) and
+ * PointerInputRedirection::update() sends wl_pointer.enter (which SDL3 turns into SDL_WINDOWEVENT_ENTER + a synthetic
+ * SDL_MOUSEMOTION) even though Overview still owns the screen and input. Querying activeEffects tells us authoritatively
+ * whether a fullscreen KWin overlay effect is active; on non-KDE compositors or if D-Bus is unavailable it returns -1
+ * and the viewer falls back to the compositor-agnostic pointer filter.
+ */
+struct kwin_overlay {
+	void *lib;
+	void *bus; /* sd_bus * */
+	int tried_dlopen;
+	uint64_t retry_after_ns;
+	uint64_t last_active_ns;
+	int last_result;
+	int (*open_user)(void **ret);
+	int (*set_timeout)(void *bus, uint64_t usec);
+	int (*get_strv)(void *bus, const char *dest, const char *path, const char *iface,
+			const char *member, void *reterr, char ***ret);
+	void *(*flush_close_unref)(void *bus);
+};
+
+static int kwin_effect_blocks_grab(const char *name)
+{
+	if (!name)
+		return 0;
+	return strcmp(name, "overview") == 0 ||
+	       strcmp(name, "windowview") == 0 ||
+	       strcmp(name, "tileseditor") == 0 ||
+	       strcmp(name, "cube") == 0 ||
+	       strcmp(name, "desktopgrid") == 0 ||
+	       strcmp(name, "logout") == 0 ||
+	       strcmp(name, "sessionquit") == 0 ||
+	       strcmp(name, "colorpicker") == 0;
+}
+
+/* Returns 1 if a fullscreen KWin overlay effect is active, 0 if KWin reports none, -1 if unavailable. */
+static int kwin_overlay_is_active(struct kwin_overlay *ko, uint64_t now_ns, int allow_cache)
+{
+	if (!ko)
+		return -1;
+	if (allow_cache && ko->last_result == 1 && now_ns >= ko->last_active_ns &&
+	    (now_ns - ko->last_active_ns) < 15000000ULL)
+		return 1;
+	if (!ko->tried_dlopen) {
+		ko->tried_dlopen = 1;
+		ko->lib = dlopen("libsystemd.so.0", RTLD_LAZY | RTLD_LOCAL);
+		if (ko->lib) {
+			*(void **)(&ko->open_user) = dlsym(ko->lib, "sd_bus_open_user");
+			*(void **)(&ko->set_timeout) = dlsym(ko->lib, "sd_bus_set_method_call_timeout");
+			*(void **)(&ko->get_strv) = dlsym(ko->lib, "sd_bus_get_property_strv");
+			*(void **)(&ko->flush_close_unref) = dlsym(ko->lib, "sd_bus_flush_close_unref");
+			if (!ko->open_user || !ko->get_strv || !ko->flush_close_unref) {
+				dlclose(ko->lib);
+				ko->lib = NULL;
+			}
+		}
+	}
+	if (!ko->lib)
+		return -1;
+	if (!ko->bus) {
+		if (now_ns < ko->retry_after_ns)
+			return -1;
+		if (ko->open_user(&ko->bus) < 0 || !ko->bus) {
+			ko->bus = NULL;
+			ko->retry_after_ns = now_ns + 5000000000ULL;
+			return -1;
+		}
+		if (ko->set_timeout)
+			ko->set_timeout(ko->bus, 100000ULL); /* 100 ms max so a wedged compositor never stalls the viewer */
+	}
+	char **effects = NULL;
+	int rc = ko->get_strv(ko->bus, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects",
+			      "activeEffects", NULL, &effects);
+	if (rc < 0) {
+		ko->flush_close_unref(ko->bus);
+		ko->bus = NULL;
+		ko->retry_after_ns = now_ns + 5000000000ULL;
+		ko->last_result = -1;
+		return -1;
+	}
+	int active = 0;
+	if (effects) {
+		for (size_t i = 0; effects[i]; i++) {
+			if (!active && kwin_effect_blocks_grab(effects[i]))
+				active = 1;
+			free(effects[i]);
+		}
+		free(effects);
+	}
+	ko->last_result = active;
+	if (active)
+		ko->last_active_ns = now_ns;
+	return active;
+}
+
+static void kwin_overlay_destroy(struct kwin_overlay *ko)
+{
+	if (!ko)
+		return;
+	if (ko->bus && ko->flush_close_unref)
+		ko->flush_close_unref(ko->bus);
+	if (ko->lib)
+		dlclose(ko->lib);
+	memset(ko, 0, sizeof(*ko));
+}
+
 /* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
  * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
 static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
@@ -2501,7 +2632,10 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 	if (sdl->GetWindowFlags) {
 		uint32_t fl = sdl->GetWindowFlags(vi->win);
 		vi->fullscreen = (fl & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
-		vi->win_focused = (fl & SDL_WINDOW_INPUT_FOCUS) != 0;
+		/* Do NOT overwrite vi->win_focused from GetWindowFlags(): SDL updates window flags while pumping
+		 * Wayland events, before SDL_WINDOWEVENT_FOCUS_GAINED is dequeued. Reading it here on an earlier
+		 * window event (ENTER/EXPOSED/FOCUS_LOST) would observe win_focused=1 before FOCUS_GAINED has
+		 * checked KWin's overlay state or set suspended=1, grabbing the touchpad prematurely. */
 	}
 	int grab = vi->fullscreen || vi->kbd_grab;
 	int show_grab_title = !vi->fullscreen && vi->kbd_grab;
@@ -2513,6 +2647,121 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 	}
 	if (g_tp)
 		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
+}
+
+static void handle_window_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
+				uint8_t wev, int *force_full, int *need_coord_refresh, uint64_t now_ns)
+{
+	if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
+		vi->win_focused = 0;
+		vi->enter_motion_pending = 0;
+		release_held_mods(vi);
+		release_held_buttons(vi);
+		release_held_media(vi);
+		note_viewer_focus(0);
+		/* The key-ups these wait for go to whichever window has the focus now; left set, they
+		 * would swallow the release of the next press of that key and leave it down in macOS. */
+		vi->suppress_kwin_up = 0;
+		vi->suppress_g_up = 0;
+		vi->suppress_f_up = 0;
+		if (g_tp) {
+			__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+			/* Stay suspended while unfocused so no intermediate window event before the next
+			 * FOCUS_GAINED can ever grab the touchpad. */
+			g_tp->suspended = 1;
+		}
+	} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
+		vi->win_focused = 1;
+		note_viewer_focus(1);
+		if (g_tp) {
+			/* KWin can hand the window focus while Overview or Grid View is still on screen (switching
+			 * to VD2 inside Overview, or a 4-finger swipe on another desktop): keep the touchpad
+			 * suspended whenever a KWin overlay is active (or compositor state is unknown). When KWin
+			 * confirms no overlay is active (e.g. F12 straight to macOS), grab immediately so
+			 * multi-finger gestures work without a prior 1-finger move. */
+			int ov = kwin_overlay_is_active(ko, now_ns, 0);
+			if (ov == 0) {
+				__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+				g_tp->suspended = 0;
+			} else {
+				g_tp->suspended = 1;
+				if (g_tp->debug)
+					fprintf(stderr, "xnu-sdl-viewer: tp focus gained: staying suspended (%s)\n",
+						ov == 1 ? "KWin overlay active" : "waiting for pointer");
+			}
+		}
+	} else if (wev == SDL_WINDOWEVENT_ENTER) {
+		vi->enter_motion_pending = 1;
+	} else if (wev == SDL_WINDOWEVENT_LEAVE) {
+		vi->enter_motion_pending = 0;
+	}
+	if (wev == SDL_WINDOWEVENT_EXPOSED ||
+	    wev == SDL_WINDOWEVENT_RESIZED ||
+	    wev == SDL_WINDOWEVENT_SIZE_CHANGED) {
+		if (force_full)
+			*force_full = 1;
+		if (need_coord_refresh)
+			*need_coord_refresh = 1;
+	}
+	apply_keyboard_grab(sdl, vi);
+}
+
+/* Filter/resume gate while raw touchpad passthrough is suspended (e.g. KWin Overview/Grid View or explicit yield).
+ * Returns 1 if the event was consumed (caller should drop it and continue), 0 to process it normally. */
+static int tp_handle_suspended_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
+				     const union sdl_event *ev, uint64_t now_ns)
+{
+	int is_enter_motion = 0;
+	if (ev->type == SDL_MOUSEMOTION && vi->enter_motion_pending) {
+		vi->enter_motion_pending = 0;
+		is_enter_motion = 1;
+	}
+
+	if (!g_tp || !g_tp->suspended || !vi->win_focused)
+		return 0;
+
+	/* Never resume on an orphan SDL_MOUSEBUTTONUP (release of a click on the Overview desktop bar), and drop it so it
+	 * does not reach macOS. */
+	if (ev->type == SDL_MOUSEBUTTONUP)
+		return 1;
+
+	int is_pointer = (ev->type == SDL_MOUSEMOTION || ev->type == SDL_MOUSEBUTTONDOWN || ev->type == SDL_MOUSEWHEEL);
+	int is_key = (ev->type == SDL_KEYDOWN && !mod_bit(ev_u32(ev, 16)) &&
+		      !(ev_u16(ev, 24) & (KMOD_CTRL | KMOD_ALT)));
+	if (!is_pointer && !is_key)
+		return 0;
+
+	uint64_t yield_until = __atomic_load_n(&g_tp->yield_until_ns, __ATOMIC_ACQUIRE);
+	if (yield_until && now_ns < yield_until)
+		return is_pointer ? 1 : 0;
+
+	int ov = kwin_overlay_is_active(ko, now_ns, 1);
+	if (ov == 1)
+		return is_pointer; /* KWin overlay is still up: keep the touchpad released */
+
+	/* wl_pointer.enter's synthetic SDL_MOUSEMOTION: KWin sends it on a desktop switch inside Overview, while Overview
+	 * is still up, but also when Overview closes onto the viewer. Resume on it only when KWin confirms no overlay is
+	 * active; without KWin's answer it proves nothing, so wait for real pointer input. Dropped either way. */
+	if (is_enter_motion && ov != 0)
+		return 1;
+
+	/* For a key press, only auto-resume if KWin explicitly confirmed no overlay is active (non-KWin stays
+	 * pointer-gated), and let the key itself proceed to macOS. */
+	if (is_key) {
+		if (ov == 0) {
+			__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+			g_tp->suspended = 0;
+			apply_keyboard_grab(sdl, vi);
+		}
+		return 0;
+	}
+
+	/* Genuine host pointer/wheel activity in the focused window with no KWin overlay active: resume touchpad
+	 * passthrough and drop this wake-up event so it does not warp the guest cursor to the old host position. */
+	__atomic_store_n(&g_tp->yield_until_ns, 0, __ATOMIC_RELEASE);
+	g_tp->suspended = 0;
+	apply_keyboard_grab(sdl, vi);
+	return 1;
 }
 
 static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, int coord_w, int coord_h,
@@ -2732,10 +2981,8 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		    (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT)) {
 			release_held_mods(vi);
 			vi->suppress_kwin_up = sc;
-			if (g_tp) {
-				g_tp->suspended = 1;
-				tp_set_want_grab(g_tp, 0);
-			}
+			if (g_tp)
+				tp_suspend_for_kwin(g_tp, monotonic_ns());
 			tp_invoke_kwin_shortcut(sc == SDL_SCANCODE_UP ? "Overview" :
 						sc == SDL_SCANCODE_DOWN ? "Grid View" :
 						sc == SDL_SCANCODE_LEFT ? "Switch One Desktop to the Left" :
@@ -3983,11 +4230,19 @@ int main(int argc, char **argv)
 			if (tp.wake_pipe[1] >= 0) { close(tp.wake_pipe[1]); tp.wake_pipe[1] = -1; }
 		}
 	}
+	struct kwin_overlay kwin_ov = {0};
 	struct wl_hotkeys wl_hk = {0};
 	if (wl_hotkeys_init(&sdl, win, &vi, &wl_hk) == 0) {
 		vi.wl_hotkeys_active = 1;
 		wl_hk.live_flag = &vi.wl_hotkeys_active;
 	}
+	if (sdl.GetWindowFlags) {
+		uint32_t fl = sdl.GetWindowFlags(win);
+		vi.fullscreen = (fl & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+		vi.win_focused = (fl & SDL_WINDOW_INPUT_FOCUS) != 0;
+	}
+	if (g_tp)
+		g_tp->suspended = (!vi.win_focused || kwin_overlay_is_active(&kwin_ov, monotonic_ns(), 0) != 0) ? 1 : 0;
 	apply_keyboard_grab(&sdl, &vi);
 
 	const uint64_t period_ns = 1000000000ULL / (uint64_t)fps;
@@ -4060,50 +4315,13 @@ int main(int argc, char **argv)
 			}
 			if (ev.type == SDL_WINDOWEVENT) {
 				uint8_t wev = ev_u8(&ev, 12);
-				if (wev == SDL_WINDOWEVENT_FOCUS_LOST) {
-					vi.win_focused = 0;
+				if (wev == SDL_WINDOWEVENT_FOCUS_LOST)
 					flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
-					release_held_mods(&vi);
-					release_held_buttons(&vi);
-					release_held_media(&vi);
-					note_viewer_focus(0);
-					/* The key-ups these wait for go to whichever window has the focus now; left set, they
-					 * would swallow the release of the next press of that key and leave it down in macOS. */
-					vi.suppress_kwin_up = 0;
-					vi.suppress_g_up = 0;
-					vi.suppress_f_up = 0;
-					if (g_tp)
-						g_tp->suspended = 0;
-				} else if (wev == SDL_WINDOWEVENT_FOCUS_GAINED) {
-					vi.win_focused = 1;
-					note_viewer_focus(1);
-					/* KWin can hand the window the focus while its Grid View or Overview is still on
-					 * screen (a 4-finger swipe on another desktop): grabbing the touchpad then would send
-					 * the rest of the gesture, and every touch in that UI, to macOS, which opened Mission
-					 * Control and failed a 3DMark run with "Workload focus lost". Wait instead for a host
-					 * pointer event in the window, which KWin's effects don't deliver (as after a
-					 * 3-finger swipe, see struct tp_ctx's suspended). */
-					if (g_tp)
-						g_tp->suspended = 1;
-				}
-				if (wev == SDL_WINDOWEVENT_EXPOSED ||
-				    wev == SDL_WINDOWEVENT_RESIZED ||
-				    wev == SDL_WINDOWEVENT_SIZE_CHANGED) {
-					force_full = 1;
-					need_coord_refresh = 1;
-				}
-				apply_keyboard_grab(&sdl, &vi);
+				handle_window_event(&sdl, &vi, &kwin_ov, wev, &force_full, &need_coord_refresh, monotonic_ns());
 				continue;
 			}
-			if (g_tp && g_tp->suspended &&
-			    (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP)) {
-				/* The host pointer is back in the window: KWin's Overview or Grid View has closed. Take the
-				 * touchpad again, and drop this event, which would move the guest's cursor to where the host
-				 * pointer was left when the touchpad was grabbed. */
-				g_tp->suspended = 0;
-				apply_keyboard_grab(&sdl, &vi);
+			if (tp_handle_suspended_event(&sdl, &vi, &kwin_ov, &ev, monotonic_ns()))
 				continue;
-			}
 			got_input = 1;
 			if (ev.type == SDL_MOUSEMOTION) {
 				if (vi.rel_grab) {
@@ -4540,6 +4758,7 @@ int main(int argc, char **argv)
 	sdl.DestroyTexture(tex);
 	sdl.DestroyRenderer(ren);
 	wl_hotkeys_destroy(&wl_hk);
+	kwin_overlay_destroy(&kwin_ov);
 	sdl.DestroyWindow(win);
 	sdl.Quit();
 	dlclose(sdl.lib);
