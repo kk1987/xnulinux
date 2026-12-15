@@ -341,6 +341,21 @@ class Kept(unittest.TestCase):
         status, out, err = self.relink('--rebind', f'{plain + 4:#x}=_kernel_func')
         self.assertEqual((status, err), (1, f'kclink: --rebind: no pointer of a kept kext at {plain + 4:#x}\n'))
 
+    def test_rebind_by_symbol(self):
+        """--rebind BUNDLE:OLD=NEW: the kept kext's pointers to the old kernel's OLD go to NEW instead (kext one's
+        _table), its other pointers as they were."""
+        table = self.first.natives['_table'] + 8
+        status, out, err = self.relink('--rebind', f'{ONE}:_kernel_private=_kernel_func')
+        self.assertEqual((status, err), (0, ''))
+        again = self.w.collection('again.kc')
+        self.assertEqual(again.pointer(table + SLIDE), (self.ksyms2['_kernel_func'], None))
+        self.assertEqual(again.pointer(self.first.natives['_pointers'] + SLIDE), (self.ksyms2['_kernel_data'], None))
+        status, out, err = self.relink('--rebind', f'{TWO}:_kernel_private=_kernel_func')
+        self.assertEqual((status, err), (1, f'kclink: --rebind: no pointer matched {TWO}:_kernel_private\n'))
+        status, out, err = self.relink('--rebind', f'{ONE}:_kernel_private=_nowhere')
+        self.assertEqual((status, err),
+                         (1, f'kclink: --rebind {ONE}:_kernel_private=_nowhere: no _nowhere in the kernel\n'))
+
     def test_a_native_kext_beside_the_kept_ones(self):
         """In room no kept kext has, and with a key for a kept kext's personality (patch_personalities)."""
         spec = dict(SPEC_THREE, patch_personalities={ONE: {'One': {'IOProbeScore': 5000}}})
