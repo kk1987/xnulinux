@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: APSL-2.0
-// XnuDisk: the hosted macOS's internal disk, a block storage device whose blocks are a file on the Linux side.
+// XnuDisk: the hosted macOS's disks, block storage devices whose blocks are a file on the Linux side.
 //
-// The file is a whole disk as macOS makes one: a GUID partition table and an APFS container (System and Data volumes),
-// built on a macOS host with Apple's own tools (scripts/mk-macvm-disk.sh). IOStorageFamily's IOBlockStorageDriver takes
-// this device, publishes its media, the GUID partition scheme finds the container partition and APFS mounts its volumes,
-// as on a Mac's internal SSD. I/O goes through the host: xnu.ko disk=, LINUX64_CALL_DISK_RW and _SIZE in
-// bsd/kern/linux64_host.c, done synchronously through a bounce buffer (the host reads and writes the file in Linux context).
-// A write returns once it is in Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file
-// systems' barriers come down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
-// The interconnect is Virtual Interface, but PCI-Express when /chosen has a root-snapshot-name (xnu.ko root_snapshot=,
-// an A/B slot boot: docs/ab-upgrade.md): apfs.kext roots from the named snapshot, with the read-only System volume and
-// firmlinks of a Mac, only for a disk on such an interconnect.
+// Unit 0 (xnu.ko disk=) is the internal disk: a whole disk as macOS makes one, a GUID partition table and an APFS
+// container (System and Data volumes), built on a macOS host with Apple's own tools (scripts/mk-macvm-disk.sh) or by
+// xnulinux-mkimage. IOStorageFamily's IOBlockStorageDriver takes this device, publishes its media, the GUID partition
+// scheme finds the container partition and APFS mounts its volumes, as on a Mac's internal SSD. Unit 1 (xnu.ko disk2=,
+// the XnuDisk2 personality) is an external disk, "xnulinux Disk 2", which xnulinux-mkimage makes a new disk on; its
+// consumers find it by that name, never by its diskN number.
+// I/O goes through the host: LINUX64_CALL_DISK_RW and _SIZE in bsd/kern/linux64_host.c (the unit in a2), done
+// synchronously through a bounce buffer (the host reads and writes the file in Linux context), or zero-copy through
+// LINUX64_CALL_DISK_SUBMIT, whose completions one dispatcher thread hands back to each unit. A write returns once it is in
+// Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file systems' barriers come
+// down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
+// Unit 0's interconnect is Virtual Interface, but PCI-Express when /chosen has a root-snapshot-name (xnu.ko
+// root_snapshot=, an A/B slot boot: docs/ab-upgrade.md): apfs.kext roots from the named snapshot, with the read-only
+// System volume and firmlinks of a Mac, only for a disk on such an interconnect.
 // IOBlockStorageDevice.h declares some of its virtual methods (doLockUnlockMedia, reportLockability,
 // reportPollRequirements, doDiscard) only under TARGET_OS_OSX; the collection's IOStorageFamily is the macOS one, so
 // without it this class's vtable is three slots short of the family's and the family's calls land on the wrong methods
@@ -37,19 +41,20 @@ struct linux64_disk_cqe {
     int64_t result;
 };
 
-extern "C" uint64_t linux64_disk_size(void);
-extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
-extern "C" long linux64_disk_sync(void);
-extern "C" long linux64_disk_discard(unsigned long offset, unsigned long length);
-extern "C" long linux64_disk_submit(uint64_t tag, int write, uint64_t offset, const struct linux64_disk_seg *segs, uint32_t nsegs);
+extern "C" uint64_t linux64_disk_size(unsigned int unit);
+extern "C" long linux64_disk_rw(unsigned int unit, int write, void *buffer, unsigned long length, unsigned long offset);
+extern "C" long linux64_disk_sync(unsigned int unit);
+extern "C" long linux64_disk_discard(unsigned int unit, unsigned long offset, unsigned long length);
+extern "C" long linux64_disk_submit(unsigned int unit, uint64_t tag, int write, uint64_t offset, const struct linux64_disk_seg *segs, uint32_t nsegs);
 extern "C" long linux64_disk_poll(struct linux64_disk_cqe *cqes, uint32_t max);
 extern "C" int linux64_event_register(unsigned int event_mask, void (*handler)(void *), void *arg);
 
 namespace {
+constexpr unsigned kMaxUnits = 2;
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr unsigned kSlots = 8;              // concurrent sync fallback bounce slots
 constexpr IOByteCount kBounce = 512 * 1024; // the largest piece one sync upcall moves
-constexpr unsigned kAsyncSlots = 32;        // concurrent zero-copy async I/O slots (QD32)
+constexpr unsigned kAsyncSlots = 32;        // concurrent zero-copy async I/O slots (QD32) per unit
 constexpr unsigned kMaxSegs = 32;           // max physical scatter-gather segments per async I/O
 constexpr unsigned kEventDiskMask = (1U << 10); // LINUX64_EVENT_DISK
 constexpr unsigned kDiskFallbackMs = 50;
@@ -65,23 +70,28 @@ class XnuDisk : public IOBlockStorageDevice {
         UInt64 block;
         bool inUse;
     };
+    static IOLock *sCqLock;
+    static bool sCqWakePending;
+    static bool sDispatcherStarted;
+    static bool sAsyncReady;
+    static XnuDisk *sUnits[kMaxUnits];
+
+    unsigned fUnit = 0;
     UInt64 fBlocks = 0, fBlockSize = kBlockSize;
     IOLock *fLock = nullptr;
     uint8_t *fBounce[kSlots] = {};
     uint32_t fFreeMask = 0;
     IOLock *fAsyncLock = nullptr;
-    IOLock *fCqLock = nullptr;
     AsyncSlot fAsync[kAsyncSlots] = {};
     uint32_t fAsyncFreeMask = 0;
-    bool fCqWakePending = false;
-    bool fAsyncReady = false;
     bool fUnmapSupported = true;
     volatile bool fStopping = false;
     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
 
-    static void onDiskEvent(void *self);
-    static void completeThread(void *self, wait_result_t);
-    void drainCompletions();
+    static void onDiskEvent(void *);
+    static void completeThread(void *, wait_result_t);
+    static void drainCompletions();
+    static bool ensureAsyncDispatcher();
 
 public:
     bool start(IOService *provider) override;
@@ -123,15 +133,54 @@ public:
 
 OSDefineMetaClassAndStructors(XnuDisk, IOBlockStorageDevice)
 
+IOLock *XnuDisk::sCqLock = nullptr;
+bool XnuDisk::sCqWakePending = false;
+bool XnuDisk::sDispatcherStarted = false;
+bool XnuDisk::sAsyncReady = false;
+XnuDisk *XnuDisk::sUnits[kMaxUnits] = {};
+
+bool XnuDisk::ensureAsyncDispatcher()
+{
+    if (!sCqLock) {
+        IOLock *lock = IOLockAlloc();
+        if (!lock)
+            return false;
+        if (!OSCompareAndSwapPtr(nullptr, lock, (void * volatile *)&sCqLock))
+            IOLockFree(lock);
+    }
+    IOLockLock(sCqLock);
+    if (!sDispatcherStarted) {
+        sDispatcherStarted = true;
+        thread_t thread;
+        if (linux64_event_register(kEventDiskMask, onDiskEvent, nullptr) == 0) {
+            if (kernel_thread_start(&XnuDisk::completeThread, nullptr, &thread) == KERN_SUCCESS) {
+                thread_deallocate(thread);
+                sAsyncReady = true;
+            } else {
+                linux64_event_register(kEventDiskMask, nullptr, nullptr);
+            }
+        }
+    }
+    bool ready = sAsyncReady;
+    IOLockUnlock(sCqLock);
+    return ready;
+}
+
 bool XnuDisk::start(IOService *provider)
 {
-    UInt64 bytes = linux64_disk_size();
+    if (OSNumber *unitNum = OSDynamicCast(OSNumber, getProperty("XnuDiskUnit")))
+        fUnit = unitNum->unsigned32BitValue();
+    if (fUnit >= kMaxUnits)
+        return false;
+    if (fUnit == 1)
+        snprintf(fProduct, sizeof(fProduct), "xnulinux Disk 2");
+
+    UInt64 bytes = linux64_disk_size(fUnit);
     if (bytes < 2 * 4096 || !IOBlockStorageDevice::start(provider))
         return false;
     fLock = IOLockAlloc();
     fAsyncLock = IOLockAlloc();
-    fCqLock = IOLockAlloc();
-    if (!fLock || !fAsyncLock || !fCqLock)
+    if (!fLock || !fAsyncLock)
         return false;
     fAsyncFreeMask = 0xffffffffU;
     for (unsigned i = 0; i < kSlots; i++) {
@@ -141,8 +190,8 @@ bool XnuDisk::start(IOService *provider)
         fFreeMask |= (1u << i);
     }
     // ... or 4096, when the GPT header (LBA 1) is at byte 4096 and not at 512
-    if (linux64_disk_rw(0, fBounce[0], 8, 4096) == 8 && !memcmp(fBounce[0], "EFI PART", 8) &&
-        !(linux64_disk_rw(0, fBounce[0], 8, 512) == 8 && !memcmp(fBounce[0], "EFI PART", 8)))
+    if (linux64_disk_rw(fUnit, 0, fBounce[0], 8, 4096) == 8 && !memcmp(fBounce[0], "EFI PART", 8) &&
+        !(linux64_disk_rw(fUnit, 0, fBounce[0], 8, 512) == 8 && !memcmp(fBounce[0], "EFI PART", 8)))
         fBlockSize = 4096;
     fBlocks = bytes / fBlockSize;
     // Advertise UNMAP / TRIM support so APFS issues doUnmap() to punch holes in the host image file.
@@ -151,20 +200,22 @@ bool XnuDisk::start(IOService *provider)
         setProperty(kIOStorageFeaturesKey, features);
         features->release();
     }
-    // an internal disk, as the Mac's own: APFS and the system treat the container on it as the boot disk's
+    // Unit 0 is the internal boot disk; unit 1 (disk2=) is an external auxiliary virtual disk so APFS/macOS
+    // never confuses it with the internal boot container.
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
     if (protocol && device) {
-        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        IORegistryEntry *chosen = (fUnit == 0) ? IORegistryEntry::fromPath("/chosen", gIODTPlane) : nullptr;
         OSData *rootSnap = chosen ? OSDynamicCast(OSData, chosen->getProperty("root-snapshot-name")) : nullptr;
         bool hasRootSnap = rootSnap && rootSnap->getLength() > 1 && ((const char *)rootSnap->getBytesNoCopy())[0] != 0;
         OSString *interconnect = OSString::withCString(
-            hasRootSnap ? kIOPropertyPhysicalInterconnectTypePCIExpress : kIOPropertyPhysicalInterconnectTypeVirtual);
-        OSString *internal = OSString::withCString(kIOPropertyInternalKey);
+            (fUnit == 0 && hasRootSnap) ? kIOPropertyPhysicalInterconnectTypePCIExpress : kIOPropertyPhysicalInterconnectTypeVirtual);
+        OSString *location = OSString::withCString(
+            (fUnit == 0) ? kIOPropertyInternalKey : kIOPropertyExternalKey);
         OSString *product = OSString::withCString(fProduct);
         OSString *vendor = OSString::withCString(fVendor);
         protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect);
-        protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
+        protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location);
         device->setObject(kIOPropertyProductNameKey, product);
         device->setObject(kIOPropertyVendorNameKey, vendor);
         OSData *medium = chosen ? OSDynamicCast(OSData, chosen->getProperty("disk-medium-type")) : nullptr;
@@ -178,12 +229,20 @@ bool XnuDisk::start(IOService *provider)
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
         OSSafeReleaseNULL(interconnect);
-        OSSafeReleaseNULL(internal);
+        OSSafeReleaseNULL(location);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(vendor);
     }
     OSSafeReleaseNULL(protocol);
     OSSafeReleaseNULL(device);
+
+    bool asyncReady = ensureAsyncDispatcher();
+    if (sCqLock) {
+        IOLockLock(sCqLock);
+        sUnits[fUnit] = this;
+        IOLockUnlock(sCqLock);
+    }
+
     /*
      * The disk is published once the IOBSD resource is (bsd_init's IOKitBSDInit publishes it, then waits for the root
      * disk). Published earlier, it can deadlock the boot: APFS starts the first container's volumes holding its lock and
@@ -193,16 +252,6 @@ bool XnuDisk::start(IOService *provider)
      * appears in its own time; ours hangs off IOResources and appears at once.
      */
     thread_t thread;
-    if (linux64_event_register(kEventDiskMask, onDiskEvent, this) == 0) {
-        retain();   // the completion thread's, released when it ends (after stop())
-        if (kernel_thread_start(&XnuDisk::completeThread, this, &thread) == KERN_SUCCESS) {
-            thread_deallocate(thread);
-            fAsyncReady = true;
-        } else {
-            linux64_event_register(kEventDiskMask, nullptr, nullptr);
-            release();
-        }
-    }
     retain();
     if (kernel_thread_start(&XnuDisk::publishAfterBSD, this, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
@@ -210,34 +259,33 @@ bool XnuDisk::start(IOService *provider)
         release();
         registerService();
     }
-    IOLog("XnuDisk: %llu blocks of %llu bytes (%llu MB, %s)\n", fBlocks, fBlockSize, bytes >> 20,
-          fAsyncReady ? "async zero-copy QD32" : "sync bounce");
+    IOLog("XnuDisk[%u]: %llu blocks of %llu bytes (%llu MB, %s)\n", fUnit, fBlocks, fBlockSize, bytes >> 20,
+          asyncReady ? "async zero-copy QD32" : "sync bounce");
     return true;
 }
 
 void XnuDisk::stop(IOService *provider)
 {
     fStopping = true;
-    if (fAsyncReady) {
-        linux64_event_register(kEventDiskMask, nullptr, nullptr);
-        fAsyncReady = false;
-    }
-    if (fCqLock) {
-        IOLockLock(fCqLock);
-        fCqWakePending = true;
-        IOLockWakeup(fCqLock, &fCqWakePending, false);
-        IOLockUnlock(fCqLock);
+    if (sCqLock) {
+        IOLockLock(sCqLock);
+        if (fUnit < kMaxUnits && sUnits[fUnit] == this)
+            sUnits[fUnit] = nullptr;
+        sCqWakePending = true;
+        IOLockWakeup(sCqLock, &sCqWakePending, false);
+        IOLockUnlock(sCqLock);
     }
     IOBlockStorageDevice::stop(provider);
 }
 
-void XnuDisk::onDiskEvent(void *self)
+void XnuDisk::onDiskEvent(void *)
 {
-    XnuDisk *disk = static_cast<XnuDisk *>(self);
-    IOLockLock(disk->fCqLock);
-    disk->fCqWakePending = true;
-    IOLockWakeup(disk->fCqLock, &disk->fCqWakePending, true);
-    IOLockUnlock(disk->fCqLock);
+    if (!sCqLock)
+        return;
+    IOLockLock(sCqLock);
+    sCqWakePending = true;
+    IOLockWakeup(sCqLock, &sCqWakePending, true);
+    IOLockUnlock(sCqLock);
 }
 
 void XnuDisk::drainCompletions()
@@ -248,50 +296,54 @@ void XnuDisk::drainCompletions()
         if (n <= 0)
             return;
         for (long i = 0; i < n; i++) {
-            uint64_t idx = cqes[i].tag;
-            if (idx >= kAsyncSlots)
+            uint32_t unit = (uint32_t)(cqes[i].tag >> 32);
+            uint32_t idx = (uint32_t)(cqes[i].tag & 0xffffffffU);
+            if (unit >= kMaxUnits || idx >= kAsyncSlots)
+                continue;
+            XnuDisk *target = nullptr;
+            IOLockLock(sCqLock);
+            target = sUnits[unit];
+            if (target)
+                target->retain();
+            IOLockUnlock(sCqLock);
+            if (!target)
                 continue;
             AsyncSlot slot = {};
-            IOLockLock(fAsyncLock);
-            if (fAsync[idx].inUse) {
-                slot = fAsync[idx];
-                fAsync[idx].inUse = false;
-                fAsync[idx].buffer = nullptr;
-                fAsyncFreeMask |= (1u << idx);
+            IOLockLock(target->fAsyncLock);
+            if (target->fAsync[idx].inUse) {
+                slot = target->fAsync[idx];
+                target->fAsync[idx].inUse = false;
+                target->fAsync[idx].buffer = nullptr;
+                target->fAsyncFreeMask |= (1u << idx);
             }
-            IOLockUnlock(fAsyncLock);
-            if (!slot.buffer)
-                continue;
-            IOReturn st = (cqes[i].result == (int64_t)slot.total) ? kIOReturnSuccess : kIOReturnIOError;
-            if (st != kIOReturnSuccess)
-                IOLog("XnuDisk: async %s of %llu bytes at block %llu failed (%lld)\n",
-                      slot.write ? "write" : "read", (UInt64)slot.total, slot.block, (long long)cqes[i].result);
-            UInt64 actual = (cqes[i].result > 0) ? (UInt64)cqes[i].result : 0;
-            slot.buffer->complete();
-            slot.buffer->release();
-            IOStorage::complete(&slot.completion, st, st == kIOReturnSuccess ? slot.total : actual);
+            IOLockUnlock(target->fAsyncLock);
+            if (slot.buffer) {
+                IOReturn st = (cqes[i].result == (int64_t)slot.total) ? kIOReturnSuccess : kIOReturnIOError;
+                if (st != kIOReturnSuccess)
+                    IOLog("XnuDisk[%u]: async %s of %llu bytes at block %llu failed (%lld)\n",
+                          unit, slot.write ? "write" : "read", (UInt64)slot.total, slot.block, (long long)cqes[i].result);
+                UInt64 actual = (cqes[i].result > 0) ? (UInt64)cqes[i].result : 0;
+                slot.buffer->complete();
+                slot.buffer->release();
+                IOStorage::complete(&slot.completion, st, st == kIOReturnSuccess ? slot.total : actual);
+            }
+            target->release();
         }
     }
 }
 
-void XnuDisk::completeThread(void *arg, wait_result_t)
+void XnuDisk::completeThread(void *, wait_result_t)
 {
-    XnuDisk *disk = static_cast<XnuDisk *>(arg);
     for (;;) {
-        disk->drainCompletions();
-        if (disk->fStopping) {
-            disk->release();
-            thread_terminate(current_thread());
-            return;
-        }
-        IOLockLock(disk->fCqLock);
-        if (!disk->fCqWakePending && !disk->fStopping) {
+        drainCompletions();
+        IOLockLock(sCqLock);
+        if (!sCqWakePending) {
             uint64_t deadline = 0;
             clock_interval_to_deadline(kDiskFallbackMs, kMillisecondScale, &deadline);
-            IOLockSleepDeadline(disk->fCqLock, &disk->fCqWakePending, deadline, THREAD_UNINT);
+            IOLockSleepDeadline(sCqLock, &sCqWakePending, deadline, THREAD_UNINT);
         }
-        disk->fCqWakePending = false;
-        IOLockUnlock(disk->fCqLock);
+        sCqWakePending = false;
+        IOLockUnlock(sCqLock);
     }
 }
 
@@ -303,7 +355,7 @@ void XnuDisk::publishAfterBSD(void *arg, wait_result_t)
     OSSafeReleaseNULL(match);
     OSSafeReleaseNULL(bsd);
     self->registerService();
-    IOLog("XnuDisk: published after IOBSD\n");
+    IOLog("XnuDisk[%u]: published after IOBSD\n", self->fUnit);
     self->release();
     thread_terminate(current_thread());
 }
@@ -316,8 +368,6 @@ void XnuDisk::free()
             fBounce[i] = nullptr;
         }
     }
-    if (fCqLock)
-        IOLockFree(fCqLock);
     if (fAsyncLock)
         IOLockFree(fAsyncLock);
     if (fLock)
@@ -337,7 +387,7 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
         return kIOReturnSuccess;
     }
     IOReturn status = buffer->prepare();
-    if (status == kIOReturnSuccess && fAsyncReady && !fStopping) {
+    if (status == kIOReturnSuccess && sAsyncReady && !fStopping) {
         linux64_disk_seg segs[kMaxSegs];
         uint32_t nsegs = 0;
         IOByteCount off = 0;
@@ -379,7 +429,8 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
             IOLockUnlock(fAsyncLock);
             if (aslot >= 0) {
                 buffer->retain();
-                long r = linux64_disk_submit((uint64_t)aslot, write ? 1 : 0, block * fBlockSize, segs, nsegs);
+                uint64_t tag = ((uint64_t)fUnit << 32) | (uint64_t)aslot;
+                long r = linux64_disk_submit(fUnit, tag, write ? 1 : 0, block * fBlockSize, segs, nsegs);
                 if (r == 0)
                     return kIOReturnSuccess;
                 IOLockLock(fAsyncLock);
@@ -394,7 +445,7 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
                     return kIOReturnSuccess;
                 }
                 if (r == -95)   // -EOPNOTSUPP (e.g., EL0 host or older host kernel): disable async permanently
-                    fAsyncReady = false;
+                    sAsyncReady = false;
             }
         }
     }
@@ -412,9 +463,9 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
                 status = kIOReturnIOError;
                 break;
             }
-            long moved = linux64_disk_rw(write, bounce, piece, block * fBlockSize + done);
+            long moved = linux64_disk_rw(fUnit, write, bounce, piece, block * fBlockSize + done);
             if (moved != (long)piece) {
-                IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
+                IOLog("XnuDisk[%u]: %s of %llu bytes at block %llu failed (%ld)\n", fUnit, write ? "write" : "read", (UInt64)piece,
                       block + done / fBlockSize, moved);
                 status = kIOReturnIOError;
                 break;
@@ -443,7 +494,7 @@ IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
         return kIOReturnBadArgument;
     if (nblks == 0)
         return kIOReturnSuccess;
-    long r = linux64_disk_discard(block * fBlockSize, nblks * fBlockSize);
+    long r = linux64_disk_discard(fUnit, block * fBlockSize, nblks * fBlockSize);
     if (r == -95) { // -EOPNOTSUPP
         fUnmapSupported = false;
         return kIOReturnUnsupported;
@@ -464,7 +515,7 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
             return kIOReturnBadArgument;
         if (count == 0)
             continue;
-        long r = linux64_disk_discard(start * fBlockSize, count * fBlockSize);
+        long r = linux64_disk_discard(fUnit, start * fBlockSize, count * fBlockSize);
         if (r == -95) { // -EOPNOTSUPP
             fUnmapSupported = false;
             return kIOReturnUnsupported;
@@ -479,10 +530,10 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
 // not used, and reads and writes may go on meanwhile.
 IOReturn XnuDisk::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
-    long status = linux64_disk_sync();
+    long status = linux64_disk_sync(fUnit);
     if (status == 0)
         return kIOReturnSuccess;
-    IOLog("XnuDisk: the host could not flush the disk (%ld)\n", status);
+    IOLog("XnuDisk[%u]: the host could not flush the disk (%ld)\n", fUnit, status);
     return kIOReturnIOError;
 }
 

@@ -1,0 +1,115 @@
+The block disk calls take a unit: 0 is the system disk (xnu.ko disk=), 1 the second disk (disk2=), which XnuDisk
+publishes as "xnulinux Disk 2" and xnulinux-mkimage makes a new disk on. The unit goes to the host in a2 of
+LINUX64_CALL_DISK_SIZE, _RW, _SYNC and _DISCARD and in linux64_disk_submit_req of _SUBMIT; completions of both units come
+back through one linux64_disk_poll, told apart by their tag.
+
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -13,8 +13,9 @@
+  *   XnuEthernet  linux64_net_send, linux64_net_recv    frames through the Linux netdev xnu0 (Linux routes and NATs)
+  *   XnuInput     linux64_input_read                    evdev records from the host
+  *   XnuEAN       linux64_store_rw                      the keystore file
+- *   XnuDisk      linux64_disk_size, linux64_disk_rw,   the system disk
+- *                linux64_disk_sync
++ *   XnuDisk      linux64_disk_size, linux64_disk_rw,   the system disk (unit 0) and the second disk (unit 1)
++ *                linux64_disk_sync, linux64_disk_discard,
++ *                linux64_disk_submit, linux64_disk_poll
+  *   XnuDrm       linux64_hostcall                      messages to a Linux service (the GPU bridge, xnudrmd)
+  *                linux64_alias_map, linux64_alias_unmap the host's 4 KB frames as VM pages larger than that
+  *   XnuChan      linux64_chan_open, linux64_chan_close, a byte channel to a process of the host's, and the host's
+@@ -129,63 +130,75 @@
+ 	return linux64_rw(LINUX64_CALL_KEYSTORE_RW, write, buffer, length, offset);
+ }
+ 
+-/* The system disk: its size in bytes (0: none), and `length` bytes at `offset` (bytes moved, or a negative errno). */
+-uint64_t linux64_disk_size(void);
++/*
++ * The block disks, by unit: 0 is the system disk (xnu.ko disk=), 1 the second disk (disk2=). A unit's size in bytes
++ * (0: none), and `length` bytes at `offset` (bytes moved, or a negative errno).
++ */
++uint64_t linux64_disk_size(unsigned int unit);
+ uint64_t
+-linux64_disk_size(void)
++linux64_disk_size(unsigned int unit)
+ {
+ 	uint64_t size = 0;
+ 
+ 	if (linux64_hook != 0) {
+-		linux64_call(LINUX64_CALL_DISK_SIZE, &size);
++		linux64_call2(LINUX64_CALL_DISK_SIZE, (unsigned long)&size, unit);
+ 	}
+ 	return size;
+ }
+ 
+-long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
++long linux64_disk_rw(unsigned int unit, int write, void *buffer, unsigned long length, unsigned long offset);
+ long
+-linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
++linux64_disk_rw(unsigned int unit, int write, void *buffer, unsigned long length, unsigned long offset)
+ {
+-	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
++	struct linux64_rw_req q = { .write = write != 0, .off = offset, .len = length, .buf = buffer, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call2(LINUX64_CALL_DISK_RW, (unsigned long)&q, unit);
++	return q.result;
+ }
+ 
+-/* What was written to the system disk to stable storage (the host fsyncs its file): 0, or a negative errno. */
+-long linux64_disk_sync(void);
++/* What was written to a disk unit to stable storage (the host fsyncs its file): 0, or a negative errno. */
++long linux64_disk_sync(unsigned int unit);
+ long
+-linux64_disk_sync(void)
++linux64_disk_sync(unsigned int unit)
+ {
+ 	int64_t result = -L64_ENXIO;
+ 
+ 	if (linux64_hook != 0) {
+-		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
++		linux64_call2(LINUX64_CALL_DISK_SYNC, (unsigned long)&result, unit);
+ 	}
+ 	return (long)result;
+ }
+ 
+-/* Discard [offset, offset + length) on the system disk (host punch-hole): 0, or a negative errno. */
+-long linux64_disk_discard(unsigned long offset, unsigned long length);
++/* Discard [offset, offset + length) on a disk unit (host punch-hole): 0, or a negative errno. */
++long linux64_disk_discard(unsigned int unit, unsigned long offset, unsigned long length);
+ long
+-linux64_disk_discard(unsigned long offset, unsigned long length)
++linux64_disk_discard(unsigned int unit, unsigned long offset, unsigned long length)
+ {
+ 	struct linux64_rw_req q = { .write = 0, .off = offset, .len = length, .buf = NULL, .result = -L64_ENXIO };
+ 
+ 	if (linux64_hook == 0) {
+ 		return -L64_ENXIO;
+ 	}
+-	linux64_call(LINUX64_CALL_DISK_DISCARD, &q);
++	linux64_call2(LINUX64_CALL_DISK_DISCARD, (unsigned long)&q, unit);
+ 	return (long)q.result;
+ }
+ 
+-/* Async zero-copy scatter-gather disk I/O submission: 0 when queued, or negative Linux errno. */
+-long linux64_disk_submit(uint64_t tag, int write, uint64_t offset,
++/*
++ * Async zero-copy scatter-gather I/O on a disk unit: 0 when queued, or negative Linux errno. Its completion comes back
++ * through linux64_disk_poll with the tag, whichever unit it was on.
++ */
++long linux64_disk_submit(unsigned int unit, uint64_t tag, int write, uint64_t offset,
+     const struct linux64_disk_seg *segs, uint32_t nsegs);
+ long
+-linux64_disk_submit(uint64_t tag, int write, uint64_t offset,
++linux64_disk_submit(unsigned int unit, uint64_t tag, int write, uint64_t offset,
+     const struct linux64_disk_seg *segs, uint32_t nsegs)
+ {
+ 	struct linux64_disk_submit_req q = {
+ 		.tag = tag, .write = (uint64_t)write, .off = offset,
+-		.nsegs = nsegs, .reserved = 0, .segs = segs, .result = -95,
++		.nsegs = nsegs, .unit = unit, .segs = segs, .result = -95,
+ 	};
+ 
+ 	if (linux64_hook == 0) {

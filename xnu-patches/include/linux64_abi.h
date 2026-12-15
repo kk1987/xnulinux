@@ -52,16 +52,15 @@ enum linux64_call {
 	LINUX64_CALL_INPUT_READ     = 818,	/* a1 = struct linux64_buf_req: whole struct linux64_input_event records, 0 when
 					 * none wait; -ENODEV: the host has no input source (none will come) */
 	LINUX64_CALL_KEYSTORE_RW    = 819,	/* a1 = struct linux64_rw_req on the keystore file */
-	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req on the system disk */
-	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: the system disk's size in bytes, 0 when there is none */
+	LINUX64_CALL_DISK_RW        = 820,	/* a1 = struct linux64_rw_req, a2 = unit (0: disk, 1: disk2) */
+	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *, a2 = unit (0: disk, 1: disk2): disk size in bytes, 0 when none */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
-	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk to stable storage; 0 or a
-					 * negative errno into *a1 */
+	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *, a2 = unit (0: disk, 1: disk2): fsync to stable storage; 0 or -errno */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
 	LINUX64_CALL_FB_NOTIFY      = 836,	/* XnuDisplay finished writing a frame into the boot framebuffer */
 	LINUX64_CALL_FB_CURSOR      = 826,	/* a1 = struct linux64_cursor_req: update host cursor image/visibility */
-	LINUX64_CALL_DISK_DISCARD   = 827,	/* a1 = struct linux64_rw_req: punch hole [off, off+len) on the system disk */
+	LINUX64_CALL_DISK_DISCARD   = 827,	/* a1 = struct linux64_rw_req, a2 = unit (0: disk, 1: disk2): punch hole [off, off+len) */
 	LINUX64_CALL_NET_RECV_BATCH = 828,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames */
 	LINUX64_CALL_NET_SEND_BATCH = 829,	/* a1 = struct linux64_buf_req: packed [u32 len, bytes...] frames to host */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
@@ -186,6 +185,7 @@ struct linux64_rw_req {
 	__INT64_TYPE__ result;
 };
 
+#define LINUX64_DISK_MAX_UNITS 2
 #define LINUX64_DISK_MAX_SEGS 32
 
 struct linux64_disk_seg {
@@ -198,7 +198,7 @@ struct linux64_disk_submit_req {
 	__UINT64_TYPE__ write;
 	__UINT64_TYPE__ off;
 	__UINT32_TYPE__ nsegs;
-	__UINT32_TYPE__ reserved;
+	__UINT32_TYPE__ unit;		/* 0: primary disk=, 1: secondary disk2= */
 	const struct linux64_disk_seg *segs;
 	__INT64_TYPE__ result;
 };

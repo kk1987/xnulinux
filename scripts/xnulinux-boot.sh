@@ -9,13 +9,14 @@
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
 #        xnulinux-boot.sh stop       end it (the disk synced first)
-#   with a start: --disk PATH (the disk, over any DISK); any other argument is an error, and so is one beside stop
+#   with a start: --disk PATH (the disk, over any DISK), --disk2 PATH (the second disk, over any DISK2); any other argument
+#   is an error, and so is one beside stop
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
-#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)
+#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  DISK2 (none: a second disk, xnu.ko disk2=)
 #   SLOTS_CONF (none: the A/B slot file of scripts/xnulinux-slot, docs/ab-upgrade.md; its booted slot gives IMAGE, TRUSTCACHE,
 #     ROOT_SNAPSHOT and CRYPTEX_UUID)  ROOT_SNAPSHOT (none: the APFS snapshot XNU roots from)  CRYPTEX_UUID (none: the APFS
 #     volume mounted at /System/Volumes/Preboot/Cryptexes)
@@ -23,7 +24,7 @@
 #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
 #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
 set -euo pipefail
-WAIT=0; DISK_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
+WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
 ARGS=("$@")
 for ((i = 0; i < ${#ARGS[@]}; i++)); do
   case ${ARGS[i]} in
@@ -31,13 +32,16 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
     --disk)
       [ $((i + 1)) -lt ${#ARGS[@]} ] && [ -n "${ARGS[i + 1]}" ] || { echo "xnulinux-boot.sh: --disk needs a path" >&2; exit 2; }
       DISK_ARG=${ARGS[i + 1]}; i=$((i + 1));;
+    --disk2)
+      [ $((i + 1)) -lt ${#ARGS[@]} ] && [ -n "${ARGS[i + 1]}" ] || { echo "xnulinux-boot.sh: --disk2 needs a path" >&2; exit 2; }
+      DISK2_ARG=${ARGS[i + 1]}; i=$((i + 1));;
     stop) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: stop is said alone" >&2; exit 2; };;
     *) echo "xnulinux-boot.sh: unknown argument ${ARGS[i]}" >&2; exit 2;;
   esac
 done
-# a relative --disk, or MAC_CONF or DISK in the environment, is a file where the caller is (docs/free-kc.md:
+# a relative --disk, --disk2, or MAC_CONF or DISK/DISK2 in the environment, is a file where the caller is (docs/free-kc.md:
 # MAC_CONF=pd.conf DISK=pd.img)
-for v in DISK_ARG MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
+for v in DISK_ARG DISK2_ARG MAC_CONF DISK DISK2; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
 [ ! -f /etc/xnulinux.conf ] || . /etc/xnulinux.conf
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
@@ -69,7 +73,7 @@ fi
 MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
 [ -f "$MAC_CONF" ] && . "$MAC_CONF"
 # --disk is said for this start: it is the disk whatever a configuration file or the environment has for DISK
-DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
+DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; DISK2=${DISK2_ARG:-${DISK2:-}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; NVRAM=${NVRAM:-/var/tmp/xnu-nvram.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
@@ -296,7 +300,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} ${ROOT_SNAPSHOT:+root_snapshot="$ROOT_SNAPSHOT"} \
     ${CRYPTEX_UUID:+cryptex_uuid="$CRYPTEX_UUID"} \
-    disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+    disk="$DISK" ${DISK2:+disk2="$DISK2"} root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" nvram="$NVRAM" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
