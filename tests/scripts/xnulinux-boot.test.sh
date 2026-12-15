@@ -291,6 +291,14 @@ host; boot; s=$?; boot stop
 check "a start has the input file, the framebuffer dump, and the disk's Preboot folder" eval \
   '[ $s = 0 ] && has "input_in=$R/var/tmp/xnu-input" && has "fb_dump=$R/var/tmp/xnu-fb.raw" && has preboot_uuid=66666666-7777-8888-9999-000000000000'
 
+# ---- a second disk
+host; boot --disk2 second.img; s=$?; boot stop
+check '--disk2 is the second disk (disk2=), a relative path where the caller is' eval '[ $s = 0 ] && has "disk2=$PWD/second.img"'
+host; echo 'DISK2=/from/the/conf.img' > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
+check '... and DISK2 of the configuration file without it' eval '[ $s = 0 ] && has disk2=/from/the/conf.img'
+host; boot; s=$?; boot stop
+check '... and none without either' eval '[ $s = 0 ] && ! grep -q "^insmod xnu-ko/xnu.ko .*disk2=" "$T/calls"'
+
 # ---- A/B slots (scripts/xnulinux-slot's slots.conf)
 slots() {	# slots PENDING: a slots.conf whose B is armed for a trial boot when PENDING is B
   cat > "$R/etc/slots.conf" <<EOS
