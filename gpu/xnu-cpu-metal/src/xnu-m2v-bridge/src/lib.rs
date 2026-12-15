@@ -379,9 +379,17 @@ pub extern "C" fn xm2v_device_open_direct(
             }
         }
         let mut opts = DeviceOptions::default();
-        // Diagnostics: XNU_CPU_METAL_UNCONTAINED=1 drops metal2vulkan's per-access containment
-        // checks and guest isolation, to measure what they cost.
-        if std::env::var_os("XNU_CPU_METAL_UNCONTAINED").is_some_and(|v| v == "1") {
+        // Guest isolation off by default: under it every access through a loaded pointer
+        // branches to count resident-set misses into the command buffer's status, which nothing
+        // here reads, and that branch at each access costs a shader of many such accesses its
+        // registers (Steel Nomad's volumetric fog ran ~1.5x slower). Buffer accesses stay
+        // contained. XNU_CPU_METAL_ISOLATION=1 restores metal2vulkan's default (UNTRUSTED);
+        // XNU_CPU_METAL_UNCONTAINED=1 also drops the containment checks.
+        let env_on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        if !env_on("XNU_CPU_METAL_ISOLATION") {
+            opts.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
+        }
+        if env_on("XNU_CPU_METAL_UNCONTAINED") {
             opts.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
             opts.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
         }
