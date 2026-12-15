@@ -265,7 +265,8 @@ def main() -> int:
     slot = args.slot.upper()
     snap_name = f"com.apple.os.update-xnulinux-{slot}-{args.build}"
     sys_dev = live_system_device()
-    if args.booted_snapshot not in snapshot_names(sys_dev):
+    # diskutil lists a volume's snapshots only by a mount point; / is the booted snapshot of the System volume
+    if args.booted_snapshot not in snapshot_names("/"):
         sys.exit(f"xnu-stage-slot.py: {sys_dev} has no snapshot {args.booted_snapshot} (the booted one)")
     if snap_name == args.booted_snapshot:
         sys.exit(f"xnu-stage-slot.py: {snap_name} is the snapshot the guest runs from")

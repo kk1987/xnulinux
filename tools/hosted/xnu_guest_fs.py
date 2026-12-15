@@ -106,9 +106,14 @@ def copy_metadata(src: str, dst: str, s_st: os.stat_result) -> None:
 
 def copy_entry(src: str, dst: str, flags: int = COPYFILE_ALL | COPYFILE_NOFOLLOW | COPYFILE_UNLINK) -> None:
     """copyfile(3) src to dst with flags. copyfile fails with EPERM where it sets what only the kernel may (SIP's
-    restricted flag, the com.apple.rootless attribute): the entry is then copied piece by piece without those."""
+    restricted flag, the com.apple.rootless attribute): the entry is then copied piece by piece without those.
+    copyfile drops setuid and setgid when src is on a nosuid mount, and hdiutil mounts every image nosuid: the mode
+    is set again here, or sudo, login, ps and top come out of the copy without them."""
     clear_flags(dst)
     if libc.copyfile(os.fsencode(src), os.fsencode(dst), None, flags) == 0:
+        s_mode = os.lstat(src).st_mode
+        if stat.S_ISREG(s_mode) and s_mode & (stat.S_ISUID | stat.S_ISGID) and flags & COPYFILE_STAT:
+            os.chmod(dst, stat.S_IMODE(s_mode))
         return
     err = ctypes.get_errno()
     if err != EPERM:
