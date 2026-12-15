@@ -8,6 +8,9 @@
 // bsd/kern/linux64_host.c, done synchronously through a bounce buffer (the host reads and writes the file in Linux context).
 // A write returns once it is in Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file
 // systems' barriers come down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
+// The interconnect is Virtual Interface, but PCI-Express when /chosen has a root-snapshot-name (xnu.ko root_snapshot=,
+// an A/B slot boot: docs/ab-upgrade.md): apfs.kext roots from the named snapshot, with the read-only System volume and
+// firmlinks of a Mac, only for a disk on such an interconnect.
 // IOBlockStorageDevice.h declares some of its virtual methods (doLockUnlockMedia, reportLockability,
 // reportPollRequirements, doDiscard) only under TARGET_OS_OSX; the collection's IOStorageFamily is the macOS one, so
 // without it this class's vtable is three slots short of the family's and the family's calls land on the wrong methods
@@ -152,15 +155,18 @@ bool XnuDisk::start(IOService *provider)
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
     if (protocol && device) {
-        OSString *virt = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+        OSData *rootSnap = chosen ? OSDynamicCast(OSData, chosen->getProperty("root-snapshot-name")) : nullptr;
+        bool hasRootSnap = rootSnap && rootSnap->getLength() > 1 && ((const char *)rootSnap->getBytesNoCopy())[0] != 0;
+        OSString *interconnect = OSString::withCString(
+            hasRootSnap ? kIOPropertyPhysicalInterconnectTypePCIExpress : kIOPropertyPhysicalInterconnectTypeVirtual);
         OSString *internal = OSString::withCString(kIOPropertyInternalKey);
         OSString *product = OSString::withCString(fProduct);
         OSString *vendor = OSString::withCString(fVendor);
-        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, virt);
+        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect);
         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
         device->setObject(kIOPropertyProductNameKey, product);
         device->setObject(kIOPropertyVendorNameKey, vendor);
-        IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
         OSData *medium = chosen ? OSDynamicCast(OSData, chosen->getProperty("disk-medium-type")) : nullptr;
         if (medium && medium->getLength() > 1 && !((const char *)medium->getBytesNoCopy())[medium->getLength() - 1]) {
             OSString *type = OSString::withCString((const char *)medium->getBytesNoCopy());
@@ -171,7 +177,7 @@ bool XnuDisk::start(IOService *provider)
         OSSafeReleaseNULL(chosen);
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
-        OSSafeReleaseNULL(virt);
+        OSSafeReleaseNULL(interconnect);
         OSSafeReleaseNULL(internal);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(vendor);

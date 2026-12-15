@@ -291,6 +291,44 @@ host; boot; s=$?; boot stop
 check "a start has the input file, the framebuffer dump, and the disk's Preboot folder" eval \
   '[ $s = 0 ] && has "input_in=$R/var/tmp/xnu-input" && has "fb_dump=$R/var/tmp/xnu-fb.raw" && has preboot_uuid=66666666-7777-8888-9999-000000000000'
 
+# ---- A/B slots (scripts/xnulinux-slot's slots.conf)
+slots() {	# slots PENDING: a slots.conf whose B is armed for a trial boot when PENDING is B
+  cat > "$R/etc/slots.conf" <<EOS
+ACTIVE_SLOT=A
+GOOD_SLOT=A
+PENDING_SLOT=$1
+TRIES_LEFT=${1:+2}
+SLOT_A_VERSION=27.2
+SLOT_A_BUILD=26B123
+SLOT_A_IMAGE=xnu/slots/A/kc.bin
+SLOT_A_TRUSTCACHE=xnu/slots/A/trustcache.bin
+SLOT_A_SNAPSHOT=com.apple.os.update-xnulinux-A-26B123
+SLOT_A_CRYPTEX_UUID=11111111-1111-1111-1111-111111111111
+SLOT_B_VERSION=27.3
+SLOT_B_BUILD=26C62
+SLOT_B_IMAGE=xnu/slots/B/kc.bin
+SLOT_B_TRUSTCACHE=xnu/slots/B/trustcache.bin
+SLOT_B_SNAPSHOT=com.apple.os.update-xnulinux-B-26C62
+SLOT_B_CRYPTEX_UUID=22222222-2222-2222-2222-222222222222
+EOS
+  echo "SLOTS_CONF=$R/etc/slots.conf" > "$R/etc/xnulinux.conf"
+}
+host; slots B; boot; s=$?; boot stop
+check "a pending trial of slot B boots B's collection, trust cache, root snapshot and cryptex volume" eval \
+  '[ $s = 0 ] && has image=xnu/slots/B/kc.bin && has trustcache=xnu/slots/B/trustcache.bin &&
+   has root_snapshot=com.apple.os.update-xnulinux-B-26C62 && has cryptex_uuid=22222222-2222-2222-2222-222222222222'
+host; slots ''; boot; s=$?; boot stop
+check '... and without a trial, the active slot A' eval '[ $s = 0 ] && has image=xnu/slots/A/kc.bin && has root_snapshot=com.apple.os.update-xnulinux-A-26B123'
+host 'panic 1'; slots B; boot --wait; s=$?
+check '--wait, a panic of the trial slot: status 2, and the failed boot counted down in slots.conf' \
+  [ $s = 2 -a "$(grep -c '^TRIES_LEFT=1$' "$R/etc/slots.conf")" = 1 ]
+host; slots B; sed -i '/^SLOT_B_SNAPSHOT=/d' "$R/etc/slots.conf"; boot; s=$?
+check 'a slot with no snapshot recorded is not booted: status 2, naming the key' \
+  [ $s = 2 -a "$(grep -c 'has no SLOT_B_SNAPSHOT for slot B' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
+host; echo "SLOTS_CONF=$R/etc/none.conf" > "$R/etc/xnulinux.conf"; boot; s=$?
+check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
+  [ $s = 2 -a "$(grep -c 'SLOTS_CONF .* does not exist' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?

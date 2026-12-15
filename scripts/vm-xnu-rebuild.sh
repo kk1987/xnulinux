@@ -108,8 +108,9 @@ if [ -e "$KC" ] && [ -z "${KERNELCACHE_FOR_KIT:-}" ]; then
     { tail -5 out/k27/kclink.log; echo "kclink failed: out/k27/kclink.log"; exit 1; }
   grep -E '^wrote|vtable check' out/k27/kclink.log; echo "collection: $((SECONDS - t)) s"
   # AMFI of the collection's macOS expects the code-signature platform version of that build; the system disk's binaries
-  # carry their own (a macOS 27.0.1 disk's carry 26 where 27.3's AMFI expects 27: AMFI_PLATFORM=26; 27.3's own disk carries 27)
-  python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-27}
+  # carry their own (a macOS 27.0.1 disk's carry 26 where 27.3's AMFI expects 27: AMFI_PLATFORM=26; 27.3's own disk carries 27).
+  # SLOT_KC=1: a collection that boots an A/B slot, whose APFS roots from the slot's snapshot (docs/ab-upgrade.md)
+  python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-27} ${SLOT_KC:+--root-snapshot}
   sudo cp out/k27/kc-k27.bin /lib/firmware/xnu/kc.bin
 fi
 ls -la out/k27/kernel-k27.macho
