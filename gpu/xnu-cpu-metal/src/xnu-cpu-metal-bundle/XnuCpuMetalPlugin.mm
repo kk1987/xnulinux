@@ -3615,6 +3615,14 @@ static id xcmDev_newTextureIOSurfaceSlice(id self, SEL, MTLTextureDescriptor *de
     return xcmDev_newTextureIOSurface(self, nullptr, desc, surface, plane);
 }
 static id xcmDev_newLibraryFromNSData(id self, NSData *nsdata, const char *origin, NSError **error) {
+    // Diagnostics: XCM_DUMP_METALLIB=<dir> keeps every library the process makes, by size and hash.
+    if (const char *dumpDir = getenv("XCM_DUMP_METALLIB"); dumpDir && nsdata.length) {
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t *p = (const uint8_t *)nsdata.bytes;
+        for (NSUInteger i = 0; i < nsdata.length; i++) h = (h ^ p[i]) * 1099511628211ull;
+        NSString *name = [@(origin ?: "lib").lastPathComponent stringByDeletingPathExtension];
+        [nsdata writeToFile:[NSString stringWithFormat:@"%s/%@-%016llx.metallib", dumpDir, name, (unsigned long long)h] atomically:NO];
+    }
     if (!gXm2vDevice || !nsdata || nsdata.length == 0) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newLibrary empty (origin=%{public}s data=%p len=%lu)",
                      origin ?: "?", (__bridge void *)nsdata, (unsigned long)nsdata.length);
