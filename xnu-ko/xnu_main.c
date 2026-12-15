@@ -250,6 +250,19 @@ module_param(preboot_uuid, charp, 0444);
 static char *root_uuid;
 module_param(root_uuid, charp, 0444);
 static char root_matching[256];
+/*
+ * root_snapshot: optional APFS snapshot name on the root System volume (/chosen root-snapshot-name).
+ * When set, XnuDisk advertises a PCI-Express interconnect so apfs.kext uses its native snapshot-rooting path
+ * (mounting /dev/diskNsMs1 with native ROSV, firmlinks and fsck) instead of mounting the live filesystem.
+ */
+static char *root_snapshot;
+module_param(root_snapshot, charp, 0444);
+/*
+ * cryptex_uuid: optional APFS volume UUID for the slot's Cryptex volume (/chosen xnulinux-cryptex-uuid),
+ * mounted read-only at /System/Volumes/Preboot/Cryptexes in bsd_init before launchd starts.
+ */
+static char *cryptex_uuid;
+module_param(cryptex_uuid, charp, 0444);
 /* One of the three as XNU takes it (uuid_parse: kern.bootuuid, kern.apfsprebootuuid): 8-4-4-4-12 hexadecimal digits; an empty one is none */
 static int uuid_ok(const char *s)
 {
@@ -1693,8 +1706,11 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
 	adt_node(&a, 23 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) +
+	    (root_snapshot && root_snapshot[0] ? 1 : 0) + (cryptex_uuid && cryptex_uuid[0] ? 1 : 0) +
 	    (dram_type && dram_type[0] ? 1 : 0) + (dram_vendor && dram_vendor[0] ? 1 : 0) + (disk_medium && disk_medium[0] ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
+	if (root_snapshot && root_snapshot[0]) adt_prop_str(&a, "root-snapshot-name", root_snapshot);
+	if (cryptex_uuid && cryptex_uuid[0]) adt_prop_str(&a, "xnulinux-cryptex-uuid", cryptex_uuid);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 	adt_prop_str(&a, "name", "chosen");

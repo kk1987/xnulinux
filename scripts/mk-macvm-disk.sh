@@ -74,7 +74,8 @@ AUDIO_DAEMONS="com.apple.audiomxd com.apple.audio.coreaudiod"
 ENABLE=""
 if [ -d "$AUDIO/XnuAudio.driver" ]; then ENABLE=$AUDIO_DAEMONS; AUDIO_DAEMONS=""; fi
 DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS com.apple.PerfPowerServices
- com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
+ com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd
+ com.apple.MobileSoftwareUpdate.CleanupPreparePathService ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
   local i m held=0

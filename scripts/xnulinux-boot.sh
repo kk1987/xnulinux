@@ -15,7 +15,11 @@
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
-#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+#   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)
+#   SLOTS_CONF (none: the A/B slot file of scripts/xnulinux-slot, docs/ab-upgrade.md; its booted slot gives IMAGE, TRUSTCACHE,
+#     ROOT_SNAPSHOT and CRYPTEX_UUID)  ROOT_SNAPSHOT (none: the APFS snapshot XNU roots from)  CRYPTEX_UUID (none: the APFS
+#     volume mounted at /System/Volumes/Preboot/Cryptexes)
+#   GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
 #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
 #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
 set -euo pipefail
@@ -69,6 +73,28 @@ DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; NVRAM=${NVRAM:-/var/tmp/xnu-nvram.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
+ROOT_SNAPSHOT=${ROOT_SNAPSHOT:-}
+CRYPTEX_UUID=${CRYPTEX_UUID:-}
+BOOT_SLOT=
+# A/B slots: the slot to boot (a pending trial, else the active one) gives the collection, trust cache, root snapshot and
+# cryptex volume. A --disk start is of another disk, whose slots this file does not describe
+if [ -z "$DISK_ARG" ] && [ -n "${SLOTS_CONF:-}" ]; then
+  [ -f "$SLOTS_CONF" ] || { echo "xnulinux-boot.sh: SLOTS_CONF $SLOTS_CONF does not exist" >&2; exit 2; }
+  . "$SLOTS_CONF"
+  BOOT_SLOT=${PENDING_SLOT:-${ACTIVE_SLOT:-}}
+  case $BOOT_SLOT in
+    A|B) ;;
+    *) echo "xnulinux-boot.sh: no slot A or B to boot in $SLOTS_CONF (PENDING_SLOT, ACTIVE_SLOT: '$BOOT_SLOT')" >&2; exit 2;;
+  esac
+  for k in IMAGE TRUSTCACHE SNAPSHOT CRYPTEX_UUID; do
+    v=SLOT_${BOOT_SLOT}_$k
+    [ -n "${!v:-}" ] || { echo "xnulinux-boot.sh: $SLOTS_CONF has no $v for slot $BOOT_SLOT" >&2; exit 2; }
+  done
+  eval "IMAGE=\$SLOT_${BOOT_SLOT}_IMAGE TRUSTCACHE=\$SLOT_${BOOT_SLOT}_TRUSTCACHE"
+  eval "ROOT_SNAPSHOT=\$SLOT_${BOOT_SLOT}_SNAPSHOT CRYPTEX_UUID=\$SLOT_${BOOT_SLOT}_CRYPTEX_UUID"
+  eval "SLOT_VER=\${SLOT_${BOOT_SLOT}_VERSION:-?} SLOT_BUILD=\${SLOT_${BOOT_SLOT}_BUILD:-?}"
+  echo "slot: booting $BOOT_SLOT (macOS $SLOT_VER $SLOT_BUILD, snapshot $ROOT_SNAPSHOT${PENDING_SLOT:+, trial: ${TRIES_LEFT:-0} tries left})"
+fi
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 
@@ -80,13 +106,30 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
 # fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
 # driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
 # built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
-# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
-FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
-if [ -n "$FKI_BUILTIN" ]; then
-  build xnu-ko
+# with the kernel's symbols.
+# Without the running kernel's build tree (its package replaced by an update before the reboot) the modules already in
+# the tree are used when modinfo shows they were built for this kernel. fki may then also be the one running (built in,
+# or loaded at boot), which is left as it is: FKI_BUILTIN skips the fki.ko load below.
+KVER=$(uname -r)
+if [ -f "$K/Module.symvers" ]; then
+  FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+  if [ -n "$FKI_BUILTIN" ]; then
+    build xnu-ko
+  else
+    build fki-ko
+    build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+  fi
 else
-  build fki-ko
-  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+  # (a module never built is not there: no version, not an error)
+  XNU_VER=$(modinfo -F vermagic xnu-ko/xnu.ko 2>/dev/null | awk '{print $1}' || true)
+  FKI_VER=$(modinfo -F vermagic fki-ko/fki.ko 2>/dev/null | awk '{print $1}' || true)
+  if [ "$XNU_VER" = "$KVER" ] && { [ "$FKI_VER" = "$KVER" ] || [ -d /sys/module/fki ]; }; then
+    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers); using the modules built earlier for $KVER" >&2
+    if [ "$FKI_VER" = "$KVER" ]; then FKI_BUILTIN=; else FKI_BUILTIN=1; fi
+  else
+    echo "xnulinux-boot.sh: no $K/Module.symvers (the kernel's headers) to build fki.ko and xnu.ko, and none built for $KVER" >&2
+    exit 1
+  fi
 fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
@@ -251,7 +294,9 @@ for try in 1 2 3 4 5 6 7 8 9; do
   fi
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
-    ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+    ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} ${ROOT_SNAPSHOT:+root_snapshot="$ROOT_SNAPSHOT"} \
+    ${CRYPTEX_UUID:+cryptex_uuid="$CRYPTEX_UUID"} \
+    disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" nvram="$NVRAM" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
@@ -308,13 +353,25 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   # showed the words "XNU panic" turned a clean shutdown into a panic, and systemd started the system again)
   # (grep -c, not -q: under pipefail the first grep, cut off by an early -q, fails with SIGPIPE on a long log)
   said() { grep -av "fki: darwin console: " "$LOG" | grep -ac "$1" >/dev/null; }
-  if said "XNU panic"; then echo "the hosted system panicked: $LOG" >&2; return 2; fi
+  local rc
+  if said "XNU panic"; then echo "the hosted system panicked: $LOG" >&2; rc=2
   # shut down from inside (shutdown -h, the Apple menu): a halt is a clean end; a restart ends with 4 for systemd to start it again
   # (checked before the stop: the other CPUs log "run stopped by the host" as they leave after it)
-  if said "xnu: the hosted system halted"; then echo "the hosted system shut down: $LOG"; return 0; fi
-  if said "xnu: the hosted system asked for a restart"; then echo "the hosted system restarts: $LOG"; return 4; fi
-  if [ "${1:-}" = stopped ] || said "run stopped by the host"; then echo "the hosted system stopped: $LOG"; return 0; fi
-  echo "the run ended: $LOG" >&2; return 3
+  elif said "xnu: the hosted system halted"; then echo "the hosted system shut down: $LOG"; rc=0
+  elif said "xnu: the hosted system asked for a restart"; then echo "the hosted system restarts: $LOG"; rc=4
+  elif [ "${1:-}" = stopped ] || said "run stopped by the host"; then echo "the hosted system stopped: $LOG"; rc=0
+  else echo "the run ended: $LOG" >&2; rc=3
+  fi
+  # A/B slots: a panic or a failed start of a trial boot counts down its TRIES_LEFT (xnulinux-slot _boot-failed), and
+  # at zero GOOD_SLOT is booted again (systemd's Restart=on-failure starts it)
+  if [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+    if [ -n "$BOOT_SLOT" ]; then
+      # the run's own status stays the exit status; a slot file that cannot be updated says so
+      scripts/xnulinux-slot --conf "$SLOTS_CONF" _boot-failed "$BOOT_SLOT" "$rc" ||
+        echo "xnulinux-boot.sh: could not count the failed trial boot of slot $BOOT_SLOT in $SLOTS_CONF" >&2
+    fi
+  fi
+  return "$rc"
 }
 # systemctl stop: ExecStop (xnulinux-boot.sh stop) ends the run, then systemd sends this script SIGTERM
 trap 'while pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; do sleep 1; done; collect stopped; exit $?' TERM

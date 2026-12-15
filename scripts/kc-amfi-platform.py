@@ -19,13 +19,22 @@ loginwindow's login mechanisms, so no graphical session starts. The check functi
 every process without one flag (`bti c; tbnz w1, #N, slow; mov w0, #1; ret`); the tbnz becomes a nop, so the check
 always allows.
 
-    kc-amfi-platform.py KC VERSION
+With --root-snapshot, for a collection that boots an A/B slot (an APFS root snapshot, /chosen root-snapshot-name:
+docs/ab-upgrade.md), it also lets apfs.kext root from a snapshot of a System volume without a seal. When root hash
+authentication is off (lp-sip0 has CSR_ALLOW_UNAUTHENTICATED_ROOT), APFS's is_root_hash_authentication_required_osx
+still requires it unless the volume's root_to_xid is set, and an xnulinux slot's snapshot is named by the host and leaves
+root_to_xid alone. The b.ne before the function logs that root_to_xid is set becomes a nop, so the skip is taken
+without it. A collection without that check fails: a slot would not boot with it.
+
+    kc-amfi-platform.py KC VERSION [--root-snapshot]
 """
+import argparse
 import struct
 import sys
 
 MESSAGE = b'%s: platformVersion %u is lower than expected version %u.'
 VR_MESSAGE = b'%s: %s disallowed without correct com.apple.private.amfi.version-restriction entitlement version'
+ARV_MESSAGE = b'%s:%d: %s root to xid set, root hash authentication will be skipped\n'
 NOP = 0xd503201f
 
 
@@ -125,8 +134,33 @@ def version_restriction_check(d, segs):
     return found.pop() if len(found) == 1 else None
 
 
+def apfs_arv_snapshot_check(d, segs):
+    """File offset of the b.ne in is_root_hash_authentication_required_osx that takes the authentication skip only
+    for a volume whose root_to_xid is set (or of the nop already there), or None."""
+    at = d.find(ARV_MESSAGE + b'\0')
+    if at < 0:
+        return None
+    found = set()
+    for _pc, fo in string_xrefs(d, segs, file_to_va(segs, at)):
+        # up to 9 instructions back from the message: b.ne (or the nop) right after a b or cbz
+        for back in range(1, 10):
+            w = word(d, fo - 4 * back)
+            if (w & 0xff00001f) == 0x54000001 or w == NOP:  # b.ne (cond=1) or already patched nop
+                # Verify it's right after `b` or `cbz` (not an unrelated branch)
+                prev = word(d, fo - 4 * (back + 1))
+                if (prev & 0xfc000000) == 0x14000000 or (prev & 0x7f000000) == 0x34000000:
+                    found.add(fo - 4 * back)
+                    break
+    return found.pop() if len(found) == 1 else None
+
+
 def main():
-    path, version = sys.argv[1], int(sys.argv[2])
+    p = argparse.ArgumentParser(description='Patch AMFI (and APFS for slot boots) in a kernel collection')
+    p.add_argument('kc')
+    p.add_argument('version', type=int)
+    p.add_argument('--root-snapshot', action='store_true', help='the collection boots an APFS root snapshot (A/B slot)')
+    args = p.parse_args()
+    path, version = args.kc, args.version
     d = bytearray(open(path, 'rb').read())
     segs = segments(d)
     at = d.find(MESSAGE + b'\0')
@@ -163,6 +197,16 @@ def main():
             struct.pack_into('<I', d, vr, NOP)
             changed = True
         print('kc-amfi-platform: AMFI version-restriction check at %#x: always allows' % file_to_va(segs, vr))
+    if args.root_snapshot:
+        arv = apfs_arv_snapshot_check(d, segs)
+        if arv is None:
+            sys.exit('kc-amfi-platform: APFS root hash authentication check (root_to_xid) not found: a slot of this '
+                     'collection cannot root from its snapshot')
+        if word(d, arv) != NOP:
+            struct.pack_into('<I', d, arv, NOP)
+            changed = True
+        print('kc-amfi-platform: APFS root hash authentication check at %#x: skipped without root_to_xid'
+              % file_to_va(segs, arv))
     if changed:
         open(path, 'wb').write(d)
 

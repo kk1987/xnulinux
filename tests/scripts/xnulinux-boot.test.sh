@@ -29,6 +29,8 @@ stub make <<'EOF'
 for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
 EOF
 stub modinfo <<'EOF'
+case " $* " in *" vermagic "*)	# prebuilt: the modules in the tree were built for the running kernel
+  [ ! -e "$T/prebuilt" ] || echo "$(uname -r) SMP preempt mod_unload aarch64"; exit 0;; esac
 [ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
 EOF
 stub nproc <<'EOF'
@@ -123,7 +125,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled"; echo "${1:-run}" > "$T/scenario"
+  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates" "$T/viewer-signalled" "$T/prebuilt"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
 boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
@@ -246,6 +248,10 @@ host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
 check 'no Module.symvers: the start fails before any build, saying which file' \
   [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
 
+host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; : > "$T/prebuilt"; boot; s=$?; boot stop
+check '... but with fki.ko and xnu.ko built earlier for the running kernel: the start reuses them, building nothing' \
+  [ $s = 0 -a "$(grep -c '^make ' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 01 ]
+
 # ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
 FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
 check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]
@@ -284,6 +290,44 @@ check '... and stop alone stops it' [ $s = 0 -a ! -d "$R/sys/module/xnu" ]
 host; boot; s=$?; boot stop
 check "a start has the input file, the framebuffer dump, and the disk's Preboot folder" eval \
   '[ $s = 0 ] && has "input_in=$R/var/tmp/xnu-input" && has "fb_dump=$R/var/tmp/xnu-fb.raw" && has preboot_uuid=66666666-7777-8888-9999-000000000000'
+
+# ---- A/B slots (scripts/xnulinux-slot's slots.conf)
+slots() {	# slots PENDING: a slots.conf whose B is armed for a trial boot when PENDING is B
+  cat > "$R/etc/slots.conf" <<EOS
+ACTIVE_SLOT=A
+GOOD_SLOT=A
+PENDING_SLOT=$1
+TRIES_LEFT=${1:+2}
+SLOT_A_VERSION=27.2
+SLOT_A_BUILD=26B123
+SLOT_A_IMAGE=xnu/slots/A/kc.bin
+SLOT_A_TRUSTCACHE=xnu/slots/A/trustcache.bin
+SLOT_A_SNAPSHOT=com.apple.os.update-xnulinux-A-26B123
+SLOT_A_CRYPTEX_UUID=11111111-1111-1111-1111-111111111111
+SLOT_B_VERSION=27.3
+SLOT_B_BUILD=26C62
+SLOT_B_IMAGE=xnu/slots/B/kc.bin
+SLOT_B_TRUSTCACHE=xnu/slots/B/trustcache.bin
+SLOT_B_SNAPSHOT=com.apple.os.update-xnulinux-B-26C62
+SLOT_B_CRYPTEX_UUID=22222222-2222-2222-2222-222222222222
+EOS
+  echo "SLOTS_CONF=$R/etc/slots.conf" > "$R/etc/xnulinux.conf"
+}
+host; slots B; boot; s=$?; boot stop
+check "a pending trial of slot B boots B's collection, trust cache, root snapshot and cryptex volume" eval \
+  '[ $s = 0 ] && has image=xnu/slots/B/kc.bin && has trustcache=xnu/slots/B/trustcache.bin &&
+   has root_snapshot=com.apple.os.update-xnulinux-B-26C62 && has cryptex_uuid=22222222-2222-2222-2222-222222222222'
+host; slots ''; boot; s=$?; boot stop
+check '... and without a trial, the active slot A' eval '[ $s = 0 ] && has image=xnu/slots/A/kc.bin && has root_snapshot=com.apple.os.update-xnulinux-A-26B123'
+host 'panic 1'; slots B; boot --wait; s=$?
+check '--wait, a panic of the trial slot: status 2, and the failed boot counted down in slots.conf' \
+  [ $s = 2 -a "$(grep -c '^TRIES_LEFT=1$' "$R/etc/slots.conf")" = 1 ]
+host; slots B; sed -i '/^SLOT_B_SNAPSHOT=/d' "$R/etc/slots.conf"; boot; s=$?
+check 'a slot with no snapshot recorded is not booted: status 2, naming the key' \
+  [ $s = 2 -a "$(grep -c 'has no SLOT_B_SNAPSHOT for slot B' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
+host; echo "SLOTS_CONF=$R/etc/none.conf" > "$R/etc/xnulinux.conf"; boot; s=$?
+check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
+  [ $s = 2 -a "$(grep -c 'SLOTS_CONF .* does not exist' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
 
 # ---- the installer
 host; : > "$T/sudo-asks"
