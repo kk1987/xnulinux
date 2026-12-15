@@ -29,6 +29,7 @@ None of it is Apple's, and every artifact comes with its source.
 | `xnu.ko` | `xnu-ko/` | APSL-2.0 | loads and runs the kernel collection. It is a non-GPL module that taints the kernel, like ZFS: ship its **source** and build it on the host against the running kernel (`xnulinux-boot.sh` does this on every boot, and a DKMS package would do it on kernel updates; a host without the kernel's headers reuses the `fki.ko` and `xnu.ko` in the tree when `modinfo` shows they were built for the running kernel). Do not ship it prebuilt inside a kernel package |
 | `xnudrmd` | `gpu/xnu-drm/xnudrmd.c` | GPL-2.0-only | the GPU bridge's Linux service (a virtio-gpu Venus render node, or another through virglrenderer: `xnudrmd_virgl.c`) |
 | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
+| host shares | `tools/hosted/xnu-nfsd/` | GPL-2.0-only | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 

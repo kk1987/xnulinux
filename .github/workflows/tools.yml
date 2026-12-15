@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # The tests of the tools (tests/tools). python3 alone, but for kcdis's: those also need an llvm-objdump (the runner has
-# llvm-objdump-NN, which the test finds) and are skipped without one.
+# llvm-objdump-NN, which the test finds) and are skipped without one. xnu-vt is built, and xnu-nfsd built and tested.
 name: tools
 on:
   push:
@@ -24,3 +24,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdrm-dev libvulkan-dev
           make -C tools/hosted/xnu-vt CFLAGS='-O2 -Werror'
+  xnu-nfsd:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tools/hosted/xnu-nfsd
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/hosted/xnu-nfsd/go.mod
+          cache-dependency-path: tools/hosted/xnu-nfsd/go.sum
+      - name: Build, vet and test xnu-nfsd
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
