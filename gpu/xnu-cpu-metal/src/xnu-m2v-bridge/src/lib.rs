@@ -379,6 +379,12 @@ pub extern "C" fn xm2v_device_open_direct(
             }
         }
         let mut opts = DeviceOptions::default();
+        // Diagnostics: XNU_CPU_METAL_UNCONTAINED=1 drops metal2vulkan's per-access containment
+        // checks and guest isolation, to measure what they cost.
+        if std::env::var_os("XNU_CPU_METAL_UNCONTAINED").is_some_and(|v| v == "1") {
+            opts.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
+            opts.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
+        }
         if let Some(loader) = cstr_opt(loader_path) {
             opts.loader = Some(PathBuf::from(loader));
         }
