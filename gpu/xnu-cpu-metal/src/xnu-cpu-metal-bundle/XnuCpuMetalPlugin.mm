@@ -624,7 +624,18 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
 }
 - (void)syncToIOSurface {
     @synchronized(self) {
-        if (!_iosurface || !_handle || _iosurfaceInPlace) return;
+        if (!_iosurface || !_handle) return;
+        if (_iosurfaceInPlace) {
+            // The pixels are already in the surface's pages, but nothing told IOSurface they changed: a write lock bumps
+            // the seed, as a GPU's write does on real hardware. Readers in other processes copy a surface only when its
+            // seed moved (our own copy textures, for one), and without this FaceTime's camera preview kept
+            // showing, surface by surface, the first frame each one ever held.
+            if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+                IOSurfaceUnlock(_iosurface, 0, nullptr);
+                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+            }
+            return;
+        }
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
             void *base = nullptr;
             size_t bpr = 0;
@@ -3921,6 +3932,14 @@ static id xcmDev_newTextureIOSurfaceSlice(id self, SEL, MTLTextureDescriptor *de
     return xcmDev_newTextureIOSurface(self, nullptr, desc, surface, plane);
 }
 static id xcmDev_newLibraryFromNSData(id self, NSData *nsdata, const char *origin, NSError **error) {
+    // Diagnostics: XCM_DUMP_METALLIB=<dir> keeps every library the process makes, by size and hash.
+    if (const char *dumpDir = getenv("XCM_DUMP_METALLIB"); dumpDir && nsdata.length) {
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t *p = (const uint8_t *)nsdata.bytes;
+        for (NSUInteger i = 0; i < nsdata.length; i++) h = (h ^ p[i]) * 1099511628211ull;
+        NSString *name = [@(origin ?: "lib").lastPathComponent stringByDeletingPathExtension];
+        [nsdata writeToFile:[NSString stringWithFormat:@"%s/%@-%016llx.metallib", dumpDir, name, (unsigned long long)h] atomically:NO];
+    }
     if (!gXm2vDevice || !nsdata || nsdata.length == 0) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newLibrary empty (origin=%{public}s data=%p len=%lu)",
                      origin ?: "?", (__bridge void *)nsdata, (unsigned long)nsdata.length);
@@ -4021,6 +4040,15 @@ static NSString *xcmCompileArguments(MTLCompileOptions *options) {
         [args addObject:xcmQuoteArg([NSString stringWithFormat:@"-D%@=%@", name, value])];
     }];
     [args addObject:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"]])];
+    // Arguments a framework passes as they are, in the compiler's own syntax (MTLCompileOptions' private
+    // additionalCompilerArguments). Core Image's CIKL kernels need them: their Metal source carries Core Image's
+    // headers inline and -D__BUILDING_RUNTIME_COMPILE_HEADER__ turns off the #include of the files, which no
+    // search path finds; without it every CIKL kernel failed to compile, and Photo Booth crashed at launch.
+    SEL extraSel = sel_registerName("additionalCompilerArguments");
+    if (options && [options respondsToSelector:extraSel]) {
+        NSString *extra = ((NSString *(*)(id, SEL))objc_msgSend)(options, extraSel);
+        if ([extra isKindOfClass:[NSString class]] && extra.length) [args addObject:extra];
+    }
     return [args componentsJoinedByString:@" "];
 }
 
