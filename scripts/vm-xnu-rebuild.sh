@@ -89,8 +89,13 @@ done
 for j in "$POC"/kexts/*/*.json; do
   [ -e "$j" ] || continue
   n=$(basename "$j" .json)
-  # a kext that does not build is left out of the collection (reported), not the whole rebuild
-  python3 scripts/build-native-kext.py $n "$(dirname "$j")/$n.cpp" -I "$NETINC" -I "$POC/kexts/include" --obj ${KEXT_OBJ:-k27-obj} || { echo "kext $n failed to build: left out"; continue; }
+  # a kext that does not build stops the rebuild: the hosted system needs them all (without XnuDisplay it has no
+  # screen), and a collection quietly missing one installs as well as a whole one. KEXT_LENIENT=1 leaves it out instead
+  if ! python3 scripts/build-native-kext.py $n "$(dirname "$j")/$n.cpp" -I "$NETINC" -I "$POC/kexts/include" --obj ${KEXT_OBJ:-k27-obj}; then
+    [ "${KEXT_LENIENT:-0}" = 1 ] && { echo "kext $n failed to build: left out (KEXT_LENIENT=1)"; continue; }
+    echo "kext $n failed to build (KEXT_LENIENT=1 leaves it out of the collection instead)" >&2
+    exit 1
+  fi
   NATIVE+=("$j")
 done
 if [ -e "$KC" ]; then

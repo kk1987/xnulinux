@@ -39,7 +39,7 @@ OUT_ABS="$(cd "$OUT_DIR" && pwd)"
 
 echo "build-slot: KC=$KC_DIR/$KC_BASE -> OUT=$OUT_ABS (AMFI_PLATFORM=$AMFI_PLATFORM, JOBS=$JOBS${BUILD_IMAGE:+, in $BUILD_IMAGE})"
 if [ -z "$BUILD_IMAGE" ]; then
-  POC=$REPO_ROOT KC_IN="$KC_DIR/$KC_BASE" OUT_DIR="$OUT_ABS" AMFI_PLATFORM=$AMFI_PLATFORM JOBS=$JOBS SLOT_KC=1 \
+  POC=$REPO_ROOT KC_IN="$KC_DIR/$KC_BASE" OUT_DIR="$OUT_ABS" AMFI_PLATFORM=$AMFI_PLATFORM JOBS=$JOBS SLOT_KC=1 KEXT_LENIENT=${KEXT_LENIENT:-0} \
     bash "$REPO_ROOT/scripts/vm-xnu-rebuild.sh"
   exit
 fi
@@ -56,5 +56,6 @@ docker run --rm \
   -e "AMFI_PLATFORM=$AMFI_PLATFORM" \
   -e "JOBS=$JOBS" \
   -e "SLOT_KC=1" \
+  -e "KEXT_LENIENT=${KEXT_LENIENT:-0}" \
   "$BUILD_IMAGE" \
   bash "$CHOME/w/poc/scripts/vm-xnu-rebuild.sh"
