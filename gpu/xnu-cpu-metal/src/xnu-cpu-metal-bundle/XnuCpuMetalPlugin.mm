@@ -3723,6 +3723,15 @@ static NSString *xcmCompileArguments(MTLCompileOptions *options) {
         [args addObject:xcmQuoteArg([NSString stringWithFormat:@"-D%@=%@", name, value])];
     }];
     [args addObject:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"]])];
+    // Arguments a framework passes as they are, in the compiler's own syntax (MTLCompileOptions' private
+    // additionalCompilerArguments). Core Image's CIKL kernels need them: their Metal source carries Core Image's
+    // headers inline and -D__BUILDING_RUNTIME_COMPILE_HEADER__ turns off the #include of the files, which no
+    // search path finds; without it every CIKL kernel failed to compile, and Photo Booth crashed at launch.
+    SEL extraSel = sel_registerName("additionalCompilerArguments");
+    if (options && [options respondsToSelector:extraSel]) {
+        NSString *extra = ((NSString *(*)(id, SEL))objc_msgSend)(options, extraSel);
+        if ([extra isKindOfClass:[NSString class]] && extra.length) [args addObject:extra];
+    }
     return [args componentsJoinedByString:@" "];
 }
 
