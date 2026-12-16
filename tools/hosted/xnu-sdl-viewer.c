@@ -2880,6 +2880,61 @@ static void *ts_grab_thread(void *arg)
 	return NULL;
 }
 
+/* ---- USB passthrough "auto" default: tell the host's sing-usbip policy (xnu-usbip.service, run --policy) whether
+ * macOS is in front, i.e. the viewer is fullscreen and focused. A USB device plugged in while it is gets passed
+ * through to the guest. One line per change on a Unix socket ($XNU_USBIP_CONTROL, default /run/xnu-usbip/control.sock);
+ * the server answers each with a JSON status line, drained and ignored here, and counts a closed connection as
+ * "back". No server, no harm: the state is sent again on the next change. */
+static int usb_ctl_fd = -1;
+static int usb_front_sent = -1;
+
+static int usb_ctl_connect(void)
+{
+	const char *path = getenv("XNU_USBIP_CONTROL");
+	if (!path || !path[0])
+		path = "/run/xnu-usbip/control.sock";
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void usb_note_front(int front)
+{
+	if (front == usb_front_sent)
+		return;
+	const char *msg = front ? "viewer front\n" : "viewer back\n";
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (usb_ctl_fd >= 0) {
+			char buf[4096];
+			ssize_t n;
+			while ((n = read(usb_ctl_fd, buf, sizeof(buf))) > 0)
+				;
+			if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+				close(usb_ctl_fd);
+				usb_ctl_fd = -1;
+			}
+		}
+		if (usb_ctl_fd < 0)
+			usb_ctl_fd = usb_ctl_connect();
+		if (usb_ctl_fd < 0)
+			break;
+		if (send(usb_ctl_fd, msg, strlen(msg), MSG_NOSIGNAL) == (ssize_t)strlen(msg)) {
+			usb_front_sent = front;
+			return;
+		}
+		close(usb_ctl_fd);
+		usb_ctl_fd = -1;
+	}
+	usb_front_sent = -1;
+}
+
 /* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
  * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
 static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
@@ -2904,6 +2959,7 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
 	if (g_touchscreen)
 		ts_set_want_grab(vi->fullscreen && vi->win_focused);
+	usb_note_front(vi->fullscreen && vi->win_focused);
 }
 
 static void handle_window_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
