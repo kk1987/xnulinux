@@ -61,3 +61,7 @@ com.apple.iokit.IOSCSIReducedBlockCommandsDevice
 com.apple.iokit.SCSITaskUserClient
 com.apple.driver.USBStorageDeviceSpecifics
 com.apple.driver.SCSIDeviceSpecifics
+# USB video and audio class devices passed through (webcams, headsets): UVCService publishes UVC interfaces to the
+# UVCAssistant system extension; AppleUSBAudio drives USB Audio Class interfaces
+com.apple.UVCService
+com.apple.driver.AppleUSBAudio
