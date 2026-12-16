@@ -21,7 +21,7 @@ import (
 )
 
 // handleHandler is the server's nfs.Handler. It mounts each export by name
-// (and the export list at /), and replaces go-nfs's CachingHandler. That
+// and all of them at / (unionFS), and replaces go-nfs's CachingHandler. That
 // one hands out random handles from a 4096-entry LRU, so a git status over
 // a tree with more files than that evicts the handles the guest still holds
 // (.git, .git/objects/pack), and a restart of the server loses all of them:
@@ -29,8 +29,8 @@ import (
 //
 // Here a handle is the first 16 bytes of SHA-256 of "export:path", kept in
 // a map that is never evicted, and every such key is appended to a file
-// that is read back at start, so handles stay valid across restarts. The
-// export list's own key has an empty export name.
+// that is read back at start, so handles stay valid across restarts. Keys
+// of the union at / have an empty export name.
 type handleHandler struct {
 	exports map[string]billy.Filesystem
 	index   billy.Filesystem
@@ -155,7 +155,7 @@ func newHandleHandler(exports map[string]billy.Filesystem, index billy.Filesyste
 	return c, nil
 }
 
-// Mount gives / (the export list) or /<name> (an export).
+// Mount gives / (every export, as subdirectories) or /<name> (one export).
 func (c *handleHandler) Mount(_ context.Context, _ net.Conn, req nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
 	name := strings.Trim(string(req.Dirpath), "/")
 	if name == "" {

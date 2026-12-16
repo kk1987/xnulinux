@@ -11,10 +11,10 @@ sudo sysctl -q -w net.ipv4.ip_forward=1
 # the default route's interface: the word after "dev", wherever it is ("default dev wg0 scope link" has no gateway before
 # it, and a multipath route names its interfaces on the next-hop lines)
 up=$(ip route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
-if [ -n "$up" ]; then
-  sudo iptables -t nat -C POSTROUTING -s 192.168.77.0/24 -o "$up" -j MASQUERADE 2>/dev/null ||
-    sudo iptables -t nat -A POSTROUTING -s 192.168.77.0/24 -o "$up" -j MASQUERADE
-fi
+# NAT on whatever interface the traffic leaves by, not on $up: at boot the uplink (Wi-Fi) can come up after this runs,
+# and then a rule tied to it would never be added; the uplink can also change while the hosted system runs (a dock).
+sudo iptables -t nat -C POSTROUTING -s 192.168.77.0/24 ! -o xnu0 -j MASQUERADE 2>/dev/null ||
+  sudo iptables -t nat -A POSTROUTING -s 192.168.77.0/24 ! -o xnu0 -j MASQUERADE
 sudo iptables -C FORWARD -i xnu0 -j ACCEPT 2>/dev/null || sudo iptables -I FORWARD -i xnu0 -j ACCEPT
 sudo iptables -C FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null ||
   sudo iptables -I FORWARD -o xnu0 -m state --state RELATED,ESTABLISHED -j ACCEPT

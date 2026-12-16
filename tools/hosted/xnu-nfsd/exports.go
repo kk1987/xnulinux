@@ -9,14 +9,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-
-	"github.com/go-git/go-billy/v5"
-	"github.com/go-git/go-billy/v5/memfs"
 )
 
 // An export is one host directory shared under a name. The guest mounts
-// 192.168.77.1:/<name>; mounting / gives a read-only directory with one
-// empty subdirectory per name, which is how the guest learns the list.
+// 192.168.77.1:/, which has each export as a subdirectory (unionFS), or
+// one export alone from 192.168.77.1:/<name>.
 type export struct {
 	name   string
 	dir    string
@@ -85,29 +82,3 @@ func readExports(path, home string) ([]export, error) {
 	}
 	return list, nil
 }
-
-// indexFS is the export list as directories, refusing every change.
-type indexFS struct{ billy.Filesystem }
-
-func newIndexFS(list []export) (billy.Filesystem, error) {
-	fs := memfs.New()
-	for _, e := range list {
-		if err := fs.MkdirAll(e.name, 0o755); err != nil {
-			return nil, err
-		}
-	}
-	return indexFS{fs}, nil
-}
-
-func (indexFS) Create(string) (billy.File, error) { return nil, os.ErrPermission }
-func (fs indexFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
-		return nil, os.ErrPermission
-	}
-	return fs.Filesystem.OpenFile(name, flag, perm)
-}
-func (indexFS) Rename(string, string) error                 { return os.ErrPermission }
-func (indexFS) Remove(string) error                         { return os.ErrPermission }
-func (indexFS) MkdirAll(string, os.FileMode) error          { return os.ErrPermission }
-func (indexFS) Symlink(string, string) error                { return os.ErrPermission }
-func (indexFS) TempFile(string, string) (billy.File, error) { return nil, os.ErrPermission }

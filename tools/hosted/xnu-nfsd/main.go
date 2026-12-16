@@ -3,7 +3,7 @@
 // xnu-nfsd is a user-space NFSv3 server that shares host directories with
 // the hosted macOS. It runs as the host user, without root and without the
 // kernel's NFS server, and listens on the host's end of the guest network
-// (xnu0, 192.168.77.1) only. The guest mounts each export with mount_nfs
+// (xnu0, 192.168.77.1) only. The guest mounts / (all exports) or one export with mount_nfs
 // (README.md). xnulinux-upgrade and xnulinux-mkimage also start a private
 // one to serve an IPSW's disk images to the guest (scripts/xnulinux_host.py).
 package main
@@ -50,10 +50,7 @@ func main() {
 		fss[e.name] = f
 		log.Printf("xnu-nfsd: export /%s = %s (nocase %v)", e.name, e.dir, e.nocase)
 	}
-	index, err := newIndexFS(list)
-	if err != nil {
-		log.Fatalf("xnu-nfsd: %v", err)
-	}
+	index := newUnionFS(fss)
 	handler, err := newHandleHandler(fss, index, *handles)
 	if err != nil {
 		log.Fatalf("xnu-nfsd: handles: %v", err)
