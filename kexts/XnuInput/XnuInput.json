@@ -27,6 +27,18 @@
       "IOProviderClass": "IOHIDInterface",
       "VendorID": 4617,
       "IOProbeScore": 3000
+    },
+    "XnuTouchscreenEventDriver": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuInput",
+      "IOClass": "XnuTouchscreenDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 4617,
+      "ProductID": 22533,
+      "IOProbeScore": 3100,
+      "displayUUID": "44726F69-6456-4D00-0000-000000000001",
+      "DisplayUUID": "44726F69-6456-4D00-0000-000000000001",
+      "Built-In": true,
+      "DigitizerCollectionDispatch": true
     }
   },
   "vtable": {
