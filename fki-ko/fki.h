@@ -214,8 +214,9 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 /*
  * Async zero-copy scatter-gather disk I/O directly into Linux linear-map guest DRAM addresses
- * (workqueue-backed, raises FKI_EVENT_DISK on completion). Call fki_disk_drain() before freeing
- * guest DRAM or closing the backing file.
+ * (workqueue-backed, raises FKI_EVENT_DISK on completion). fki_disk_drain() waits for queued I/O and keeps
+ * its completions (host suspend); fki_disk_reset() also drops them: call it before freeing guest DRAM or
+ * closing the backing file.
  */
 #define FKI_DISK_MAX_SEGS 32
 struct fki_disk_seg {
@@ -230,6 +231,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
 		     const struct fki_disk_seg *segs, unsigned int nsegs);
 unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max);
 void fki_disk_drain(void);
+void fki_disk_reset(void);
 /*
  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
  * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
@@ -342,6 +344,17 @@ void fki_shm_withdraw(void);
 #define FKI_EVENT_INPUT   (1U << 9)
 #define FKI_EVENT_DISK    (1U << 10)
 unsigned int fki_events(void);
+
+/*
+ * Host suspend/resume (s2idle) coordination:
+ * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
+ * quiesce all active CPUs into fki_pm_park_cpu() (a freezable Linux sleep with IRQs on)
+ * before freeze_processes() freezes the loading task and resume seamlessly after thaw.
+ */
+void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
+void fki_pm_unregister(void);
+void fki_pm_park_cpu(void);
+int fki_pm_parked_count(void);
 #ifdef __cplusplus
 }
 #endif

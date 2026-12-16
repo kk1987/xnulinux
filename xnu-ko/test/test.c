@@ -284,6 +284,11 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
 { (void)file; (void)write; (void)off; (void)tag; (void)segs; (void)nsegs; return -95; }
 unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max) { (void)out; (void)max; return 0; }
 void fki_disk_drain(void) {}
+void fki_disk_reset(void) {}
+void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { (void)on_suspend; (void)on_resume; }
+void fki_pm_unregister(void) {}
+void fki_pm_park_cpu(void) {}
+int fki_pm_parked_count(void) { return 0; }
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
 { (void)file; (void)buf; (void)len; (void)off; return -95; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
@@ -976,6 +981,9 @@ static int c_cpus_max(void)
 	small(); host_cpus = 64; host_mpidr = mpidr_16; cpus = 64; want.cpus = 32; ecpus = want.ecpus = 0xffff0000UL;
 	return insmod(0, handed);
 }
+/* NVIDIA N1X: two clusters told apart by Aff2, ten cores each in Aff1, Aff0 0 */
+static fki_u64 mpidr_n1x(int cpu) { return 0x80000000ULL | (fki_u64)(cpu / 10) << 16 | (fki_u64)(cpu % 10) << 8; }
+static int c_cpus_aff2(void) { small(); host_cpus = 20; host_mpidr = mpidr_n1x; cpus = 14; want.cpus = 14; return insmod(0, handed); }
 static fki_u64 mpidr_dup(int cpu) { return cpu == 2 ? 0x11 : (fki_u64)cpu; }	/* Aff0 17: CPU 1's slot (the low 4 bits) */
 static int c_cpus_slot(void) { small(); host_mpidr = mpidr_dup; cpus = 4; want.cpus = 2; return insmod(0, handed); }
 /* 3x4 multi-cluster SoC with MT=1: Aff2 = cluster (0..2), Aff1 = core (0..3), Aff0 = 0 (old 8-bit slot collided to 4) */
@@ -1895,6 +1903,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "cpus=12 on a host of 4: the host's 4", c_cpus_host },
 	{ "CPUs told apart by MPIDR affinity 1: each node's reg is its CPU's", c_cpus_aff1 },
 	{ "cpus=64 on a host of 64: the 32 XNU's tables hold", c_cpus_max },
+	{ "cpus=14 on two clusters told apart by Aff2 (N1X): a slot each", c_cpus_aff2 },
 	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
 	{ "3x4 multi-cluster MPIDR (Aff2 clusters): 12 distinct slots, CPU_START, IPI and alias rejection", c_cpus_3x4 },
 	{ "MPIDR Aff2 boundary values (up to 0x0f0f0f -> slot 4095): distinct slots and reg values", c_cpus_aff2_edge },

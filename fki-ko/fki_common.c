@@ -32,6 +32,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/suspend.h>
 #include <linux/timekeeping.h>
 #include <linux/uio.h>
 #include <linux/workqueue.h>
@@ -891,19 +892,27 @@ unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max)
 }
 EXPORT_SYMBOL(fki_disk_poll);
 
+/* Wait for queued I/O to finish; its completions stay queued for the foreign kernel's next fki_disk_poll(). */
 void fki_disk_drain(void)
+{
+	if (fki_disk_wq)
+		flush_workqueue(fki_disk_wq);
+}
+EXPORT_SYMBOL(fki_disk_drain);
+
+/* As fki_disk_drain(), then forget the completions: the run has ended, and the next one's tags start over. */
+void fki_disk_reset(void)
 {
 	unsigned long flags;
 
-	if (fki_disk_wq)
-		flush_workqueue(fki_disk_wq);
+	fki_disk_drain();
 	atomic_set(&fki_disk_writes_inflight, 0);
 	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
 	fki_disk_cq_head = fki_disk_cq_tail = 0;
 	atomic_set(&fki_disk_notified, 0);
 	raw_spin_unlock_irqrestore(&fki_disk_cq_lock, flags);
 }
-EXPORT_SYMBOL(fki_disk_drain);
+EXPORT_SYMBOL(fki_disk_reset);
 
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
 {
@@ -1018,6 +1027,129 @@ EXPORT_SYMBOL(fki_input_read);
 
 /* ---- module init / exit ---- */
 
+/* ---- host suspend/resume (s2idle) coordination ---- */
+
+static DEFINE_MUTEX(fki_pm_lock);
+static int (*fki_pm_on_suspend)(void);
+static void (*fki_pm_on_resume)(void);
+static atomic_t fki_pm_quiesce;
+static atomic_t fki_pm_parked;
+static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
+
+static void fki_pm_park_body(void *p)
+{
+	int cpu = raw_smp_processor_id();
+
+	(void)p;
+	local_irq_enable();
+	preempt_enable();
+	atomic_inc(&fki_pm_parked);
+	/*
+	 * fki_arch_linux_runs() keeps the task here with migrate_disable(), and taking a CPU down waits until no task
+	 * is pinned to it (balance_hotplug_wait()): a deep suspend (PSCI SYSTEM_SUSPEND), which takes every secondary
+	 * CPU down, would hang on the parked CPUs. Drop the pin for the sleep. A sleeping task is left alone when its
+	 * CPU goes down, and the task wakes only after PM_POST_SUSPEND, with the CPUs back up, so it wakes on this CPU.
+	 */
+	migrate_enable();
+	/*
+	 * TASK_IDLE: no signal ends the wait (the loading task cannot take one inside a foreign kernel's call, so an
+	 * interruptible wait would spin on a pending one) and the hung-task check leaves it alone. TASK_FREEZABLE: the
+	 * freezer counts the task frozen while it sleeps here, so freeze_processes() does not wait for it.
+	 */
+	wait_event_state(fki_pm_resume_wq, !atomic_read(&fki_pm_quiesce), (TASK_IDLE | TASK_FREEZABLE));
+	/*
+	 * The foreign kernel's per-CPU state is this CPU's. Had the task woken while the CPU was down, the scheduler
+	 * would have moved it and widened its affinity: put it back before going on.
+	 */
+	if (raw_smp_processor_id() != cpu || !cpumask_equal(current->cpus_ptr, cpumask_of(cpu)))
+		WARN_ONCE(set_cpus_allowed_ptr(current, cpumask_of(cpu)), "fki: cannot return to CPU %d after suspend\n",
+			  cpu);
+	migrate_disable();
+	WARN_ON_ONCE(raw_smp_processor_id() != cpu);
+	atomic_dec(&fki_pm_parked);
+	preempt_disable();
+	local_irq_disable();
+}
+
+void fki_pm_park_cpu(void)
+{
+	fki_linux_runs(fki_pm_park_body, NULL);
+}
+EXPORT_SYMBOL(fki_pm_park_cpu);
+
+int fki_pm_parked_count(void)
+{
+	return atomic_read(&fki_pm_parked);
+}
+EXPORT_SYMBOL(fki_pm_parked_count);
+
+void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void))
+{
+	mutex_lock(&fki_pm_lock);
+	fki_pm_on_suspend = on_suspend;
+	fki_pm_on_resume = on_resume;
+	mutex_unlock(&fki_pm_lock);
+}
+EXPORT_SYMBOL(fki_pm_register);
+
+void fki_pm_unregister(void)
+{
+	mutex_lock(&fki_pm_lock);
+	fki_pm_on_suspend = NULL;
+	fki_pm_on_resume = NULL;
+	atomic_set(&fki_pm_quiesce, 0);
+	wake_up_all(&fki_pm_resume_wq);
+	mutex_unlock(&fki_pm_lock);
+}
+EXPORT_SYMBOL(fki_pm_unregister);
+
+static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	int err = 0;
+
+	(void)nb;
+	(void)data;
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		mutex_lock(&fki_pm_lock);
+		if (fki_pm_on_suspend) {
+			/* Ensure any CPUs waking from a prior resume have exited fki_pm_park_body. */
+			for (int t = 0; atomic_read(&fki_pm_parked) > 0 && t < 200; t++)
+				msleep(5);
+			atomic_set(&fki_pm_quiesce, 1);
+			err = fki_pm_on_suspend();
+			if (err) {
+				atomic_set(&fki_pm_quiesce, 0);
+				wake_up_all(&fki_pm_resume_wq);
+			}
+		}
+		mutex_unlock(&fki_pm_lock);
+		return err ? notifier_from_errno(err) : NOTIFY_DONE;
+	case PM_POST_SUSPEND:
+		mutex_lock(&fki_pm_lock);
+		if (fki_pm_on_resume)
+			fki_pm_on_resume();
+		atomic_set(&fki_pm_quiesce, 0);
+		wake_up_all(&fki_pm_resume_wq);
+		mutex_unlock(&fki_pm_lock);
+		return NOTIFY_DONE;
+	case PM_HIBERNATION_PREPARE:
+		mutex_lock(&fki_pm_lock);
+		if (fki_pm_on_suspend) {
+			pr_warn("fki: refusing hibernation while hosted kernel is running (stop xnulinux first)\n");
+			err = -EBUSY;
+		}
+		mutex_unlock(&fki_pm_lock);
+		return err ? notifier_from_errno(err) : NOTIFY_DONE;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static struct notifier_block fki_pm_nb = {
+	.notifier_call = fki_pm_notify,
+};
+
 static int __init fki_init(void)
 {
 	struct net_device *dev;
@@ -1025,10 +1157,6 @@ static int __init fki_init(void)
 
 	for_each_possible_cpu(cpu)
 		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
-	if (fki_disk_wq) {
-		destroy_workqueue(fki_disk_wq);
-		fki_disk_wq = NULL;
-	}
 	for (int i = 0; i < FKI_FILE_POOL; i++) {
 		fki_file_pool[i] = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
 		if (fki_file_pool[i])
@@ -1089,11 +1217,13 @@ static int __init fki_init(void)
 		return 0;
 	}
 	fki_netdev = dev;
+	register_pm_notifier(&fki_pm_nb);
 	return 0;
 }
 
 static void __exit fki_exit(void)
 {
+	unregister_pm_notifier(&fki_pm_nb);
 	if (fki_input_dev.this_device) {
 		misc_deregister(&fki_input_dev);
 		fki_input_dev.this_device = NULL;

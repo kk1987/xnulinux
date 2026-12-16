@@ -65,6 +65,12 @@ static volatile unsigned stop_state = STOP_ACTIVE_ONE;
 static inline int stop_cas(unsigned old, unsigned new);
 static void stop_commit(void);
 static int stop_park(int me);
+
+#define SUSPEND_COMMIT 0x80000000u
+static volatile int suspend_run;
+static volatile unsigned suspend_state;
+static volatile unsigned suspend_gen;
+static int suspend_park(int me);
 static u64_t a_cpu_entry;			/* XNU's linux64_cpu_entry */
 static int el0_mode;				/* nonzero when host reports FKI_CAP_EL0 */
 struct cpu_slot_hot {
@@ -662,6 +668,87 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 }
 
 /*
+ * Pausing the run for host s2idle: mirrors stop_park() so all active XNU CPUs leave XNU together
+ * (preventing a CPU parked inside a spinlock from deadlocking another CPU spinning in XNU).
+ * Once parked >= active, SUSPEND_COMMIT is set and every CPU enters fki_pm_park_cpu() (freezable sleep).
+ */
+static inline int suspend_cas(unsigned old, unsigned new)
+{
+	return __atomic_compare_exchange_n(&suspend_state, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+static int suspend_try_leave(void)
+{
+	unsigned s;
+	do {
+		s = suspend_state;
+		if (s & SUSPEND_COMMIT) return 1;
+	} while (!suspend_cas(s, s - 1));
+	return 0;
+}
+static int suspend_park(int me)	/* 1: all active CPUs parked, enter fki_pm_park_cpu() */
+{
+	unsigned s, last_active;
+	u64_t end;
+
+	do {
+		s = suspend_state;
+		if (s & SUSPEND_COMMIT) return 1;
+		if (!READ_ONCE(suspend_run) || READ_ONCE(stop_run)) return 0;
+	} while (!suspend_cas(s, s + 1));
+	last_active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
+	kick_other_cpus(me);
+	end = fki_counter() + fki_counter_frequency() / 500;	/* 2 ms */
+	for (;;) {
+		unsigned parked, active;
+
+		s = suspend_state;
+		if (s & SUSPEND_COMMIT) return 1;
+		if (!READ_ONCE(suspend_run) || READ_ONCE(stop_run))
+			return suspend_try_leave();
+		parked = s & STOP_PARKED_MASK;
+		active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
+		if (active != last_active) {
+			last_active = active;
+			kick_other_cpus(me);
+		}
+		if (parked >= active) { suspend_cas(s, s | SUSPEND_COMMIT); continue; }
+		if (fki_counter() > end && suspend_cas(s, s - 1)) return 0;
+	}
+}
+
+static int xnu_pm_suspend(void)
+{
+	if (READ_ONCE(stop_run))
+		return 0;
+	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&suspend_run, 1, __ATOMIC_RELEASE);
+	for (int t = 0; t < 1000; t++) {	/* up to 5 s */
+		if (READ_ONCE(stop_run))
+			return 0;
+		unsigned active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
+		if ((READ_ONCE(suspend_state) & SUSPEND_COMMIT) && fki_pm_parked_count() >= (int)active) {
+			fki_disk_drain();
+			logs("xnu: suspended for host s2idle (all CPUs parked)");
+			return 0;
+		}
+		kick_other_cpus(-1);
+		fki_msleep(5);
+	}
+	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
+	logs_alert("xnu: s2idle park timed out; aborting host suspend");
+	return -16;	/* -EBUSY */
+}
+
+static void xnu_pm_resume(void)
+{
+	__atomic_add_fetch(&suspend_gen, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
+	logs("xnu: resuming after host s2idle");
+}
+
+/*
  * Before a call on XNU's CPU 0 returns to XNU: the host's events for XNU's channels, into XNU's memory, where XNU
  * takes them with that CPU's interrupts (linux64_ipi_take: after its idle and preempted calls, and wherever its kernel
  * turns its interrupts back on). After every call, not only those two: a call that let Linux run (disk I/O) may have
@@ -771,6 +858,13 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		logs("xnu: run stopped by the host (stop_run)");
 		return 1;
 	}
+	if (unlikely(READ_ONCE(suspend_run)) && suspend_park(linux_cpu_of_slot[in_s])) {
+		fki_pm_park_cpu();
+		if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {
+			logs("xnu: run stopped by the host (stop_run)");
+			return 1;
+		}
+	}
 	u64_t t0 = 0;
 	int do_perf = unlikely(READ_ONCE(perf));
 	if (do_perf) {
@@ -797,6 +891,12 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	} else if (*(volatile int *)&stop_run && stop_park(in_c)) {	/* back from a long call when the stop was asked */
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
+	} else if (unlikely(READ_ONCE(suspend_run)) && suspend_park(linux_cpu_of_slot[in_s])) {
+		fki_pm_park_cpu();
+		if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {
+			logs("xnu: run stopped by the host (stop_run)");
+			r = 1;
+		}
 	}
 	if (!r) {
 		host_events_post(in_s);
@@ -1537,8 +1637,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	{
 		/* NVRAM as iBoot hands it over: load from persistent nvram= file when valid, else format a valid blank CHRP v2 bank. */
 		static unsigned char nvram_buf[0x10000];
-		int valid = 0;
+		int valid = 0, used = 0;
 		if (nv_file && fki_file_pread(nv_file, nvram_buf, sizeof(nvram_buf), 0) == (long)sizeof(nvram_buf)) {
+			for (unsigned long i = 0; i < sizeof(nvram_buf) && !used; i++) used = nvram_buf[i] != 0;
 			unsigned int sum = nvram_buf[0], hdr_a, calc_a, low = 1, high = 0;
 			for (unsigned i = 2; i < 16; i++) sum += nvram_buf[i];
 			while (sum > 0xffU) sum = (sum & 0xffU) + (sum >> 8);
@@ -1556,6 +1657,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 			}
 		}
 		if (!valid) {
+			if (used)	/* not a fresh file: what the hosted system had stored there is lost */
+				logs_alert("xnu: the nvram file is not a valid CHRP image; formatting it blank");
 			unsigned short cblks = (unsigned short)((0xC000 - 0x20) / 16);
 			unsigned short sblks = (unsigned short)((sizeof(nvram_buf) - 0xC000) / 16);
 			unsigned int sum, low = 1, high = 0, adler;
@@ -1867,8 +1970,13 @@ static int monitor_fn(void *arg)
 		}
 		{	/* a CPU in XNU that has not called the host for 2 s holds its Linux CPU with interrupts masked */
 			static unsigned long seen[XNU_MAX_CPUS], still[XNU_MAX_CPUS];
+			static unsigned seen_suspend_gen;
+			unsigned cur_sgen = READ_ONCE(suspend_gen);
+			int s2idle_reset = (cur_sgen != seen_suspend_gen) || READ_ONCE(suspend_run);
+			if (cur_sgen != seen_suspend_gen)
+				seen_suspend_gen = cur_sgen;
 			for (int c = 0; c < cpus && xnu_dbg; c++) {
-				if ((c && !cpu_running[c]) || cpu_hot[c].upcalls != seen[c]) { seen[c] = cpu_hot[c].upcalls; still[c] = 0; continue; }
+				if (s2idle_reset || (c && !cpu_running[c]) || cpu_hot[c].upcalls != seen[c]) { seen[c] = cpu_hot[c].upcalls; still[c] = 0; continue; }
 				if (++still[c] == 1) {
 					struct xnu_world *w = xnu_worlds[LINUX64_CPU_SLOT(cpu_mpidr[c])];
 					unsigned long fp = w->xnu_regs[10];
@@ -2644,9 +2752,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
+	suspend_run = 0;
+	suspend_state = 0;
+	fki_pm_register(xnu_pm_suspend, xnu_pm_resume);
 	cpu_hot[0].in_xnu_state = 1;
 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
 	cpu_hot[0].in_xnu_state = 0;
+	fki_pm_unregister();
 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
 	stop_commit();
 	for (int c = 1; c < cpus; c++) {
@@ -2791,8 +2903,8 @@ static int run_m2b_el0(void)
 
 static void xnu_cleanup(void)
 {
-	/* Drain any in-flight async zero-copy disk workers before releasing guest DRAM or closing dk_file. */
-	fki_disk_drain();
+	/* Finish any in-flight async zero-copy disk I/O and drop its completions before releasing guest DRAM or closing dk_file. */
+	fki_disk_reset();
 	for (int i = 0; i < XNU_MAX_CPUS; i++) {
 		if (cpu_hot[i].utcb) {
 			fki_utcb_destroy(cpu_hot[i].utcb);
