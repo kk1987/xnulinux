@@ -49,6 +49,8 @@ KERNEL_REGION = {'__TEXT': '__PRELINK_TEXT', '__DATA_CONST': '__DATA_CONST', '__
 KEXT_REGION = {'__TEXT': '__PRELINK_TEXT', '__TEXT_EXEC': '__TEXT_EXEC', '__DATA_CONST': '__DATA_CONST',
                '__DATA': '__DATA', '__LINKINFO': '__LINKEDIT'}
 ADDRESS_KEYS = ('_PrelinkExecutableLoadAddr', '_PrelinkExecutableSourceAddr', '_PrelinkKmodInfo')
+BUILD_METADATA_KEYS = {'BuildMachineOSBuild', 'NSHumanReadableCopyright', 'LSMinimumSystemVersion',
+                       'CFBundleDevelopmentRegion', 'CFBundleSupportedPlatforms'}
 NO_ADDRESS = 0x7fffffffffffffff         # a codeless kext's _PrelinkExecutableLoadAddr
 KERNEL_DROPPED_CMDS = {LC_SEGMENT_SPLIT_INFO, LC_FUNCTION_STARTS, LC_DATA_IN_CODE, 0x1d}   # 0x1d: LC_CODE_SIGNATURE
 
@@ -517,7 +519,9 @@ def main():
         k = d['CFBundleIdentifier']
         if k not in keep:
             continue
-        d = dict(d)
+        # build metadata the kernel's OSKext does not read: the prelink info has to fit between __PRELINK_INFO's start
+        # and __DATA, which stays where BASE has it
+        d = {key: v for key, v in d.items() if key not in BUILD_METADATA_KEYS and not key.startswith('DT')}
         if has_code(d):
             for key in ADDRESS_KEYS:
                 if key in d:
