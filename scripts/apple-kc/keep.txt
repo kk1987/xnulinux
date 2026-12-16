@@ -51,3 +51,13 @@ com.apple.driver.usb.AppleUSBHostiOSDevice
 com.apple.driver.usb.cdc.ncm
 com.apple.driver.usb.cdc.ecm
 com.apple.macos.driver.AppleUSBEthernetHost
+# USB mass storage (bulk-only and UAS) for passed-through card readers, disks and SATA/NVMe bridges, and the SCSI
+# block-device layer it publishes disks through; the quirk tables are codeless kexts of their own
+com.apple.iokit.IOUSBMassStorageDriver
+com.apple.driver.AppleUSBMassStorageInterfaceNub
+com.apple.iokit.IOSCSIArchitectureModelFamily
+com.apple.iokit.IOSCSIBlockCommandsDevice
+com.apple.iokit.IOSCSIReducedBlockCommandsDevice
+com.apple.iokit.SCSITaskUserClient
+com.apple.driver.USBStorageDeviceSpecifics
+com.apple.driver.SCSIDeviceSpecifics
