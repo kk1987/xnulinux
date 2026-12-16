@@ -372,6 +372,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     BOOL _iosurfaceInPlace;   // the GPU works on the surface's own pages: nothing to copy either way
     BOOL _iosurfaceIsYCbCrBacking;
     BOOL _displayFenced;
+    BOOL _isDrawable;
     uint64_t _displayFenceChecked;
     XcmBuffer *_buffer;
     NSUInteger _bufferOffset;
@@ -403,10 +404,17 @@ static uint32_t xcmSwizzleWord(MTLTextureSwizzleChannels c) {
         _mipLevels = desc.mipmapLevelCount;
         _sampleCount = desc.sampleCount;
         _arrayLength = desc.arrayLength;
-        _usage = desc.usage;
+        // MTLTextureUsageUnknown allows every use, so say so: CAMetalLayer asks for it when framebufferOnly is NO, and
+        // Core Image refuses to render into a texture whose usage lacks ShaderWrite (Photo Booth's preview stayed black).
+        _usage = desc.usage != MTLTextureUsageUnknown ? desc.usage
+               : MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
         _swizzle = desc.swizzle;
         _options = desc.resourceOptions;
         _purgeable = MTLPurgeableStateNonVolatile;
+        // CAMetalLayer marks its drawables' descriptors (a private property). Core Image renders into a texture that says
+        // it is a drawable upside down relative to any other texture (Photo Booth's preview showed upside down without it).
+        static SEL drawableSel = sel_registerName("isDrawable");
+        _isDrawable = [desc respondsToSelector:drawableSel] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, drawableSel);
     }
     return self;
 }
@@ -722,7 +730,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)((_options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift); }
 - (BOOL)isFramebufferOnly { return NO; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
-- (BOOL)isDrawable { return NO; }
+- (BOOL)isDrawable { return _isDrawable; }
 - (NSUInteger)protectionOptions { return 0; }
 - (NSUInteger)allocatedSize {
     NSUInteger bpp = xcmPixelFormatBpp(_pixelFormat);
@@ -1057,6 +1065,304 @@ static NSData *xcmExtractFunctionBitcode(XcmFunction *fn) {
     }
     return nil;
 }
+
+/* ======================== Function reflection (returnType, arguments) ======================== */
+// Core Image reads a function's -returnType and -arguments to learn a kernel's signature (+[CIKernel
+// kernelsWithString:] does it for each CIKL kernel; without them Photo Booth crashed at launch). They come from the
+// reflection the compiler writes into the metallib: the function's RFLT tag is an offset into the RLST section (named in
+// the header extension after the function list), where an RBUF entry holds an "AIRR" flatbuffer. Its root's field 1 is a
+// list of nodes {kind, payload} that name each other by index: the function (kind 4: name, {return type}), its
+// arguments (kind 2: type, name, in order) and the types. Type kinds are 0x10xx, by xx from compiling functions with
+// known signatures: 0x02 bool, 0x03 char, 0x04 uchar, 0x05 short, 0x06 ushort, 0x07 int, 0x08 uint, 0x09 long, 0x0a ulong, 0x0d half,
+// 0x0e float; 0x11 vector {size, align, -, element, count}; 0x13 matrix {size, align, -, element, columns, rows};
+// 0x1c struct {size, align, -, name, members}; 0x1b struct member {offset, size, type, name}; 0x16 reference, which
+// Metal reports as a pointer. 0x2004 is a texture2d and 0x2012 a sampler (members of coreimage::Sampler).
+
+@interface XcmReflType : NSObject {
+@public
+    MTLDataType _dataType;
+    NSString *_typeName;
+    NSArray *_members;
+}
+@end
+@implementation XcmReflType
+- (MTLDataType)dataType { return _dataType; }
+- (NSString *)typeName { return _typeName; }
+- (NSArray *)members { return _members ?: @[]; }
+- (id)memberByName:(NSString *)name {
+    for (id m in _members) if ([[m name] isEqualToString:name]) return m;
+    return nil;
+}
+- (NSString *)description { return [NSString stringWithFormat:@"<XcmReflType %lu%s%@>", (unsigned long)_dataType, _typeName ? " " : "", _typeName ?: @""]; }
+@end
+
+@interface XcmReflMember : NSObject {
+@public
+    NSString *_name;
+    NSUInteger _offset;
+    XcmReflType *_type;
+}
+@end
+@implementation XcmReflMember
+- (NSString *)name { return _name; }
+- (NSUInteger)offset { return _offset; }
+- (MTLDataType)dataType { return _type ? _type->_dataType : MTLDataTypeNone; }
+- (id)dataTypeDescription { return _type; }
+- (id)structType { return _type && _type->_dataType == MTLDataTypeStruct ? _type : nil; }
+- (id)arrayType { return nil; }
+- (id)pointerType { return nil; }
+- (NSUInteger)argumentIndex { return 0; }
+- (NSString *)description { return [NSString stringWithFormat:@"<XcmReflMember %@ @%lu %@>", _name, (unsigned long)_offset, _type]; }
+@end
+
+@interface XcmReflArgument : NSObject {
+@public
+    NSString *_name;
+    NSUInteger _index;
+    XcmReflType *_type;
+}
+@end
+@implementation XcmReflArgument
+- (NSString *)name { return _name; }
+- (NSUInteger)index { return 0; }
+// The values Metal gives on an M4 Max (macOS 27.2) for Core Image's kernels: type 29 for a struct argument and 18 for a
+// scalar or vector one (Core Image takes only these as kernel parameters), index 0, inactive, unused. Other kinds of
+// argument were not looked at.
+- (NSUInteger)type { return _type && _type->_dataType == MTLDataTypeStruct ? 29 : 18; }
+- (BOOL)isActive { return NO; }
+- (BOOL)isUsed { return NO; }
+- (NSUInteger)access { return 0; }
+- (NSUInteger)arrayLength { return 0; }
+- (id)dataTypeDescription { return _type; }
+- (NSString *)description { return [NSString stringWithFormat:@"<XcmReflArgument %lu %@ %@>", (unsigned long)_index, _name, _type]; }
+@end
+
+namespace {
+struct XcmFlatbuffer {
+    const uint8_t *b = nullptr;
+    size_t n = 0;
+    bool u32(size_t at, uint32_t &v) const { if (at > n || n - at < 4) return false; memcpy(&v, b + at, 4); return true; }
+    bool u16(size_t at, uint16_t &v) const { if (at > n || n - at < 2) return false; memcpy(&v, b + at, 2); return true; }
+    // Where field `i` of the table at `t` is stored, 0 when absent.
+    size_t field(size_t t, unsigned i) const {
+        uint32_t so;
+        if (!t || !u32(t, so)) return 0;
+        int64_t vt = (int64_t)t - (int32_t)so;
+        uint16_t vsize, fo;
+        if (vt < 0 || !u16((size_t)vt, vsize) || 4 + 2 * i + 2 > vsize || !u16((size_t)vt + 4 + 2 * i, fo) || !fo) return 0;
+        return t + fo;
+    }
+    uint32_t fieldU32(size_t t, unsigned i, uint32_t absent = 0) const {
+        size_t at = field(t, i);
+        uint32_t v;
+        return at && u32(at, v) ? v : absent;
+    }
+    size_t ref(size_t at) const {   // a table, vector or string an offset field points to
+        uint32_t o;
+        return at && u32(at, o) && o && at + o < n ? at + o : 0;
+    }
+    NSString *string(size_t at) const {
+        uint32_t len;
+        if (!at || !u32(at, len) || len > n - at - 4) return nil;
+        return [[NSString alloc] initWithBytes:b + at + 4 length:len encoding:NSUTF8StringEncoding];
+    }
+    uint32_t count(size_t vec) const { uint32_t c; return vec && u32(vec, c) && c <= (n - vec - 4) / 4 ? c : 0; }
+    size_t tableAt(size_t vec, uint32_t i) const { return ref(vec + 4 + 4 * (size_t)i); }
+    uint32_t u32At(size_t vec, uint32_t i) const { uint32_t v; return u32(vec + 4 + 4 * (size_t)i, v) ? v : UINT32_MAX; }
+};
+}
+
+// The function's AIRR flatbuffer in its library's metallib, nil where there is none.
+static NSData *xcmFunctionReflectionData(XcmFunction *fn) {
+    if (!fn || !fn->_library || !fn->_library->_metallibData) return nil;
+    NSData *data = fn->_library->_metallibData;
+    const uint8_t *file = (const uint8_t *)data.bytes;
+    size_t length = data.length;
+    const char *wanted = (fn->_sourceName ?: fn->_name).UTF8String;
+    if (!file || !wanted || length < 88 || memcmp(file, "MTLB", 4) != 0) return nil;
+    uint64_t listAt = 0, listSize = 0;
+    memcpy(&listAt, file + 24, 8);
+    memcpy(&listSize, file + 32, 8);
+    if (listAt > length - 4 || listSize > length - listAt) return nil;
+    uint64_t rflt = UINT64_MAX;
+    bool found = false;
+    {
+        uint32_t count = 0;
+        memcpy(&count, file + listAt, 4);
+        size_t at = listAt + 4;
+        for (uint32_t i = 0; i < count && !found; i++) {
+            uint32_t size = 0;
+            if (at > length - 4) return nil;
+            memcpy(&size, file + at, 4);
+            if (size < 8 || size > length - at) return nil;
+            size_t end = at + size;
+            std::string name;
+            uint64_t offset = UINT64_MAX;
+            for (size_t t = at + 4; t + 4 <= end && memcmp(file + t, "ENDT", 4) != 0;) {
+                if (t + 6 > end) return nil;
+                uint16_t n = 0;
+                memcpy(&n, file + t + 4, 2);
+                const uint8_t *v = file + t + 6;
+                if (n > end - (t + 6)) return nil;
+                if (!memcmp(file + t, "NAME", 4)) name.assign((const char *)v, strnlen((const char *)v, n));
+                else if (!memcmp(file + t, "RFLT", 4) && n >= 8) memcpy(&offset, v, 8);
+                t += 6 + n;
+            }
+            if (name == wanted) { rflt = offset; found = true; }
+            at = end;
+        }
+    }
+    if (!found || rflt == UINT64_MAX) return nil;
+    // The header extension: tags after the function list, up to ENDT.
+    uint64_t rlstAt = 0, rlstSize = 0;
+    bool haveRlst = false;
+    size_t t = listAt + listSize;
+    if (t + 4 <= length && !memcmp(file + t, "ENDT", 4)) t += 4;
+    while (t + 6 <= length && memcmp(file + t, "ENDT", 4) != 0) {
+        uint16_t n = 0;
+        memcpy(&n, file + t + 4, 2);
+        if (n > length - (t + 6)) return nil;
+        if (!memcmp(file + t, "RLST", 4) && n >= 16) {
+            memcpy(&rlstAt, file + t + 6, 8);
+            memcpy(&rlstSize, file + t + 14, 8);
+            haveRlst = true;
+        }
+        t += 6 + n;
+    }
+    if (!haveRlst || rlstAt > length || rlstSize > length - rlstAt || rflt > rlstSize || rlstSize - rflt < 12) return nil;
+    // {u32 size, "RBUF", u32 length, ...}: the flatbuffer starts 4 bytes before its "AIRR" identifier.
+    const uint8_t *entry = file + rlstAt + rflt;
+    uint32_t entrySize = 0;
+    memcpy(&entrySize, entry, 4);
+    if (memcmp(entry + 4, "RBUF", 4) != 0 || entrySize < 12 || entrySize > rlstSize - rflt) return nil;
+    const uint8_t *end = entry + entrySize;
+    for (const uint8_t *p = entry + 12; p + 8 <= end; p++) {
+        if (!memcmp(p + 4, "AIRR", 4)) return [NSData dataWithBytes:p length:(NSUInteger)(end - p)];
+    }
+    return nil;
+}
+
+static XcmReflType *xcmReflType(const XcmFlatbuffer &fb, size_t nodes, uint32_t index, NSMutableDictionary *made, int depth) {
+    if (depth > 16 || index >= fb.count(nodes)) return nil;
+    if (XcmReflType *seen = made[@(index)]) return seen;
+    size_t node = fb.tableAt(nodes, index);
+    uint32_t full = fb.fieldU32(node, 0) & 0xffff;
+    uint32_t kind = (full & 0xff00) == 0x1000 ? full & 0xff : 0;
+    size_t p = fb.ref(fb.field(node, 1));
+    XcmReflType *type = [XcmReflType new];
+    made[@(index)] = type;
+    auto scalar = [](uint32_t k) -> MTLDataType {
+        switch (k) {
+            case 0x02: return MTLDataTypeBool;
+            case 0x03: return MTLDataTypeChar;
+            case 0x04: return MTLDataTypeUChar;
+            case 0x05: return MTLDataTypeShort;
+            case 0x06: return MTLDataTypeUShort;
+            case 0x07: return MTLDataTypeInt;
+            case 0x08: return MTLDataTypeUInt;
+            case 0x09: return MTLDataTypeLong;
+            case 0x0a: return MTLDataTypeULong;
+            case 0x0d: return MTLDataTypeHalf;
+            case 0x0e: return MTLDataTypeFloat;
+            default: return MTLDataTypeNone;
+        }
+    };
+    auto kindOf = [&](uint32_t i) -> uint32_t {
+        uint32_t k = i < fb.count(nodes) ? fb.fieldU32(fb.tableAt(nodes, i), 0) & 0xffff : 0;
+        return (k & 0xff00) == 0x1000 ? k & 0xff : 0;
+    };
+    if (MTLDataType s = scalar(kind)) {
+        type->_dataType = s;
+    } else if (kind == 0x16) {
+        type->_dataType = MTLDataTypePointer;
+    } else if (full == 0x2004) {
+        type->_dataType = MTLDataTypeTexture;
+    } else if (full == 0x2012) {
+        type->_dataType = MTLDataTypeSampler;
+    } else if (kind == 0x11) {   // vector: the scalar's own type, then its 2-, 3- and 4-wide ones
+        MTLDataType s = scalar(kindOf(fb.fieldU32(p, 3, UINT32_MAX)));
+        uint32_t n = fb.fieldU32(p, 4);
+        type->_dataType = s && n >= 2 && n <= 4 ? (MTLDataType)(s + n - 1) : MTLDataTypeNone;
+    } else if (kind == 0x13) {   // matrix: Float2x2, Float2x3 ... Float4x4 (columns x rows), the same for half
+        MTLDataType s = scalar(kindOf(fb.fieldU32(p, 3, UINT32_MAX)));
+        uint32_t c = fb.fieldU32(p, 4), r = fb.fieldU32(p, 5);
+        MTLDataType first = s == MTLDataTypeFloat ? MTLDataTypeFloat2x2 : s == MTLDataTypeHalf ? MTLDataTypeHalf2x2 : MTLDataTypeNone;
+        type->_dataType = first && c >= 2 && c <= 4 && r >= 2 && r <= 4 ? (MTLDataType)(first + (c - 2) * 3 + (r - 2)) : MTLDataTypeNone;
+    } else if (kind == 0x1c) {
+        type->_dataType = MTLDataTypeStruct;
+        type->_typeName = fb.string(fb.ref(fb.field(p, 3)));
+        NSMutableArray *members = [NSMutableArray array];
+        size_t list = fb.ref(fb.field(p, 4));
+        for (uint32_t i = 0, n = fb.count(list); i < n; i++) {
+            uint32_t mi = fb.u32At(list, i);
+            size_t mp = mi < fb.count(nodes) && kindOf(mi) == 0x1b ? fb.ref(fb.field(fb.tableAt(nodes, mi), 1)) : 0;
+            if (!mp) continue;
+            XcmReflMember *m = [XcmReflMember new];
+            m->_offset = fb.fieldU32(mp, 0);
+            m->_type = xcmReflType(fb, nodes, fb.fieldU32(mp, 2, UINT32_MAX), made, depth + 1);
+            m->_name = fb.string(fb.ref(fb.field(mp, 3))) ?: @"";
+            [members addObject:m];
+        }
+        type->_members = members;
+    }
+    return type;
+}
+
+// The return type and arguments of `fn`, from its reflection; NO where the metallib has none.
+static BOOL xcmFunctionSignature(XcmFunction *fn, XcmReflType **returnType, NSArray **arguments) {
+    static char key;
+    NSArray *cached = objc_getAssociatedObject(fn, &key);
+    if (!cached) {
+        cached = @[];
+        NSData *data = xcmFunctionReflectionData(fn);
+        XcmFlatbuffer fb{(const uint8_t *)data.bytes, data.length};
+        uint32_t rootAt = 0;
+        size_t root = data && fb.u32(0, rootAt) ? rootAt : 0;
+        size_t nodes = fb.ref(fb.field(root, 1));
+        NSMutableDictionary *made = [NSMutableDictionary dictionary];
+        NSMutableArray *args = [NSMutableArray array];
+        id ret = nil;
+        bool sawFunction = false;
+        for (uint32_t i = 0, n = fb.count(nodes); i < n; i++) {
+            size_t node = fb.tableAt(nodes, i);
+            uint32_t kind = fb.fieldU32(node, 0) & 0xffff;
+            size_t p = fb.ref(fb.field(node, 1));
+            if (kind == 0x04 && !sawFunction) {
+                sawFunction = true;
+                size_t sig = fb.ref(fb.field(p, 1));
+                ret = xcmReflType(fb, nodes, fb.fieldU32(sig, 0, UINT32_MAX), made, 0);
+            } else if (kind == 0x02) {
+                XcmReflArgument *a = [XcmReflArgument new];
+                a->_index = args.count;
+                a->_type = xcmReflType(fb, nodes, fb.fieldU32(p, 0, UINT32_MAX), made, 0);
+                a->_name = fb.string(fb.ref(fb.field(p, 1))) ?: @"";
+                [args addObject:a];
+            }
+        }
+        if (sawFunction) cached = @[ret ?: [NSNull null], args];
+        objc_setAssociatedObject(fn, &key, cached, OBJC_ASSOCIATION_RETAIN);
+        if (xcmTraceOn()) fprintf(stderr, "XCM reflection %s: %s\n", fn->_name.UTF8String, cached.description.UTF8String);
+    }
+    if (cached.count != 2) return NO;
+    *returnType = cached[0] == [NSNull null] ? nil : cached[0];
+    *arguments = cached[1];
+    return YES;
+}
+
+@interface XcmFunction (Reflection)
+@end
+@implementation XcmFunction (Reflection)
+- (id)returnType {
+    XcmReflType *ret = nil;
+    NSArray *args = nil;
+    return xcmFunctionSignature(self, &ret, &args) ? ret : nil;
+}
+- (NSArray *)arguments {
+    XcmReflType *ret = nil;
+    NSArray *args = nil;
+    return xcmFunctionSignature(self, &ret, &args) ? args : nil;
+}
+@end
 
 static XcmFunction *xcmLookupCIKernelFunction(XcmLibrary *lib, NSString *name) {
     if (!lib || !lib->_metallibData || !name || lib->_metallibData.length < 88) return nil;
