@@ -65,3 +65,50 @@ com.apple.driver.SCSIDeviceSpecifics
 # UVCAssistant system extension; AppleUSBAudio drives USB Audio Class interfaces
 com.apple.UVCService
 com.apple.driver.AppleUSBAudio
+# Everything else in the kernelcache that may be of use and can only start when a matching device or a user appears
+# (2026-12-16): HID for USB and Bluetooth keyboards, mice and game controllers; USB card readers and optical drives
+# with the optical storage families; CoreStorage and RAID volumes; USB Ethernet adapters; filesystems mounted on
+# demand; PPP/L2TP VPNs; the 802.11 family (no Wi-Fi device yet, for a virtual one later);
+# IOUserEthernet for virtual network interfaces, BootCache. Not kept: EndpointSecurity (its MAC policy hook faults
+# on a PAC failure in mac_proc_notify_service_port_derive as launchd starts); and, as they cannot be: smbfs, tmpfs,
+# udf and webdav sit, like nfs and com.apple.kext.triggers, inside the kernel's __TEXT_EXEC once the hosted kernel
+# outgrows Apple's; autofs links against Apple's triggers, which the collection builds from source instead (see nfs
+# in vm-xnu-rebuild.sh)
+com.apple.driver.AppleBluetoothHIDKeyboard
+com.apple.driver.AppleBluetoothHIDMouse
+com.apple.driver.AppleBluetoothMultitouch
+com.apple.driver.AppleBluetoothRemote
+com.apple.driver.IOBluetoothHIDDriver
+com.apple.driver.AppleGameControllerPersonality
+com.apple.iokit.IOGameControllerFamily
+com.apple.driver.AppleHIDKeyboard
+com.apple.driver.AppleHIDMouse
+com.apple.driver.AppleUSBHIDMouse
+com.apple.driver.usb.IOUSBHostHIDDevice
+com.apple.driver.AppleUSBCardReader
+com.apple.driver.AppleUSBODD
+com.apple.iokit.IOSCSIMultimediaCommandsDevice
+com.apple.iokit.IOCDStorageFamily
+com.apple.iokit.IODVDStorageFamily
+com.apple.iokit.IOBDStorageFamily
+com.apple.iokit.IOSCSIParallelFamily
+com.apple.driver.CoreStorage
+com.apple.driver.CoreStorageFsck
+com.apple.driver.AppleRAID
+com.apple.driver.SoftRAID
+com.apple.driver.iPodSBCDriver
+com.apple.driver.usb.ethernet.asix
+com.apple.driver.usb.realtek8153patcher
+com.apple.filesystems.cd9660
+com.apple.filesystems.cddafs
+com.apple.nke.ppp
+com.apple.nke.l2tp
+com.apple.nke.pppoe
+com.apple.kec.Compression
+com.apple.kec.AppleEncryptedArchive
+com.apple.iokit.IOStreamFamily
+com.apple.iokit.IOVideoFamily
+com.apple.iokit.IO80211Family
+com.apple.iokit.IOUserEthernet
+com.apple.BootCache
+com.apple.iokit.IOKitRegistryCompatibility
