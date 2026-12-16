@@ -50,6 +50,9 @@ static bool psy_get_str(struct power_supply *psy, enum power_supply_property psp
 struct psy_scan {
 	struct fki_power_info info;
 	bool have_battery;
+	bool have_mains;
+	bool mains_online;
+	bool usb_online;
 };
 
 static int fki_power_visit_psy(struct power_supply *psy, void *data)
@@ -69,8 +72,9 @@ static int fki_power_visit_psy(struct power_supply *psy, void *data)
 	type = psy->desc->type;
 
 	if (type == POWER_SUPPLY_TYPE_MAINS) {
+		scan->have_mains = true;
 		if (psy_get_int(psy, POWER_SUPPLY_PROP_ONLINE, &val) && val > 0)
-			info->flags |= FKI_POWER_AC_ONLINE;
+			scan->mains_online = true;
 		return 0;
 	}
 
@@ -83,7 +87,7 @@ static int fki_power_visit_psy(struct power_supply *psy, void *data)
 
 		if (!psy_get_int(psy, POWER_SUPPLY_PROP_ONLINE, &val) || val <= 0)
 			return 0;
-		info->flags |= FKI_POWER_AC_ONLINE;
+		scan->usb_online = true;
 		if (!psy_get_int(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v_uv) || v_uv <= 0)
 			psy_get_int(psy, POWER_SUPPLY_PROP_VOLTAGE_MAX, &v_uv);
 		if (!psy_get_int(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &i_ua) || i_ua <= 0)
@@ -246,8 +250,23 @@ static void fki_power_refresh(bool notify)
 	scan.info.temp_deci_c = INT_MIN;
 
 	power_supply_for_each_psy(&scan, fki_power_visit_psy);
-	if (power_supply_is_system_supplied() > 0)
+	/*
+	 * A mains supply (ACPI ADP*, fed by the EC's _PSR) decides whether
+	 * the host runs on external power.  UCSI's USB-C source supplies can
+	 * keep a partner registered after the charger is pulled, reporting
+	 * online at 20 V/3 A while the battery discharges, so they only give
+	 * the adapter's wattage.  Without a mains supply, any online
+	 * supply counts.
+	 */
+	if (scan.have_mains ? scan.mains_online :
+	    (scan.usb_online || power_supply_is_system_supplied() > 0)) {
 		scan.info.flags |= FKI_POWER_AC_ONLINE;
+	} else {
+		scan.info.flags &= ~FKI_POWER_ADAPTER_PD;
+		scan.info.adapter_watts = 0;
+		scan.info.adapter_mv = 0;
+		scan.info.adapter_ma = 0;
+	}
 	if ((scan.info.flags & FKI_POWER_PRESENT) &&
 	    (scan.info.flags & FKI_POWER_AC_ONLINE) &&
 	    !(scan.info.flags & FKI_POWER_CHARGING) &&
