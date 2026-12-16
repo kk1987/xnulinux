@@ -357,6 +357,14 @@ module_param(dram_type, charp, 0444);
 module_param(dram_vendor, charp, 0444);
 module_param(disk_medium, charp, 0444);
 /*
+ * The board's serial number, the order number and the region (/ "mlb-serial-number", "model-number", "region-info", as
+ * on a real Mac; e.g. "FV9…" (17 characters), "Z1FG000DL", "LL/A"). Unset: not published.
+ */
+static char *mlb, *model_number, *region_info;
+module_param(mlb, charp, 0444);
+module_param(model_number, charp, 0444);
+module_param(region_info, charp, 0444);
+/*
  * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
  * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
  */
@@ -1691,7 +1699,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	logkv("xnu: XNU CPUs", (u64_t)cpus);
 
 	adt_init(&a, base_va + off_dt, 0x40000);
-	adt_node(&a, 3 + (serial && serial[0] ? 1 : 0), 7);	/* / */
+	adt_node(&a, 3 + (serial && serial[0] ? 1 : 0) + (mlb && mlb[0] ? 1 : 0) + (model_number && model_number[0] ? 1 : 0) +
+	    (region_info && region_info[0] ? 1 : 0), 7);	/* / */
 	adt_prop_str(&a, "name", "device-tree");
 	{	/* the platform's own name, then the model: user space's product type (MobileGestalt) comes from this list */
 		static char compat[96];
@@ -1706,6 +1715,9 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	adt_prop_str(&a, "model", model);
 	if (serial && serial[0]) adt_prop_str(&a, "serial-number", serial);
+	if (mlb && mlb[0]) adt_prop_str(&a, "mlb-serial-number", mlb);
+	if (model_number && model_number[0]) adt_prop_str(&a, "model-number", model_number);
+	if (region_info && region_info[0]) adt_prop_str(&a, "region-info", region_info);
 	if (root_uuid && x_strlen(root_uuid) == 36) {
 		static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
 		    "<dict><key>UUID</key><string>", post[] = "</string></dict></dict>";
