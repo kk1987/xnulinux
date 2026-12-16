@@ -37,6 +37,22 @@
 #define HC_FAST_CAP (64UL << 10)	/* per-slot fast buffer; grows to HC_MAX lazily when needed */
 #define HC_TIMEOUT (120 * HZ)		/* a service that does not answer: the call fails */
 
+/*
+ * wait_event_timeout(), but the freezer may freeze the waiting task. A host suspend can start with a call out: the
+ * service (xnudrmd) is frozen before it answers, and the hosted CPU waiting for the answer, possibly the loading task
+ * itself, would otherwise keep freeze_processes() from finishing (it gives up after 20 s).
+ */
+#define hc_wait_timeout(wq, condition, timeout)						\
+({											\
+	long __ret = timeout;								\
+	might_sleep();									\
+	if (!___wait_cond_timeout(condition))						\
+		__ret = ___wait_event(wq, ___wait_cond_timeout(condition),		\
+				      (TASK_UNINTERRUPTIBLE | TASK_FREEZABLE), 0, timeout,\
+				      __ret = schedule_timeout(__ret));			\
+	__ret;										\
+})
+
 struct xnu_hostcall_xlate {
 	__u64 va, len;			/* a range of the caller's address space, 4 KiB aligned */
 	__u64 out;			/* user pointer: one __u64 physical address per 4 KiB page */
@@ -144,7 +160,7 @@ static void hc_call_body(void *p)
 			break;
 		}
 		spin_unlock(&hc_lock);
-		wait_event_timeout(hc_slot_wait, hc_has_free_slot() >= 0 || !READ_ONCE(hc_open), HC_TIMEOUT);
+		hc_wait_timeout(hc_slot_wait, hc_has_free_slot() >= 0 || !READ_ONCE(hc_open), HC_TIMEOUT);
 	}
 	if (hc_slot_ensure_buf(s, c->len)) {
 		r = -ENOMEM;
@@ -165,7 +181,7 @@ static void hc_call_body(void *p)
 	spin_unlock(&hc_lock);
 	wake_up_interruptible(&hc_req_wait);
 	/* until the reply, or the service closing its device with the call unanswered */
-	wait_event_timeout(s->done_wait, READ_ONCE(s->state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	hc_wait_timeout(s->done_wait, READ_ONCE(s->state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
 	spin_lock(&hc_lock);
 	while (s->copying) {	/* a read() or late write() is still touching s->buf */
 		spin_unlock(&hc_lock);

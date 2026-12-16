@@ -187,10 +187,15 @@ bool XnuDisk::start(IOService *provider)
      * appears in its own time; ours hangs off IOResources and appears at once.
      */
     thread_t thread;
-    if (linux64_event_register(kEventDiskMask, onDiskEvent, this) == 0 &&
-        kernel_thread_start(&XnuDisk::completeThread, this, &thread) == KERN_SUCCESS) {
-        thread_deallocate(thread);
-        fAsyncReady = true;
+    if (linux64_event_register(kEventDiskMask, onDiskEvent, this) == 0) {
+        retain();   // the completion thread's, released when it ends (after stop())
+        if (kernel_thread_start(&XnuDisk::completeThread, this, &thread) == KERN_SUCCESS) {
+            thread_deallocate(thread);
+            fAsyncReady = true;
+        } else {
+            linux64_event_register(kEventDiskMask, nullptr, nullptr);
+            release();
+        }
     }
     retain();
     if (kernel_thread_start(&XnuDisk::publishAfterBSD, this, &thread) == KERN_SUCCESS) {
@@ -269,6 +274,7 @@ void XnuDisk::completeThread(void *arg, wait_result_t)
     for (;;) {
         disk->drainCompletions();
         if (disk->fStopping) {
+            disk->release();
             thread_terminate(current_thread());
             return;
         }
