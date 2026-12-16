@@ -570,7 +570,7 @@ struct viewer_input {
 	uint32_t mod_down_ms; /* SDL timestamp of the last modifier press, to tell a firmware chord from a typed one */
 };
 
-/* ---- Touchscreen (XNU_TOUCHSCREEN=1): SDL finger events -> XnuInput's HID touchscreen ----
+/* ---- Touchscreen (on unless XNU_TOUCHSCREEN=0): SDL finger events -> XnuInput's HID touchscreen ----
  * Each finger is a contact in the guest's touchscreen, as ABS_MT_* under XNU_EV_TOUCHSCREEN (kexts/XnuInput), in the
  * guest's 0..32767 screen space; SDL's normalized finger position spans the window as the guest's screen does. The mouse
  * events SDL synthesizes from touches are dropped, so a touch is not also a click. */
@@ -2713,13 +2713,13 @@ static void kwin_overlay_destroy(struct kwin_overlay *ko)
 	memset(ko, 0, sizeof(*ko));
 }
 
-/* ---- Touchscreen grab (XNU_TOUCHSCREEN=1): while the viewer is fullscreen and focused, the touchscreen's evdev device
- * is held with EVIOCGRAB and its multi-touch frames go straight to the guest, so KWin sees no touches and its three-
- * and four-finger touchscreen gestures do not take the swipes meant for macOS. Out of fullscreen the touches reach the
- * viewer through SDL (ts_handle_event). The grab changes only while no finger is down, so neither side is left with a
- * touch that never ends. The device: $XNU_TOUCHSCREEN_DEV, else the first direct-input multi-touch device that opens
- * read-write (70-xnulinux-touchscreen.rules gives the seat's user access). Fullscreen shows the guest's screen across
- * the whole panel, so the device's range maps onto the guest's 0..32767. */
+/* ---- Touchscreen grab (on unless XNU_TOUCHSCREEN=0): while the viewer is fullscreen and focused, the touchscreen's
+ * evdev device is held with EVIOCGRAB and its multi-touch frames go straight to the guest, so KWin sees no touches and
+ * its three- and four-finger touchscreen gestures do not take the swipes meant for macOS. Out of fullscreen the touches
+ * reach the viewer through SDL (ts_handle_event). The grab changes only while no finger is down, so neither side is
+ * left with a touch that never ends. The device: $XNU_TOUCHSCREEN_DEV, else the first direct-input multi-touch device
+ * that opens read-write (70-xnulinux-touchscreen.rules gives the seat's user access). Fullscreen shows the guest's
+ * screen across the whole panel, so the device's range maps onto the guest's 0..32767. */
 static volatile sig_atomic_t g_ts_want_grab;
 static int g_ts_wake[2] = { -1, -1 };
 
@@ -4189,8 +4189,11 @@ int main(int argc, char **argv)
 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
 	const char *tp_path = getenv("XNU_TOUCHPAD");
+	/* The touchscreen goes to the guest's direct-touch screen unless XNU_TOUCHSCREEN is 0 (or n, f): without one
+	 * there are no finger events, and the grab thread finds no device and stops. */
 	const char *ts_env = getenv("XNU_TOUCHSCREEN");
-	g_touchscreen = ts_env && ts_env[0] == '1';
+	g_touchscreen = !(ts_env && (ts_env[0] == '0' || ts_env[0] == 'n' || ts_env[0] == 'N' || ts_env[0] == 'f' ||
+				     ts_env[0] == 'F'));
 	if (g_touchscreen && pipe(g_ts_wake) == 0) {
 		fcntl(g_ts_wake[0], F_SETFL, O_NONBLOCK | O_CLOEXEC);
 		fcntl(g_ts_wake[1], F_SETFL, O_NONBLOCK);
