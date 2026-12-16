@@ -359,6 +359,9 @@ private:
     // position and image come in the timing's pixels and go to the host in the frame's.
     uint32_t fFrameW, fFrameH;
     void takeFrameSize(uint64_t width, uint64_t height);
+    void publishDesktopGeometry();
+    uint32_t fGeometry[4] = {};   // what "XnuDesktopGeometry" last said
+    uint32_t fNativeW = 0, fNativeH = 0;   // DisplayAttributes' NativeFormat*Pixels
     int32_t frameX(int32_t x) const {return fFrameW && fFrameW != fVideo.v_width ? static_cast<int32_t>(static_cast<int64_t>(x) * fFrameW / static_cast<int64_t>(fVideo.v_width)) : x;}
     int32_t frameY(int32_t y) const {return fFrameH && fFrameH != fVideo.v_height ? static_cast<int32_t>(static_cast<int64_t>(y) * fFrameH / static_cast<int64_t>(fVideo.v_height)) : y;}
     void releasePublished(Published &slot);
@@ -786,6 +789,25 @@ void XnuDisplay::takeFrameSize(uint64_t width, uint64_t height)
     fFrameW = static_cast<uint32_t>(width);
     fFrameH = static_cast<uint32_t>(height);
     fCursorSeed = 0;   // the cursor's image again, at the frame's scale, when WindowServer next shows it
+    publishDesktopGeometry();
+}
+
+// xnulinux: the frame (the desktop) and the display's native format, as the property "XnuDesktopGeometry" (4 x uint32:
+// frame width, height, native width, height). WindowServer's direct touch maps a touchscreen onto the native format at the
+// mode's backing scale (a 3840x2400 native format at 2x: 1920x1200 points, whatever the timing), so in any smaller mode a
+// touch lands outside the desktop the host shows; XnuInput scales its touchscreen's contacts by frame / native from this.
+void XnuDisplay::publishDesktopGeometry()
+{
+    const uint32_t geometry[4] = {fFrameW ? fFrameW : static_cast<uint32_t>(fVideo.v_width), fFrameH ? fFrameH : static_cast<uint32_t>(fVideo.v_height),
+                                  fNativeW ? fNativeW : static_cast<uint32_t>(fVideo.v_width),
+                                  fNativeH ? fNativeH : static_cast<uint32_t>(fVideo.v_height)};
+    if (!memcmp(geometry, fGeometry, sizeof(geometry)))
+        return;
+    memcpy(fGeometry, geometry, sizeof(geometry));
+    if (OSData *data = OSData::withBytes(geometry, sizeof(geometry))) {
+        setProperty("XnuDesktopGeometry", data);
+        data->release();
+    }
 }
 
 // Names the surface's own pages as the frame. False: this one is to be copied. xnulinux: of any size, since in a scaled mode
@@ -898,6 +920,7 @@ void XnuDisplay::setMode(uint32_t width, uint32_t height)
     }
     fControl->width = width;
     fControl->height = height;
+    publishDesktopGeometry();
 }
 
 // AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
@@ -2130,6 +2153,9 @@ bool XnuDisplay::createDisplayAttributes()
             nativeHeight = fTimings[i].height;
         }
     }
+    fNativeW = nativeWidth;
+    fNativeH = nativeHeight;
+    publishDesktopGeometry();
     const char *failed = "the color element";   // what a failure below says failed
     do {
         if (!color)
