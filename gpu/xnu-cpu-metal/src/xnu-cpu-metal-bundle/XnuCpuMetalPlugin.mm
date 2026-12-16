@@ -616,7 +616,18 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
 }
 - (void)syncToIOSurface {
     @synchronized(self) {
-        if (!_iosurface || !_handle || _iosurfaceInPlace) return;
+        if (!_iosurface || !_handle) return;
+        if (_iosurfaceInPlace) {
+            // The pixels are already in the surface's pages, but nothing told IOSurface they changed: a write lock bumps
+            // the seed, as a GPU's write does on real hardware. Readers in other processes copy a surface only when its
+            // seed moved (our own copy textures, for one), and without this FaceTime's camera preview kept
+            // showing, surface by surface, the first frame each one ever held.
+            if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+                IOSurfaceUnlock(_iosurface, 0, nullptr);
+                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+            }
+            return;
+        }
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
             void *base = nullptr;
             size_t bpr = 0;
