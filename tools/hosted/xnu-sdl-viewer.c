@@ -2881,10 +2881,10 @@ static void *ts_grab_thread(void *arg)
 }
 
 /* ---- USB passthrough "auto" default: tell the host's sing-usbip policy (xnu-usbip.service, run --policy) whether
- * macOS is in front, i.e. the viewer is fullscreen and focused. A USB device plugged in while it is gets passed
- * through to the guest. One line per change on a Unix socket ($XNU_USBIP_CONTROL, default /run/xnu-usbip/control.sock);
- * the server answers each with a JSON status line, drained and ignored here, and counts a closed connection as
- * "back". No server, no harm: the state is sent again on the next change. */
+ * macOS is in front, i.e. the viewer has the focus, fullscreen or in a window. A USB device plugged in while it does
+ * gets passed through to the guest. One line per change on a Unix socket ($XNU_USBIP_CONTROL, default
+ * /run/xnu-usbip/control.sock); the server answers each with a JSON status line, drained and ignored here, and counts
+ * a closed connection as "back". No server, no harm: the state is sent again on the next change. */
 static int usb_ctl_fd = -1;
 static int usb_front_sent = -1;
 
@@ -2959,7 +2959,7 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
 	if (g_touchscreen)
 		ts_set_want_grab(vi->fullscreen && vi->win_focused);
-	usb_note_front(vi->fullscreen && vi->win_focused);
+	usb_note_front(vi->win_focused);
 }
 
 static void handle_window_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
