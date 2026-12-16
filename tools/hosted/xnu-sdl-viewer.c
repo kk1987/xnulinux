@@ -130,6 +130,10 @@ static void unmap_zc_slots(void *maps[FKI_FB_SLOTS], size_t sizes[FKI_FB_SLOTS],
 #define SDL_MOUSEBUTTONDOWN           0x401u
 #define SDL_MOUSEBUTTONUP             0x402u
 #define SDL_MOUSEWHEEL                0x403u
+#define SDL_FINGERDOWN                0x700u
+#define SDL_FINGERUP                  0x701u
+#define SDL_FINGERMOTION              0x702u
+#define SDL_TOUCH_MOUSEID             0xffffffffu /* mouse events SDL synthesizes from touches */
 #define SDL_USEREVENT                 0x8000u
 
 #define SDL_WINDOWEVENT_EXPOSED       3u
@@ -234,6 +238,13 @@ static inline uint32_t ev_u32(const union sdl_event *e, size_t off)
 static inline int32_t ev_i32(const union sdl_event *e, size_t off)
 {
 	int32_t v;
+	memcpy(&v, e->padding + off, sizeof(v));
+	return v;
+}
+
+static inline int64_t ev_i64(const union sdl_event *e, size_t off)
+{
+	int64_t v;
 	memcpy(&v, e->padding + off, sizeof(v));
 	return v;
 }
@@ -558,6 +569,83 @@ struct viewer_input {
 	uint8_t held_media; /* bits 0..3: KEY_PLAYPAUSE, KEY_NEXTSONG, KEY_PREVIOUSSONG, KEY_STOPCD sent down to the guest */
 	uint32_t mod_down_ms; /* SDL timestamp of the last modifier press, to tell a firmware chord from a typed one */
 };
+
+/* ---- Touchscreen (on unless XNU_TOUCHSCREEN=0): SDL finger events -> XnuInput's HID touchscreen ----
+ * Each finger is a contact in the guest's touchscreen, as ABS_MT_* under XNU_EV_TOUCHSCREEN (kexts/XnuInput), in the
+ * guest's 0..32767 screen space; SDL's normalized finger position spans the window as the guest's screen does. The mouse
+ * events SDL synthesizes from touches are dropped, so a touch is not also a click. */
+#define XNU_EV_TOUCHSCREEN 0x1e
+#define TS_MAX_SLOTS 10
+static int g_touchscreen;
+static volatile sig_atomic_t g_ts_grabbed;	/* the touchscreen grab thread holds the device (set by that thread) */
+static volatile sig_atomic_t g_ts_grab_changes;	/* bumped by that thread each time it lifted every guest contact */
+static int64_t g_ts_finger[TS_MAX_SLOTS];
+static int g_ts_used[TS_MAX_SLOTS];
+static int32_t g_ts_next_id;
+
+static inline int64_t ev_i64(const union sdl_event *e, size_t off);
+
+static int32_t ts_coord(float v)
+{
+	if (!(v > 0.0f))
+		return 0;
+	if (v >= 1.0f)
+		return 32767;
+	return (int32_t)(v * 32767.0f + 0.5f);
+}
+
+/* 1 when the event is the touchscreen's: a finger, or a mouse event SDL made from one (then dropped). */
+static int ts_handle_event(struct viewer_input *vi, const union sdl_event *e)
+{
+	if (e->type == SDL_MOUSEMOTION || e->type == SDL_MOUSEBUTTONDOWN || e->type == SDL_MOUSEBUTTONUP)
+		return ev_u32(e, 12) == SDL_TOUCH_MOUSEID;
+	if (e->type != SDL_FINGERDOWN && e->type != SDL_FINGERUP && e->type != SDL_FINGERMOTION)
+		return 0;
+	/* The grab thread lifts every guest contact when it takes or gives back the device, these included: a finger
+	 * that was down through SDL when the window went fullscreen gets no SDL up (KWin cancels it), so forget them. */
+	static sig_atomic_t seen_changes;
+	if (seen_changes != g_ts_grab_changes) {
+		seen_changes = g_ts_grab_changes;
+		memset(g_ts_used, 0, sizeof(g_ts_used));
+	}
+	if (g_ts_grabbed)
+		return 1;
+	int64_t finger = ev_i64(e, 16);
+	int slot = -1;
+	for (int i = 0; i < TS_MAX_SLOTS; i++)
+		if (g_ts_used[i] && g_ts_finger[i] == finger)
+			slot = i;
+	if (slot < 0) {
+		if (e->type != SDL_FINGERDOWN)
+			return 1;
+		for (int i = 0; i < TS_MAX_SLOTS && slot < 0; i++)
+			if (!g_ts_used[i])
+				slot = i;
+		if (slot < 0)
+			return 1;	/* more fingers than contacts: this one is not passed on */
+	}
+	if (e->type == SDL_FINGERDOWN && getenv("XNU_TS_DEBUG"))
+		fprintf(stderr, "xnu-sdl-viewer: finger %lld down at %.4f,%.4f (slot %d)\n", (long long)finger, ev_f32(e, 24),
+			ev_f32(e, 28), slot);
+	struct xnu_ev out[5];
+	size_t n = 0;
+	out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, slot };
+	if (e->type == SDL_FINGERUP) {
+		g_ts_used[slot] = 0;
+		out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, -1 };
+	} else {
+		if (!g_ts_used[slot]) {
+			g_ts_used[slot] = 1;
+			g_ts_finger[slot] = finger;
+			out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, g_ts_next_id++ & 0xffff };
+		}
+		out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_POSITION_X, ts_coord(ev_f32(e, 24)) };
+		out[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_POSITION_Y, ts_coord(ev_f32(e, 28)) };
+	}
+	out[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+	write_events(&vi->in_fd, vi->in_path, out, n);
+	return 1;
+}
 
 /* The keyboard's firmware sends some function keys as a chord (F1 = Super+P, F2 = Super+Shift+S), modifiers and key
  * in one HID report, so they reach the viewer within a millisecond or two. A person typing the same chord holds the
@@ -2625,6 +2713,173 @@ static void kwin_overlay_destroy(struct kwin_overlay *ko)
 	memset(ko, 0, sizeof(*ko));
 }
 
+/* ---- Touchscreen grab (on unless XNU_TOUCHSCREEN=0): while the viewer is fullscreen and focused, the touchscreen's
+ * evdev device is held with EVIOCGRAB and its multi-touch frames go straight to the guest, so KWin sees no touches and
+ * its three- and four-finger touchscreen gestures do not take the swipes meant for macOS. Out of fullscreen the touches
+ * reach the viewer through SDL (ts_handle_event). The grab changes only while no finger is down, so neither side is
+ * left with a touch that never ends. The device: $XNU_TOUCHSCREEN_DEV, else the first direct-input multi-touch device
+ * that opens read-write (70-xnulinux-touchscreen.rules gives the seat's user access). Fullscreen shows the guest's
+ * screen across the whole panel, so the device's range maps onto the guest's 0..32767. */
+static volatile sig_atomic_t g_ts_want_grab;
+static int g_ts_wake[2] = { -1, -1 };
+
+static void ts_set_want_grab(int want)
+{
+	want = want ? 1 : 0;
+	if (g_ts_want_grab == want)
+		return;
+	g_ts_want_grab = want;
+	if (g_ts_wake[1] >= 0) {
+		char c = 1;
+		ssize_t w = write(g_ts_wake[1], &c, 1);
+		(void)w;
+	}
+}
+
+static int ts_open_device(char *path, size_t path_sz)
+{
+	const char *env = getenv("XNU_TOUCHSCREEN_DEV");
+	if (env && env[0]) {
+		snprintf(path, path_sz, "%s", env);
+		return open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	}
+	DIR *d = opendir("/dev/input");
+	if (!d)
+		return -1;
+	struct dirent *de;
+	int fd = -1;
+	while (fd < 0 && (de = readdir(d))) {
+		if (strncmp(de->d_name, "event", 5))
+			continue;
+		snprintf(path, path_sz, "/dev/input/%s", de->d_name);
+		int f = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		if (f < 0)
+			continue;
+		uint8_t props[(INPUT_PROP_MAX + 8) / 8] = {0}, abs[(ABS_MAX + 8) / 8] = {0};
+		if (ioctl(f, EVIOCGPROP(sizeof(props)), props) >= 0 && ioctl(f, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) >= 0 &&
+		    test_bit_u8(props, INPUT_PROP_DIRECT) && test_bit_u8(abs, ABS_MT_SLOT) && test_bit_u8(abs, ABS_MT_POSITION_X))
+			fd = f;
+		else
+			close(f);
+	}
+	closedir(d);
+	return fd;
+}
+
+static int32_t ts_scale_abs(int32_t v, const struct input_absinfo *ai)
+{
+	if (ai->maximum <= ai->minimum)
+		return 0;
+	int64_t r = ((int64_t)(v - ai->minimum) * 32767) / (ai->maximum - ai->minimum);
+	return r < 0 ? 0 : r > 32767 ? 32767 : (int32_t)r;
+}
+
+static void *ts_grab_thread(void *arg)
+{
+	(void)arg;
+	char path[300];
+	int fd = ts_open_device(path, sizeof(path));
+	int out = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
+	struct input_absinfo ax, ay;
+	if (fd < 0 || out < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0) {
+		fprintf(stderr, "xnu-sdl-viewer: touchscreen grab off: %s\n",
+			fd < 0 ? "no touchscreen device opens read-write" : "cannot open /dev/xnu-input");
+		if (fd >= 0)
+			close(fd);
+		if (out >= 0)
+			close(out);
+		return NULL;
+	}
+	fprintf(stderr, "xnu-sdl-viewer: touchscreen grab ready on %s (%d..%d x %d..%d)\n", path, ax.minimum, ax.maximum,
+		ay.minimum, ay.maximum);
+	int grabbed = 0, slot = 0;
+	int32_t active[TS_MAX_SLOTS] = {0};	/* slots the guest has down from this thread */
+	struct xnu_ev frame[256];
+	size_t n = 0;
+	for (;;) {
+		if (grabbed != g_ts_want_grab && tp_ho_fingers_down(fd) == 0) {
+			if (ioctl(fd, EVIOCGRAB, g_ts_want_grab ? 1 : 0) == 0) {
+				grabbed = g_ts_want_grab;
+				g_ts_grabbed = grabbed;
+				/* Lift every guest contact at each change: touches that came through SDL may never get their
+				 * up event (KWin cancels them when the window goes fullscreen or loses the focus), and nobody
+				 * would end them, leaving macOS with fingers that stay down. */
+				n = 0;
+				for (int i = 0; i < TS_MAX_SLOTS; i++) {
+					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, i };
+					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, -1 };
+					active[i] = 0;
+				}
+				frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+				ssize_t w = write(out, frame, n * sizeof(frame[0]));
+				(void)w;
+				g_ts_grab_changes++;
+				n = 0;
+				int cur, cnt;
+				slot = tp_ho_slot_info(fd, &cur, &cnt) == 0 ? cur : 0;
+				fprintf(stderr, "xnu-sdl-viewer: touchscreen %s\n", grabbed ? "grabbed" : "released");
+			}
+		}
+		struct pollfd pfd[2] = { { fd, POLLIN, 0 }, { g_ts_wake[0], POLLIN, 0 } };
+		/* while a grab change waits for the fingers to lift, look again soon */
+		if (poll(pfd, 2, grabbed != g_ts_want_grab ? 50 : -1) < 0 && errno != EINTR)
+			break;
+		if (pfd[1].revents & POLLIN) {
+			char buf[16];
+			while (read(g_ts_wake[0], buf, sizeof(buf)) > 0)
+				;
+		}
+		if (pfd[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+			break;
+		struct input_event evs[64];
+		ssize_t r;
+		while ((r = read(fd, evs, sizeof(evs))) > 0) {
+			for (size_t i = 0; i < (size_t)r / sizeof(evs[0]); i++) {
+				const struct input_event *e = &evs[i];
+				if (!grabbed)
+					continue;
+				if (e->type == EV_ABS && e->code == ABS_MT_SLOT) {
+					slot = e->value;
+				} else if (e->type == EV_ABS && slot >= 0 && slot < TS_MAX_SLOTS &&
+					   (e->code == ABS_MT_TRACKING_ID || e->code == ABS_MT_POSITION_X || e->code == ABS_MT_POSITION_Y)) {
+					if (n + 4 >= sizeof(frame) / sizeof(frame[0]))
+						continue;
+					int32_t v = e->value;
+					if (e->code == ABS_MT_TRACKING_ID)
+						active[slot] = v >= 0;
+					else
+						v = ts_scale_abs(v, e->code == ABS_MT_POSITION_X ? &ax : &ay);
+					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, slot };
+					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, e->code, v };
+				} else if (e->type == EV_SYN && e->code == SYN_REPORT && n) {
+					frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+					ssize_t w = write(out, frame, n * sizeof(frame[0]));
+					(void)w;
+					n = 0;
+				}
+			}
+		}
+		if (r < 0 && errno != EAGAIN && errno != EINTR)
+			break;
+	}
+	/* the device is gone: lift whatever the guest still has down */
+	n = 0;
+	for (int i = 0; i < TS_MAX_SLOTS; i++)
+		if (active[i]) {
+			frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_SLOT, i };
+			frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, ABS_MT_TRACKING_ID, -1 };
+		}
+	if (n) {
+		frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
+		ssize_t w = write(out, frame, n * sizeof(frame[0]));
+		(void)w;
+	}
+	fprintf(stderr, "xnu-sdl-viewer: touchscreen grab stopped: %s\n", path);
+	close(fd);
+	close(out);
+	return NULL;
+}
+
 /* The keyboard (and raw touchpad passthrough, when focused) is captured in fullscreen always, in a window when
  * Ctrl+Alt+G asked for it (kbd_grab, kept across fullscreen). Applied again on every window event. */
 static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *vi)
@@ -2647,6 +2902,8 @@ static void apply_keyboard_grab(const struct sdl_api *sdl, struct viewer_input *
 	}
 	if (g_tp)
 		tp_set_want_grab(g_tp, grab && vi->win_focused && !g_tp->suspended);
+	if (g_touchscreen)
+		ts_set_want_grab(vi->fullscreen && vi->win_focused);
 }
 
 static void handle_window_event(const struct sdl_api *sdl, struct viewer_input *vi, struct kwin_overlay *ko,
@@ -3932,6 +4189,20 @@ int main(int argc, char **argv)
 	const char *scale_quality = getenv("XNU_SCALE_QUALITY");
 	const char *env_scroll = getenv("XNU_SCROLL_SCALE");
 	const char *tp_path = getenv("XNU_TOUCHPAD");
+	/* The touchscreen goes to the guest's direct-touch screen unless XNU_TOUCHSCREEN is 0 (or n, f): without one
+	 * there are no finger events, and the grab thread finds no device and stops. */
+	const char *ts_env = getenv("XNU_TOUCHSCREEN");
+	g_touchscreen = !(ts_env && (ts_env[0] == '0' || ts_env[0] == 'n' || ts_env[0] == 'N' || ts_env[0] == 'f' ||
+				     ts_env[0] == 'F'));
+	if (g_touchscreen && pipe(g_ts_wake) == 0) {
+		fcntl(g_ts_wake[0], F_SETFL, O_NONBLOCK | O_CLOEXEC);
+		fcntl(g_ts_wake[1], F_SETFL, O_NONBLOCK);
+		fcntl(g_ts_wake[0], F_SETFD, FD_CLOEXEC);
+		fcntl(g_ts_wake[1], F_SETFD, FD_CLOEXEC);
+		pthread_t ts_tid;
+		if (pthread_create(&ts_tid, NULL, ts_grab_thread, NULL) == 0)
+			pthread_detach(ts_tid);
+	}
 	/* Raw touchpad passthrough is off by default (still being tested): XNU_TOUCHPAD_PASSTHROUGH=1 or
 	 * --touchpad-passthrough turns it on; XNU_NO_TOUCHPAD=1 or --no-touchpad forces it off. */
 	int tp_disable = !env_truthy("XNU_TOUCHPAD_PASSTHROUGH") || env_truthy("XNU_NO_TOUCHPAD");
@@ -4318,6 +4589,10 @@ int main(int argc, char **argv)
 				if (wev == SDL_WINDOWEVENT_FOCUS_LOST)
 					flush_motion(&vi, coord_w, coord_h, &has_abs, abs_x, abs_y, &rel_dx, &rel_dy);
 				handle_window_event(&sdl, &vi, &kwin_ov, wev, &force_full, &need_coord_refresh, monotonic_ns());
+				continue;
+			}
+			if (g_touchscreen && ts_handle_event(&vi, &ev)) {
+				got_input = 1;
 				continue;
 			}
 			if (tp_handle_suspended_event(&sdl, &vi, &kwin_ov, &ev, monotonic_ns()))
