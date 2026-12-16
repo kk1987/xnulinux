@@ -313,7 +313,11 @@ IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
 	if (inlen < sizeof(xnudrm_hdr) || inlen > sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) return kIOReturnBadArgument;
 	uint8_t *inBuf, *outBuf;
 	size_t outCap;
-	/* libxnudrm passes outmax = XNUDRM_MAX_MSG + hdr; replies for inlen <= 64 KiB fit in 64 KiB fast slots. */
+	/*
+	 * libxnudrm passes outmax = XNUDRM_MAX_MSG + hdr, so the fast slot is chosen by inlen: the ops let through here
+	 * answer with no more than they were sent (xnudrmd's XNUDRM_IOCTL reply is the request's payload, the fence ops'
+	 * a header). An op that answered with more would fail with -EMSGSIZE, after xnudrmd had run it.
+	 */
 	size_t maxOut = outmax < (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG) ? (size_t)outmax : (sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
 	size_t wantOut = (inlen <= kFastBufBytes) ? (maxOut < kFastBufBytes ? maxOut : kFastBufBytes) : maxOut;
 	int slot = callAcquire((size_t)inlen, wantOut, &inBuf, &outBuf, &outCap);

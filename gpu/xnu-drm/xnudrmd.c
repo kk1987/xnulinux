@@ -246,9 +246,12 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 		goto out;
 	}
 #endif
+	/* a descriptor of its own: another worker's XNUDRM_CLOSE of this client must not close it under this call */
 	pthread_mutex_lock(&drm_lock);
 	fd = client_fd(h->client);
+	if (fd >= 0 && (fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) st = -errno;
 	pthread_mutex_unlock(&drm_lock);
+	if (st) goto done;
 	switch (h->op) {
 	case XNUDRM_OPEN: {
 		int c, f;
@@ -315,16 +318,21 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 			close(ffd);
 			break;
 		}
+		ffd = fcntl(ffd, F_DUPFD_CLOEXEC, 0);	/* as the client's: a concurrent FENCE_CLOSE must not close it under the poll */
 		pthread_mutex_unlock(&drm_lock);
+		if (ffd < 0) { st = -errno; break; }
 		struct pollfd p = { .fd = ffd, .events = POLLIN };
 		int ms = h->arg1 ? (int)((h->arg1 + 999999) / 1000000) : 0;
 		int r = poll(&p, 1, ms > 50 ? 50 : ms);	/* never hold the hosted CPU in a host call longer than 50 ms */
 		st = r < 0 ? -errno : r == 0 ? -XNUDRM_ETIME : 0;
+		close(ffd);
 		break;
 	}
 	default:
 		st = -ENOSYS;
 	}
+	if (fd >= 0) close(fd);
+done:
 	rh->status = st;
 #ifdef XNUDRM_VIRGL
 out:
