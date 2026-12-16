@@ -23,6 +23,7 @@
 #   GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
 #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
 #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
+#   MLB  MODEL_NUMBER  REGION_INFO (the board serial, order number and region of / in the device tree; unset: none)
 set -euo pipefail
 WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
 ARGS=("$@")
@@ -280,6 +281,9 @@ case $(lsblk -dno ROTA "$DISK_DEV" 2>/dev/null | tr -d ' ' || true) in
   1) DISK_MEDIUM=${DISK_MEDIUM:-Rotational};;
 esac
 NAMES=("serial=$SERIAL" "ecid=$ECID")
+[ -n "${MLB:-}" ] && NAMES+=("mlb=$MLB")
+[ -n "${MODEL_NUMBER:-}" ] && NAMES+=("model_number=$MODEL_NUMBER")
+[ -n "${REGION_INFO:-}" ] && NAMES+=("region_info=$REGION_INFO")
 [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
 [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
 [ -n "${DRAM_TYPE:-}" ] && NAMES+=("dram_type=\"$DRAM_TYPE\"")
