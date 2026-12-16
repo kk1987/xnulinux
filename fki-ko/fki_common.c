@@ -1043,16 +1043,34 @@ static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
 
 static void fki_pm_park_body(void *p)
 {
+	int cpu = raw_smp_processor_id();
+
 	(void)p;
 	local_irq_enable();
 	preempt_enable();
 	atomic_inc(&fki_pm_parked);
+	/*
+	 * fki_arch_linux_runs() keeps the task here with migrate_disable(), and taking a CPU down waits until no task
+	 * is pinned to it (balance_hotplug_wait()): a deep suspend (PSCI SYSTEM_SUSPEND), which takes every secondary
+	 * CPU down, would hang on the parked CPUs. Drop the pin for the sleep. A sleeping task is left alone when its
+	 * CPU goes down, and the task wakes only after PM_POST_SUSPEND, with the CPUs back up, so it wakes on this CPU.
+	 */
+	migrate_enable();
 	/*
 	 * TASK_IDLE: no signal ends the wait (the loading task cannot take one inside a foreign kernel's call, so an
 	 * interruptible wait would spin on a pending one) and the hung-task check leaves it alone. TASK_FREEZABLE: the
 	 * freezer counts the task frozen while it sleeps here, so freeze_processes() does not wait for it.
 	 */
 	wait_event_state(fki_pm_resume_wq, !atomic_read(&fki_pm_quiesce), (TASK_IDLE | TASK_FREEZABLE));
+	/*
+	 * The foreign kernel's per-CPU state is this CPU's. Had the task woken while the CPU was down, the scheduler
+	 * would have moved it and widened its affinity: put it back before going on.
+	 */
+	if (raw_smp_processor_id() != cpu || !cpumask_equal(current->cpus_ptr, cpumask_of(cpu)))
+		WARN_ONCE(set_cpus_allowed_ptr(current, cpumask_of(cpu)), "fki: cannot return to CPU %d after suspend\n",
+			  cpu);
+	migrate_disable();
+	WARN_ON_ONCE(raw_smp_processor_id() != cpu);
 	atomic_dec(&fki_pm_parked);
 	preempt_disable();
 	local_irq_disable();
