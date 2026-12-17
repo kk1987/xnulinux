@@ -1,0 +1,28 @@
+From: xnulinux
+Subject: [PATCH] linux64: take ASTs on the way to user space only when one is pending
+
+Hosted, every return to user space called ast_taken_user, which turns interrupts on and off again and goes through
+every kind of AST before it finds there is none. locore's check_user_asts calls it only when the CPU has an AST
+pending, and again until none is (an AST handler may set another). linux64_thread_bootstrap_return does the same now.
+---
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e2724db..2536bb4 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3877,8 +3877,15 @@ linux64_thread_bootstrap_return(void)
+ 
+ 	static int reported;
+ 
++	/*
++	 * As locore's check_user_asts: ast_taken_user only when this CPU has an AST pending, and again while one is (an
++	 * AST handler may set another; ast_taken_user can come back with interrupts on).
++	 */
+ 	(void)ml_set_interrupts_enabled(FALSE);
+-	ast_taken_user();
++	while (__improbable(getCpuDatap()->cpu_pending_ast != AST_NONE)) {
++		ast_taken_user();
++		(void)ml_set_interrupts_enabled(FALSE);
++	}
+ 	if (linux64_svc_thread == thread && linux64_tracing()) {	/* what the system call returned (C set: x0 is errno) */
+ 		linux64_svc_thread = NULL;
+ 		extern int proc_selfpid(void);

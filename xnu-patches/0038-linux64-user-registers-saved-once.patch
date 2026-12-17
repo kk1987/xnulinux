@@ -1,0 +1,173 @@
+From: xnulinux
+Subject: [PATCH] linux64: store the user's registers once on an exception from EL0
+
+Hosted, linux64_el0_vectors stored the user's GPRs and NEON registers in a 816-byte frame on the kernel stack;
+linux64_el0_exception then copied the 528 bytes of NEON state to the thread's uNeon and linux64_el0_dispatch the GPRs
+to its saved state, one at a time. The entry stores them in the thread's context (contextData, which upcb and uNeon
+point into) now, as locore does, and keeps only x0..x3 (while it saves), sp, pc, cpsr, esr and far in an 80-byte
+frame. The UTCB path (linux64_el0) still hands linux64_el0_dispatch its registers to copy.
+---
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+index 5ff159b..c259c7e 100644
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -449,11 +449,12 @@ LEXT(machine_set_current_thread)
+  * user sp. What the kernels need back on the next exception from EL0 (XNU's thread pointer, which TPIDRRO_EL0 holds in
+  * the kernel and the user's TSD at EL0; Linux's vectors, its `current` in SP_EL0, its shadow call stack in x18 and
+  * SCTLR_EL1) goes in a block at the top of the thread's kernel stack, where SP_EL1 points at that exception: per thread,
+- * so per CPU. The exception builds a register frame below it, puts all that back and calls
+- * linux64_el0_exception(frame) (sleh.c), which hands it to sleh_synchronous and returns to user space again.
++ * so per CPU. The exception stores the user's registers in the thread's own context (contextData: GPRs in ss, NEON in
++ * ns), the rest in a small frame below the block, puts all that back and calls linux64_el0_exception(frame) (sleh.c),
++ * which hands it to sleh_synchronous and returns to user space again.
+  */
+ #define LINUX64_EL0_BLOCK	64		// thread, SP_EL0, VBAR_EL1, x18, SCTLR_EL1
+-#define LINUX64_EL0_FRAME	(36 * 8 + 528)	// struct linux64_el0_frame (sleh.c)
++#define LINUX64_EL0_FRAME	80		// struct linux64_el0_frame (sleh.c): x0..x3 while saving, sp, pc, cpsr, esr, far
+ 
+ 	.text
+ 	.align 2
+@@ -622,34 +623,41 @@ Llinux64_el0_entry:
+ 	mov		x1, #0
+ Llinux64_el0_common:
+ 	stp		x2, x3, [sp, #16]
+-	stp		x4, x5, [sp, #32]
+-	stp		x6, x7, [sp, #48]
+-	stp		x8, x9, [sp, #64]
+-	stp		x10, x11, [sp, #80]
+-	stp		x12, x13, [sp, #96]
+-	stp		x14, x15, [sp, #112]
+-	stp		x16, x17, [sp, #128]
+-	stp		x18, x19, [sp, #144]
+-	stp		x20, x21, [sp, #160]
+-	stp		x22, x23, [sp, #176]
+-	stp		x24, x25, [sp, #192]
+-	stp		x26, x27, [sp, #208]
+-	stp		x28, x29, [sp, #224]
+-	str		x30, [sp, #240]
++	ldr		x2, [sp, #LINUX64_EL0_FRAME]		// the thread (linux64_el0_run's block)
++	ldr		x2, [x2, TH_CONTEXT_DATA]			// its user context: the registers go straight to where XNU keeps them
++	add		x3, x2, SS64_X0
++	stp		x4, x5, [x3, #32]
++	stp		x6, x7, [x3, #48]
++	stp		x8, x9, [x3, #64]
++	stp		x10, x11, [x3, #80]
++	stp		x12, x13, [x3, #96]
++	stp		x14, x15, [x3, #112]
++	stp		x16, x17, [x3, #128]
++	stp		x18, x19, [x3, #144]
++	stp		x20, x21, [x3, #160]
++	stp		x22, x23, [x3, #176]
++	stp		x24, x25, [x3, #192]
++	stp		x26, x27, [x3, #208]
++	stp		x28, x29, [x3, #224]
++	str		x30, [x3, #240]
++	ldp		x4, x5, [sp, #0]
++	stp		x4, x5, [x3, #0]
++	ldp		x4, x5, [sp, #16]
++	stp		x4, x5, [x3, #16]
+ 	mrs		x0, SP_EL0
+-	str		x0, [sp, #248]
++	str		x0, [sp, #32]
+ 	mrs		x0, ELR_EL1
+-	str		x0, [sp, #256]
++	str		x0, [sp, #40]
+ 	mrs		x0, SPSR_EL1
+-	str		x0, [sp, #264]
++	str		x0, [sp, #48]
+ 	mrs		x0, ESR_EL1
+ 	cbz		x1, 1f
+ 	mov		x0, #-1
+ 1:
+-	str		x0, [sp, #272]
++	str		x0, [sp, #56]
+ 	mrs		x0, FAR_EL1
+-	str		x0, [sp, #280]
+-	add		x9, sp, #288						// the user's NEON/FP registers (linux64_el0_exception keeps them in uNeon)
++	str		x0, [sp, #64]
++	add		x9, x2, NS64_Q0						// the user's NEON/FP registers, in the thread's uNeon
+ 	stp		q0, q1, [x9, #0]
+ 	stp		q2, q3, [x9, #32]
+ 	stp		q4, q5, [x9, #64]
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index 129d066..7239911 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -170,6 +170,7 @@ main(int     argc,
+ #endif /* HAS_ARM_FEAT_SME */
+ 	DECLARE("TH_CTH_SELF", offsetof(struct thread, machine.cthread_self));
+ 	DECLARE("TH_LINUX64_USER_TPIDR", offsetof(struct thread, machine.linux64_user_tpidr));
++	DECLARE("TH_CONTEXT_DATA", offsetof(struct thread, machine.contextData));
+ 	DECLARE("ACT_PREEMPT_CNT", offsetof(struct thread, machine.preemption_count));
+ #if SCHED_HYGIENE_DEBUG
+ 	DECLARE("SCHED_HYGIENE_MARKER", SCHED_HYGIENE_MARKER);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 2536bb4..0c9df9b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3916,21 +3916,27 @@ linux64_thread_bootstrap_return(void)
+ }
+ 
+ /* LINUX64: the registers linux64_el0_vectors saved for an exception taken at EL0 (cswitch.s) */
++/* what cswitch.s's linux64_el0_vectors leaves below the block; the GPRs and NEON registers are in contextData already */
+ struct linux64_el0_frame {
+-	uint64_t x[31];
++	uint64_t scratch[4];			/* x0..x3 while the entry saves the rest */
+ 	uint64_t sp, pc, cpsr, esr, far;
+-	uint64_t neon[64];			/* q0..q31 */
+-	uint32_t fpsr, fpcr;
+ 	uint64_t pad;
+ };
+-_Static_assert(__builtin_offsetof(struct linux64_el0_frame, neon) == 288, "linux64_el0_frame layout");
+-_Static_assert(sizeof(struct linux64_el0_frame) == 36 * 8 + 528, "linux64_el0_frame size");
++_Static_assert(__builtin_offsetof(struct linux64_el0_frame, sp) == 32, "linux64_el0_frame layout");
++_Static_assert(sizeof(struct linux64_el0_frame) == 80, "linux64_el0_frame size");
++_Static_assert(__builtin_offsetof(arm_saved_state64_t, fp) == __builtin_offsetof(arm_saved_state64_t, x[29]) &&
++    __builtin_offsetof(arm_saved_state64_t, lr) == __builtin_offsetof(arm_saved_state64_t, x[30]), "x0..x30 in a row");
+ 
+ static void __attribute__((noreturn))
+-linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cpsr_raw, uint64_t esr, uint64_t far)
++linux64_el0_dispatch(const uint64_t *x, uint64_t sp, uint64_t pc, uint64_t cpsr_raw, uint64_t esr, uint64_t far)
+ {
+ 	thread_t thread = current_thread();
+ 	arm_saved_state_t *ss = thread->machine.upcb;
++	/* x0..x30: NULL when linux64_el0_vectors stored them in ss already */
++	bool const in_ss = x == NULL;
++	if (in_ss) {
++		x = (const uint64_t *)((uintptr_t)saved_state64(ss) + __builtin_offsetof(arm_saved_state64_t, x));
++	}
+ 
+ #if PRECISE_USER_KERNEL_TIME
+ 	recount_leave_user();		/* interrupts are still off here, as on locore's exception entry */
+@@ -3965,12 +3971,14 @@ linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cp
+ 	{
+ 		arm_saved_state64_t *s64 = saved_state64(ss);
+ 		uint32_t cpsr = (uint32_t)cpsr_raw & ~(uint32_t)0x3c0;
+-		for (unsigned i = 0; i < 29; i++) {
+-			if (i != 16 && i != 17) {
+-				s64->x[i] = x[i];
++		if (!in_ss) {
++			for (unsigned i = 0; i < 29; i++) {
++				if (i != 16 && i != 17) {
++					s64->x[i] = x[i];
++				}
+ 			}
++			s64->fp = x[29];
+ 		}
+-		s64->fp = x[29];
+ 		s64->sp = sp;
+ #if HAS_APPLE_PAC
+ 		uint64_t intr = ml_pac_safe_interrupts_disable();
+@@ -4081,11 +4089,7 @@ void linux64_el0_exception(struct linux64_el0_frame *f) __attribute__((noreturn)
+ void
+ linux64_el0_exception(struct linux64_el0_frame *f)
+ {
+-	arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
+-	memcpy(&ns->ns_64.v.q[0], f->neon, sizeof(f->neon));
+-	ns->ns_64.fpsr = f->fpsr;
+-	ns->ns_64.fpcr = f->fpcr;
+-	linux64_el0_dispatch(f->x, f->sp, f->pc, f->cpsr, f->esr, f->far);
++	linux64_el0_dispatch(NULL, f->sp, f->pc, f->cpsr, f->esr, f->far);
+ }
+ 
+ void linux64_el0_utcb_entry(arm_saved_state_t *ss, unsigned long disable_jop) __attribute__((noreturn));
