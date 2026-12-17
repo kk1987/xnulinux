@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// XnuAudio: the hosted macOS's speakers and microphone, an AudioServerPlugIn bridged to the Linux host's PipeWire.
+// XnuAudioUDP: the hosted macOS's speakers and microphone, an AudioServerPlugIn bridged to the Linux host's PipeWire
+// over UDP. It is installed next to XnuAudio.driver (tools/hosted/xnu-sound, the shared-memory one) to compare the
+// two: its devices are the ones named "(UDP)", and choosing a device in macOS switches between them.
 //
 // Two virtual CoreAudio devices (both stereo, 48 kHz float32, independent volume and mute controls):
-// 1. "xnulinux Speakers" (output): coreaudiod mixes playback into an SPSC slot queue; a sender thread paces frames by
+// 1. "xnulinux Speakers (UDP)" (output): coreaudiod mixes playback into an SPSC slot queue; a sender thread paces frames by
 //    the device clock (mach_absolute_time) in XAU1 UDP datagrams to xnu-audio-sink (192.168.77.1:47130).
-// 2. "xnulinux Microphone" (input): on-demand capture. When a macOS app starts input IO, a receiver thread sends XAC1
+// 2. "xnulinux Microphone (UDP)" (input): on-demand capture. When a macOS app starts input IO, a receiver thread sends XAC1
 //    start/keepalive datagrams to 192.168.77.1:47130 so the host activates its PipeWire capture stream only while
 //    recording, and receives XAM1 s16le capture datagrams into a bounded-latency SPSC ring read by ReadInput.
 //
@@ -750,7 +752,7 @@ static OSStatus get_data(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t 
 		    (obj == OBJ_MIC_STREAM || obj == OBJ_MIC_VOLUME || obj == OBJ_MIC_MUTE) ? OBJ_MIC_DEVICE : OBJ_DEVICE);
 		return 0;
 	case kAudioObjectPropertyName:
-		*(CFStringRef *)out = (obj == OBJ_MIC_DEVICE) ? CFSTR("xnulinux Microphone") : CFSTR("xnulinux Speakers");
+		*(CFStringRef *)out = (obj == OBJ_MIC_DEVICE) ? CFSTR("xnulinux Microphone (UDP)") : CFSTR("xnulinux Speakers (UDP)");
 		return 0;
 	case kAudioObjectPropertyManufacturer: STR("xnulinux"); return 0;
 	case kAudioPlugInPropertyResourceBundle: STR(""); return 0;

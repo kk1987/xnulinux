@@ -1,31 +1,38 @@
-# xnu-audio: the hosted macOS's sound on the Linux host
+# xnu-audio: the hosted macOS's sound over UDP, for comparison
 
-The hosted system gets two CoreAudio devices (both stereo, 48 kHz float32, with independent volume and mute controls),
-bridged to the Linux host's PipeWire over a single UDP socket:
+The first version of the hosted system's sound, kept to compare with the one in `tools/hosted/xnu-sound`
+([docs/sound.md](../../../docs/sound.md)), which goes through shared memory instead. The two are installed side by side:
 
-- **"xnulinux Speakers"** (default output): playback sent from macOS to the host's default PipeWire sink.
-- **"xnulinux Microphone"** (default input): on-demand capture from the host's default PipeWire source; the host's
-  PipeWire capture stream starts `PW_STREAM_FLAG_INACTIVE` and only activates while a macOS app is actively recording.
+- **"xnulinux Speakers (UDP)"** and **"xnulinux Microphone (UDP)"** come from this plug-in, `XnuAudioUDP.driver`, and
+  play and record through `xnu-audio-sink` over UDP;
+- **"xnulinux Speakers"** and **"xnulinux Microphone"** come from `XnuAudio.driver` and `xnu-sound-sink`.
+
+Choosing a device in macOS (System Settings > Sound, or the menu bar) switches between them while things play. Both
+sinks run at once; each one's PipeWire streams are inactive while its devices are not in use, and both follow the
+host's default sink and source for volume and mute.
 
 ```
-Playback:  apps → coreaudiod → XnuAudio.driver → XAU1 UDP → 192.168.77.1:47130 → xnu-audio-sink → PipeWire sink
-Capture:   PipeWire source → xnu-audio-sink → XAM1 UDP (on XAC1 start/keepalive) → XnuAudio.driver → coreaudiod → apps
-Telemetry: xnu-audio-sink (pw_stream_get_time_n) → XAL1 UDP → XnuAudio.driver (dynamic kAudioDevicePropertyLatency)
-Controls:  PipeWire default sink/source (Route/Props) ↔ XAV1 UDP ↔ XnuAudio.driver (volume, speaker mute, mic mute)
+Playback:  apps → coreaudiod → XnuAudioUDP.driver → XAU1 UDP → 192.168.77.1:47130 → xnu-audio-sink → PipeWire sink
+Capture:   PipeWire source → xnu-audio-sink → XAM1 UDP (on XAC1 start/keepalive) → XnuAudioUDP.driver → coreaudiod → apps
+Telemetry: xnu-audio-sink (pw_stream_get_time_n) → XAL1 UDP → XnuAudioUDP.driver (dynamic kAudioDevicePropertyLatency)
+Controls:  PipeWire default sink/source (Route/Props) ↔ XAV1 UDP ↔ XnuAudioUDP.driver (volume, speaker mute, mic mute)
 ```
 
 | File | What it is |
 |---|---|
 | `XnuAudio.c`, `Info.plist` | the AudioServerPlugIn, arm64e (coreaudiod's driver service loads no other slice) |
-| `xnu-btaudio-stub.c`, `org.xnulinux.btaudio-stub.plist` | holds `com.apple.BTAudioHALPlugin.xpc` (below) |
-| `build-darwin.sh` | builds both into `dist/` (on macOS) |
+| `build-darwin.sh` | builds `dist/XnuAudioUDP.driver` (on macOS) |
 | `xnu-audio-sink.c`, `xnu-audio-sink.service` | the host side: PipeWire playback + on-demand capture + latency telemetry, as a systemd user unit |
 
 ## Install
 
-On the Mac, before `scripts/mk-macvm-disk.sh`: `tools/hosted/xnu-audio/build-darwin.sh`. The disk script then installs
-`dist/` (`AUDIO=` names another directory) and leaves coreaudiod and audiomxd enabled; without `dist/` they stay
-disabled and the hosted system has no sound device.
+In the hosted system, next to `XnuAudio.driver` (which `scripts/mk-macvm-disk.sh` installs, with `xnu-btaudio-stub`):
+
+```sh
+tools/hosted/xnu-audio/build-darwin.sh
+sudo cp -R tools/hosted/xnu-audio/dist/XnuAudioUDP.driver /Library/Audio/Plug-Ins/HAL/
+sudo launchctl kickstart -k system/com.apple.audio.coreaudiod
+```
 
 On the Linux host, as the user whose desktop session plays it:
 
@@ -75,13 +82,6 @@ a line for each second with a stall, a lost datagram, an underrun or a drop (`jo
   prevents `coreaudiod`'s persisted `DeviceSettings.plist` from overwriting host speaker volume on boot/restart. Each
   direction counts as synced only while the sink reports it: after 15 s without (the sink stopped, is an older build,
   or the host has no default sink or source) the plug-in attenuates locally again, from the last synced level.
-
-## coreaudiod and Bluetooth
-
-`mk-macvm-disk.sh` disables bluetoothd (there is no Bluetooth controller). coreaudiod's own BTAudioHALPlugin then
-retries its connection to bluetoothd's `com.apple.BTAudioHALPlugin.xpc` in a tight loop, at about a quarter of a CPU.
-`xnu-btaudio-stub` takes that name and accepts connections without answering, which is all the plug-in needs to stop
-retrying (coreaudiod idles at 0.2 % with it).
 
 ## Measuring it
 
