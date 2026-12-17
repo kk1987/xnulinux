@@ -322,7 +322,8 @@ bool XnuSMC::start(IOService *provider)
     if (fPower.temp_deci_c != kSensorNone)
       addKey("TB1T", kFlt, 4, kAttrRead, Source::BatteryTemp);
   }
-  if (fPower.adapter_mv)
+  // the keys are fixed here, and an adapter can be plugged in later: a host with a battery has the key, 0 V off AC
+  if ((fPower.flags & kPowerPresent) || fPower.adapter_mv)
     addKey("VD0R", kFlt, 4, kAttrReadFunc, Source::AdapterVolts);
 
   registerService();
