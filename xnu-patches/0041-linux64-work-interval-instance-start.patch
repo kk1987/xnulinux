@@ -1,0 +1,50 @@
+From: xnulinux
+Subject: [PATCH] linux64: accept macOS 27's work interval instance start
+
+macOS 27's libsystem_kernel has work interval instances: work_interval_instance_start() issues work_interval_ctl
+operation 6 with a 96-byte record. The published XNU source has no such operation and answers ENOTSUP. AppKit's
+concurrent scrolling thread (NSScrollingConcurrentVBLMonitor) starts an instance on every frame of a trackpad scroll
+and aborts on the failure ('assertion failure: "!rv"'), so an app linked against an SDK before 26, which scrolls
+without the update cycle and so through that thread, crashes on its first two-finger scroll (MacDown 3000, built
+with the 15.5 SDK). The instance only feeds the performance controller, which this kernel lacks: accept it and do
+nothing. libsystem never sends _update() or _finish() of an instance whose id is zero, and the id stays zero.
+---
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 662bb00..345996d 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -54,6 +54,10 @@ native_wi_note(const char *what, int error, int kret, uint32_t flags)
+ 	    native_wi_count, proc_selfpid(), name, what, error, kret, flags, (int)task_is_app(current_task()));
+ }
+ 
++/* the operation of macOS 27's work_interval_instance_start() and the size of its record: not in this source */
++#define WORK_INTERVAL_OPERATION_INSTANCE_START  0x00000006
++#define WORK_INTERVAL_INSTANCE_RECORD_SIZE      96
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -283,6 +287,23 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		break;
+ 
++	case WORK_INTERVAL_OPERATION_INSTANCE_START:
++		/*
++		 * macOS 27's libsystem_kernel has work interval instances (work_interval_instance_start(), _update(),
++		 * _finish()), which this source does not. _start() issues this operation with the instance's record,
++		 * and AppKit's scrolling thread aborts when it fails (in an app linked against an SDK before 26, which
++		 * scrolls without the update cycle). What the kernel learns from an instance goes to the performance
++		 * controller, which this kernel does not have, so take the instance and do nothing with it. Its id
++		 * stays zero, and libsystem skips the system call of _update() and _finish() for an instance whose id
++		 * is zero, so their operations (7 and 8) never arrive.
++		 */
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 ||
++		    uap->len < WORK_INTERVAL_INSTANCE_RECORD_SIZE) {
++			return EINVAL;
++		}
++
++		break;
++
+ 	default:
+ 		return ENOTSUP;
+ 	}
