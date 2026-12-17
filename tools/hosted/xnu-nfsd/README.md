@@ -67,9 +67,9 @@ item whose bookmark names `/private/var/xnu-host-shares/<name>` itself takes the
 
 NFSv3 has no creation time: the macOS client reports none, and Finder shows every shared file as created on
 1 January 2001 (zero in Core Foundation's reference date); a kernel with `xnu-patches/0040` shows the modification
-time instead. The kernel's NFS server serves the creation time over
-NFSv4 (`FATTR4_TIME_CREATE` from `statx` birth times, on filesystems that keep them, such as btrfs and ext4). macOS
-mounts NFSv4.0 only. What it takes, and what it costs compared with xnu-nfsd:
+time instead. The kernel's NFS server serves the creation time over NFSv4 (`FATTR4_TIME_CREATE` from `statx` birth
+times, on filesystems that keep them, such as btrfs and ext4). macOS mounts NFSv4.0 only. What it takes, and what it
+costs compared with xnu-nfsd:
 
 - `vers4.0=y` in `/etc/nfs.conf` (`[nfsd]`): nfsd turns 4.0 off by default. A guest mount refused for the minor
   version has been seen to stop the hosted kernel on a NULL dereference in the NFS client's error path.
