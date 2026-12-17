@@ -1,0 +1,37 @@
+The kernel is built for the BCM2837 board, which does not define __ARM_V8_CRYPTO_EXTENSIONS__, so the commpage
+never set kHasARMv8Crypto and hw.optional.arm.FEAT_AES, FEAT_PMULL, FEAT_SHA1 and FEAT_SHA256 read 0 on host cores
+that have them. Highway (Geekbench 7) then warns "CPU supports ..., software requires ..." and runs its fallback.
+Read the four features from ID_AA64ISAR0_EL1 instead.
+
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -455,6 +455,28 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else /* !__ARM_V8_CRYPTO_EXTENSIONS__ */
++	/*
++	 * The hosted kernel is built for the BCM2837 board, whose Cortex-A53 has no crypto extensions, but it runs on the
++	 * host's cores, which may have them (Cortex-X925 and A725 do). Without this, hw.optional.arm.FEAT_AES and the
++	 * commpage's kHasARMv8Crypto stay 0, and code that picks its instructions by them (Highway in Geekbench 7) runs
++	 * its fallback.
++	 */
++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
++		gARM_FEAT_AES = 1;
++	}
++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
++		gARM_FEAT_PMULL = 1;
++	}
++	if ((isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
++		gARM_FEAT_SHA1 = 1;
++	}
++	if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
++		gARM_FEAT_SHA256 = 1;
++	}
++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++		bits |= kHasARMv8Crypto;
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;
