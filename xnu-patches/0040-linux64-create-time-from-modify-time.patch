@@ -1,0 +1,42 @@
+From: xnulinux
+Subject: [PATCH] linux64: a creation time from the modification time
+
+NFSv3 attributes have no creation time, so the macOS NFS client leaves va_create_time unsupported and getattrlist()
+packs zero for ATTR_CMN_CRTIME. Finder shows that as Created 1 January 2001 (the Core Foundation epoch) for every file
+of a host directory shared over NFSv3 (tools/hosted/xnu-nfsd), and stat(1) shows a 1970 birth time. vnode_getattr
+already fills in a missing change time from the modification time; do the same for a missing creation time, and ask
+the filesystem for the modification time whenever the creation time is wanted. A filesystem that has creation times
+(APFS, NFSv4 from a server that keeps them) is unaffected.
+---
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index b4a5832..07e17bb 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -2890,6 +2890,11 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 		VATTR_SET_ACTIVE(vap, va_total_alloc);
+ 	}
+ 
++	/* a creation time we might have to synthesise comes from the modification time */
++	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
++		VATTR_SET_ACTIVE(vap, va_modify_time);
++	}
++
+ 	vap->va_vaflags &= ~VA_USEFSID;
+ 
+ 	is_appendonly = vnode_isappendonly(vp);
+@@ -3048,6 +3053,15 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 		VATTR_RETURN(vap, va_change_time, vap->va_modify_time);
+ 	}
+ 
++	/*
++	 * Nor a creation time: NFSv3 has none (its attributes carry only access, modify and change times), and
++	 * getattrlist() would hand out zero, which Finder shows as 1 January 2001. Use the modification time, the
++	 * nearest such a filesystem has.
++	 */
++	if (!VATTR_IS_SUPPORTED(vap, va_create_time) && VATTR_IS_SUPPORTED(vap, va_modify_time)) {
++		VATTR_RETURN(vap, va_create_time, vap->va_modify_time);
++	}
++
+ 	/*
+ 	 * This is really only supported for the creation VNOPs, but since the field is there
+ 	 * we should populate it correctly.
