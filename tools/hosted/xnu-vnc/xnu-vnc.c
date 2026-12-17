@@ -218,7 +218,7 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-	const char *listen_addr = "127.0.0.1", *passwd_file = NULL, *input_path = "/var/tmp/xnu-input";
+	const char *listen_addr = "127.0.0.1", *passwd_file = NULL, *input_path = NULL;
 	int port = 5900, fps = 60;
 	static const struct option opts[] = {
 		{ "listen", required_argument, 0, 'l' }, { "port", required_argument, 0, 'p' },
@@ -261,9 +261,17 @@ int main(int argc, char **argv)
 	}
 	fb_w = (int)info.width;
 	fb_h = (int)info.height;
-	input_fd = open(input_path, O_WRONLY | O_APPEND | O_CLOEXEC);
-	if (input_fd < 0)
-		fprintf(stderr, "xnu-vnc: %s: %s (view only)\n", input_path, strerror(errno));
+	if (input_path) {
+		input_fd = open(input_path, O_WRONLY | O_APPEND | O_CLOEXEC);
+		if (input_fd < 0)
+			fprintf(stderr, "xnu-vnc: %s: %s (view only)\n", input_path, strerror(errno));
+	} else {
+		input_fd = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
+		if (input_fd < 0)
+			input_fd = open("/var/tmp/xnu-input", O_WRONLY | O_APPEND | O_CLOEXEC);
+		if (input_fd < 0)
+			fprintf(stderr, "xnu-vnc: /dev/xnu-input and /var/tmp/xnu-input: %s (view only)\n", strerror(errno));
+	}
 
 	char *passwords[2] = { NULL, NULL };
 	if (passwd_file) {

@@ -19,6 +19,7 @@
 #include <linux/irqflags.h>
 #include <linux/kthread.h>
 #include <linux/math64.h>
+#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
@@ -550,6 +551,90 @@ void fki_file_close(void *file)
 }
 EXPORT_SYMBOL(fki_file_close);
 
+/* ---- in-memory input device (/dev/xnu-input) ---- */
+#define FKI_INPUT_RING (1U << 16)	/* 64 KiB = 8192 8-byte evdev records */
+static u8 fki_input_buf[FKI_INPUT_RING];
+static u32 fki_input_head, fki_input_tail;
+static DEFINE_RAW_SPINLOCK(fki_input_lock);
+
+static ssize_t fki_input_dev_write(struct file *f, const char __user *buf, size_t len, loff_t *off)
+{
+	unsigned long flags;
+	u8 tmp[512];
+	size_t done = 0;
+	bool was_empty = false;
+
+	len &= ~7UL;	/* whole 8-byte evdev records only */
+	if (!len)
+		return 0;
+	while (done < len) {
+		size_t chunk = min_t(size_t, len - done, sizeof(tmp)) & ~7UL;
+		u32 used, room, take, o, first;
+
+		if (copy_from_user(tmp, buf + done, chunk))
+			return done ? (ssize_t)done : -EFAULT;
+		raw_spin_lock_irqsave(&fki_input_lock, flags);
+		used = fki_input_head - fki_input_tail;
+		if (used == 0)
+			was_empty = true;
+		room = FKI_INPUT_RING - used;
+		if (chunk > room) {
+			/* drop oldest whole records so input never blocks a viewer */
+			u32 drop = (u32)(chunk - room);
+			fki_input_tail += (drop + 7u) & ~7u;
+		}
+		take = (u32)chunk;
+		o = fki_input_head & (FKI_INPUT_RING - 1);
+		first = min(take, FKI_INPUT_RING - o);
+		memcpy(fki_input_buf + o, tmp, first);
+		if (take > first)
+			memcpy(fki_input_buf, tmp + first, take - first);
+		fki_input_head += take;
+		raw_spin_unlock_irqrestore(&fki_input_lock, flags);
+		done += chunk;
+	}
+	if (was_empty)
+		fki_event_raise(FKI_EVENT_INPUT);
+	return (ssize_t)done;
+}
+
+static const struct file_operations fki_input_fops = {
+	.owner = THIS_MODULE,
+	.write = fki_input_dev_write,
+	.llseek = noop_llseek,
+};
+
+static struct miscdevice fki_input_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "xnu-input",
+	.fops = &fki_input_fops,
+	.mode = 0600,
+};
+
+long fki_input_read(void *buf, unsigned long len)
+{
+	unsigned long flags;
+	u32 avail, take, o, first;
+
+	len &= ~7UL;
+	if (!buf || !len)
+		return 0;
+	raw_spin_lock_irqsave(&fki_input_lock, flags);
+	avail = fki_input_head - fki_input_tail;
+	take = min_t(u32, avail, (u32)len) & ~7u;
+	if (take) {
+		o = fki_input_tail & (FKI_INPUT_RING - 1);
+		first = min(take, FKI_INPUT_RING - o);
+		memcpy(buf, fki_input_buf + o, first);
+		if (take > first)
+			memcpy((u8 *)buf + first, fki_input_buf, take - first);
+		fki_input_tail += take;
+	}
+	raw_spin_unlock_irqrestore(&fki_input_lock, flags);
+	return (long)take;
+}
+EXPORT_SYMBOL(fki_input_read);
+
 /* ---- module init / exit ---- */
 
 static int __init fki_init(void)
@@ -582,6 +667,11 @@ static int __init fki_init(void)
 	err = fki_fb_init();
 	if (err)
 		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
+	err = misc_register(&fki_input_dev);
+	if (err) {
+		fki_input_dev.this_device = NULL;
+		pr_warn("fki: no /dev/xnu-input (%d)\n", err);
+	}
 	dev = alloc_etherdev(0);
 	if (!dev)
 		return 0;	/* no link; the rest of fki still works */
@@ -602,6 +692,10 @@ static int __init fki_init(void)
 
 static void __exit fki_exit(void)
 {
+	if (fki_input_dev.this_device) {
+		misc_deregister(&fki_input_dev);
+		fki_input_dev.this_device = NULL;
+	}
 	fki_fb_exit();
 	fki_hostcall_exit();
 	fki_shm_exit();

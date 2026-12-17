@@ -670,7 +670,7 @@ static void host_events_post(unsigned slot)
 
 	if (linux_cpu_of_slot[slot] != 0)
 		return;
-	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	ev = fki_events() & (xnu_chans | FKI_EVENT_NET | FKI_EVENT_INPUT);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
 	if (!ev || !xnu_host_events)
 		return;
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
@@ -1048,16 +1048,29 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (q) q->result = fki_shm_publish(q->pa, (unsigned long)q->len);
 		return 0;
 	}
-	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
+	if (call == LINUX64_CALL_FB_NOTIFY) {
+		fki_fb_notify();
+		return 0;
+	}
+	if (call == LINUX64_CALL_FB_CURSOR) {
+		const struct linux64_cursor_req *q = (const struct linux64_cursor_req *)a1;
+		if (q)
+			fki_fb_set_cursor(q->width, q->height, q->hot_x, q->hot_y, (int)q->visible, q->has_pixels ? q->pixels : 0);
+		return 0;
+	}
+	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: /dev/xnu-input ring first, then fallback to input_in file */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
-		if (!in_file)		/* no input_in (or it did not open): no event will come, and XnuInput stops asking */
-			q->result = -19;
-		else if (q->len >= 8) {
-			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
-			if (n > 0) { n &= ~7L; in_off += n; }
-			q->result = n;
+		if (q->len >= 8) {
+			long n = fki_input_read(q->buf, (unsigned long)(q->len & ~7ULL));
+			if (n > 0) {
+				q->result = n;
+			} else if (in_file) {
+				n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
+				if (n > 0) { n &= ~7L; in_off += n; }
+				q->result = n;
+			}
 		}
 		return 0;
 	}

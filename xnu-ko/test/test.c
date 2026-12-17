@@ -272,6 +272,10 @@ void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_
 void fki_fb_export(unsigned long pa, unsigned long size, unsigned int w, unsigned int h, unsigned int s)
 { (void)pa; (void)size; (void)w; (void)h; (void)s; }
 void fki_fb_unexport(void) {}
+void fki_fb_notify(void) {}
+void fki_fb_set_cursor(unsigned int w, unsigned int h, int hx, int hy, int v, const void *b)
+{ (void)w; (void)h; (void)hx; (void)hy; (void)v; (void)b; }
+long fki_input_read(void *buf, unsigned long len) { (void)buf; (void)len; return 0; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
 int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
 void fki_kmem_free(struct fki_region *r) {}
@@ -1172,7 +1176,7 @@ static int no_input(void)
 	long n = input_read(buf, sizeof(buf));
 	int bad = 0;
 
-	CK(n == -19, "without input_in: %ld, not -ENODEV", n);
+	CK(n == 0, "without input_in: %ld, not 0", n);
 	return bad;
 }
 static int c_input_none(void) { small(); return insmod(0, no_input); }
@@ -1906,7 +1910,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
-	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
+	{ "no input_in: 0, events may still come through fki's /dev/xnu-input", c_input_none },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },

@@ -16,12 +16,10 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
   */
  #include <sys/param.h>
  #include <sys/systm.h>
-@@ -149,6 +150,23 @@
- 	}
- 	linux64_call(LINUX64_CALL_HOSTCALL, &q);
+@@ -151,6 +152,23 @@ linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  	return q.result;
-+}
-+
+ }
+ 
 +/*
 + * Shared memory (linux64/linux64_abi.h): len bytes at physical address pa, wired and in one run, for processes of the
 + * host's to map until the system stops. Once, and the memory is never freed. 0 or a negative errno of the host's.
@@ -37,6 +35,8 @@ diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
 +	}
 +	linux64_call(LINUX64_CALL_SHM, &q);
 +	return (long)q.result;
- }
- 
- /*
++}
++
+ /* Notify the host that XnuDisplay has finished writing a frame to the boot framebuffer. */
+ void linux64_fb_notify(void);
+ void
