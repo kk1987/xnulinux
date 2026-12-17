@@ -68,7 +68,7 @@ enum linux64_call {
 	LINUX64_CALL_DISK_POLL      = 832,	/* a1 = struct linux64_disk_poll_req: drain async disk completions */
 	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
 	LINUX64_CALL_POWER_READ     = 834,	/* a1 = struct linux64_power_info: host battery / AC / USB-C PD telemetry */
-	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents */
+	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents, fans */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
@@ -316,6 +316,7 @@ struct linux64_power_info {
 #define LINUX64_SENSOR_TEMP     1	/* value in millidegrees Celsius */
 #define LINUX64_SENSOR_VOLTAGE  2	/* value in millivolts */
 #define LINUX64_SENSOR_CURRENT  3	/* value in milliamperes */
+#define LINUX64_SENSOR_FAN      4	/* value in revolutions per minute */
 #define LINUX64_SENSOR_NONE     (-2147483647 - 1)	/* value while the sensor cannot be read */
 #define LINUX64_SENSORS_MAX     24
 

@@ -400,13 +400,15 @@ struct fki_power_info {
 long fki_power_read(struct fki_power_info *out);
 
 /*
- * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages and currents, found at load.
+ * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages, currents and fan speeds, found
+ * at load.
  * fki_sensor_read() copies sensor index's latest reading (0), or says there is no such sensor (-ENOENT, also past
  * the last one). value is INT_MIN while the sensor cannot be read. Safe from atomic foreign context.
  */
 #define FKI_SENSOR_TEMP     1	/* value in millidegrees Celsius */
 #define FKI_SENSOR_VOLTAGE  2	/* value in millivolts */
 #define FKI_SENSOR_CURRENT  3	/* value in milliamperes */
+#define FKI_SENSOR_FAN      4	/* value in revolutions per minute */
 #define FKI_SENSORS_MAX     24
 struct fki_sensor {
 	unsigned int kind;

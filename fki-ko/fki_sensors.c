@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Host hardware-monitoring sensors for the foreign kernel (fki.h): the temperatures, voltages and currents of Linux's
- * hwmon devices, as /sys/class/hwmon shows them.
+ * Host hardware-monitoring sensors for the foreign kernel (fki.h): the temperatures, voltages, currents and fan speeds of
+ * Linux's hwmon devices, as /sys/class/hwmon shows them.
  *
  * hwmon has no in-kernel reader API, so its sysfs attributes are read as files: the sensors are found once at module
- * load (hwmonN/{name, tempM_input, inM_input, currM_input} and their _label), and a kworker reads their values into a
+ * load (hwmonN/{name, tempM_input, inM_input, currM_input, fanM_input} and their _label), and a kworker reads their values into a
  * cache under a spinlock. The _input files stay open from the load: a kernel thread resolves paths from the root it
  * started with, the initramfs's after switch_root, where /sys is an empty directory. A sysfs file read again from
  * offset 0 shows its attribute anew. fki_sensor_read() serves that cache from XNU's atomic upcall context and schedules a refresh
@@ -77,6 +77,7 @@ static void fki_sensors_find(void)
 		{ "temp", 1, FKI_SENSOR_TEMP },
 		{ "in", 0, FKI_SENSOR_VOLTAGE },
 		{ "curr", 1, FKI_SENSOR_CURRENT },
+		{ "fan", 1, FKI_SENSOR_FAN },
 	};
 	char path[64], dev[32], label[24];
 	unsigned int h, k, c;
@@ -160,7 +161,7 @@ EXPORT_SYMBOL(fki_sensor_read);
 
 int fki_sensors_init(void)
 {
-	unsigned int t = 0, v = 0, c = 0, i;
+	unsigned int t = 0, v = 0, c = 0, f = 0, i;
 
 	fki_sensors_find();
 	fki_sensor_jiffies = jiffies;
@@ -168,8 +169,10 @@ int fki_sensors_init(void)
 		t += fki_sensor_cache[i].kind == FKI_SENSOR_TEMP;
 		v += fki_sensor_cache[i].kind == FKI_SENSOR_VOLTAGE;
 		c += fki_sensor_cache[i].kind == FKI_SENSOR_CURRENT;
+		f += fki_sensor_cache[i].kind == FKI_SENSOR_FAN;
 	}
-	pr_info("fki: %u host sensors from hwmon (%u temperatures, %u voltages, %u currents)\n", fki_sensor_count, t, v, c);
+	pr_info("fki: %u host sensors from hwmon (%u temperatures, %u voltages, %u currents, %u fans)\n", fki_sensor_count, t, v,
+		c, f);
 	return 0;
 }
 
