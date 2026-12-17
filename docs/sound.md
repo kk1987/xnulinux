@@ -91,12 +91,26 @@ is all the plug-in needs to stop retrying.
 
 ## Measuring it
 
-Play a sine in the hosted system and record what PipeWire plays:
+`tools/hosted/xnu-sound/test/loopback.py` measures the whole loop, for this sink and for the UDP one in
+`tools/hosted/xnu-audio`. It links the sink's playback stream to its own capture stream in place of the host's
+microphone, so what macOS plays on "xnulinux Speakers" comes back on "xnulinux Microphone", and runs
+`XnuSoundLoop.app` (`test/xnu-sound-loop-rec.c`; `test/xnu-sound-loop.c` analyzes what it recorded) in macOS, which plays and records at once:
 
-    pw-record --target <the sink's node> -P stream.capture.sink=true --rate 48000 --channels 2 --format s16 out.wav
+- a 1 kHz sine on the left: its phase every 10 ms gives wow and flutter, the pitch error and glitches (a step of the
+  phase, or the level dropping);
+- white noise on the right, a function of the frame's number: cross-correlating each 50 ms of the recording with it
+  finds which frame came back, which gives the round-trip latency by macOS's time stamps, its jitter and drift, and
+  jumps of whole periods of the sine that its phase does not see.
 
-Demodulated at the tone's frequency in 10 ms blocks, a jump of the phase is a click and a change of its slope a change
-of pitch.
+The script adds what the sink counted (underruns, drops, resets, its rate correction) and puts the links back. The
+host's volume is held at 30 % or below while it runs, because the loop still plays on the host's speakers.
+
+    tools/hosted/xnu-sound/test/loopback.py                 # both, 60 s each
+    tools/hosted/xnu-sound/test/loopback.py -s shm -t 300 -b 512 -b 4096
+
+Once, in macOS: `tools/hosted/xnu-sound/test/build-darwin.sh`, copy `dist/XnuSoundLoop.app` to `~/Applications`, and
+allow it the microphone when macOS asks on its first run. macOS never lets a program started over ssh record: it
+gets silence.
 
 ## What it does not do
 

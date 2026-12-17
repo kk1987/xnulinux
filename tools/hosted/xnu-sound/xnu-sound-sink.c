@@ -675,7 +675,9 @@ static void set_active(struct sink *s, int on)
 	s->active = on;
 	pw_stream_set_active(s->stream, on);
 	if (on) s->ring_ema = TARGET;
-	if (s->verbose) fprintf(stderr, "xnu-sound-sink: playback %s\n", on ? "active" : "idle");
+	if (s->verbose)	/* the totals so far: what a run did is the difference between its two lines (tests/sound) */
+		fprintf(stderr, "xnu-sound-sink: playback %s (totals: underruns %lu, drops %lu, resets %lu)\n",
+			on ? "active" : "idle", s->underruns, s->drops, s->resets);
 }
 
 static void set_mic_active(struct sink *s, int on)
@@ -686,7 +688,9 @@ static void set_mic_active(struct sink *s, int on)
 	atomic_store_explicit(&s->cap_restart, 1, memory_order_release);
 	s->mic_active = on;
 	pw_stream_set_active(s->cap_stream, on);
-	if (s->verbose) fprintf(stderr, "xnu-sound-sink: capture %s\n", on ? "active" : "idle");
+	if (s->verbose)
+		fprintf(stderr, "xnu-sound-sink: capture %s (totals: setpoint %.0f, corr %.6f)\n", on ? "active" : "idle",
+			s->cap_setpoint, s->cap_corr);
 }
 
 /*
