@@ -1,0 +1,40 @@
+With FEAT_CCIDX (Cortex-X925 and A725 have it) CCSIDR_EL1 keeps the associativity in bits 23:3 and the number of
+sets in bits 55:32. cpuid.c reads the 32-bit layout, so the sets read as 0: hw.l1icachesize and hw.l1dcachesize were
+256 (64-byte lines times 4 ways) and hw.l2cachesize 1024, and vm_cache_geometry_colors 0. machine_read_ccsidr() hands
+it the 32-bit layout when ID_AA64MMFR2_EL1.CCIDX says the register is the wide one.
+
+diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -31,6 +31,7 @@
+ #include <machine/machine_cpuid.h>
+ #include <arm/cpu_data_internal.h>
+ #include <linux64/linux64.h>
++#include <kern/debug.h>
+ 
+ static arm_mvfp_info_t cpuid_mvfp_info;
+ static arm_debug_info_t cpuid_debug_info;
+@@ -68,6 +69,23 @@ machine_read_ccsidr(void)
+ 	}
+ 	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
+ 
++	/*
++	 * FEAT_CCIDX (ID_AA64MMFR2_EL1.CCIDX, bits 23:20) widens CCSIDR_EL1: the associativity moves to bits 23:3 and the
++	 * number of sets to bits 55:32. Apple's cores lack it, and cpuid.c reads the 32-bit layout (associativity 12:3,
++	 * sets 27:13), so on a host core with it (Cortex-X925, A725) the sets read as 0 and hw.l1dcachesize came out as
++	 * line size times ways (256 bytes). Hand cpuid.c the 32-bit layout.
++	 */
++	uint64_t mmfr2;
++	__asm__ volatile ("mrs	%0, ID_AA64MMFR2_EL1"  : "=r" (mmfr2));
++	if ((mmfr2 >> 20) & 0xf) {
++		uint64_t assoc = (ccsidr >> 3) & 0x1fffff;	/* ways - 1 */
++		uint64_t sets = (ccsidr >> 32) & 0xffffff;	/* sets - 1 */
++		if (assoc > 0x3ff || sets > 0x7fff) {
++			panic("CCSIDR_EL1 0x%llx: %llu ways, %llu sets do not fit the 32-bit layout", ccsidr, assoc + 1, sets + 1);
++		}
++		ccsidr = (ccsidr & 0x7) | (assoc << 3) | (sets << 13);
++	}
++
+ 	return (uint32_t)ccsidr;
+ }
+ 
