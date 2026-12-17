@@ -12,7 +12,10 @@
 //
 // The keys are those of a Mac that mean the same thing (Stats knows them on every platform): ACPI thermal zones TZnC,
 // NVMe disks THnA, the Wi-Fi card TW0P, the battery TB1T, fans FNum and FnAc, battery power PPBR and the adapter's
-// voltage VD0R. Other host sensors are left out. Values are little-endian floats ("flt "), as on Apple silicon.
+// voltage VD0R. An N1X or GB10 host's SoC power page (fki_sensors.c) adds the SoC's hottest junction as CPU core
+// TC0C and its GPU as Tg05 (Stats' "Hottest CPU" and "Hottest GPU" come from keys of those kinds), the SoC's power as
+// the CPU package's PCPC and the system's as PSTR. Other host sensors are left out. Values are little-endian floats
+// ("flt "), as on Apple silicon.
 #include "AppleSMCABI.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -22,7 +25,7 @@
 
 namespace {
 
-constexpr uint32_t kSensorTemp = 1, kSensorFan = 4;	// linux64_abi.h's LINUX64_SENSOR_*
+constexpr uint32_t kSensorTemp = 1, kSensorFan = 4, kSensorPower = 5;	// linux64_abi.h's LINUX64_SENSOR_*
 constexpr int32_t kSensorNone = INT32_MIN;
 constexpr unsigned kSensorsMax = 24;
 constexpr uint64_t kRefreshNs = 1000000000ULL;
@@ -295,6 +298,14 @@ bool XnuSMC::start(IOService *provider)
       addKeyIndexed("F%Ac", fans, kFlt, 4, Source::Sensor, (uint8_t)i, false);
       addKeyIndexed("F%Md", fans, kUi8, 1, Source::FanMode, 0, false);
       fans++;
+    } else if (h.kind == kSensorTemp && !strcmp(h.name, "spbm PTJK")) {
+      addKey("TC0C", kFlt, 4, kAttrRead, Source::Sensor, (uint8_t)i, true);
+    } else if (h.kind == kSensorTemp && !strcmp(h.name, "spbm PGPU")) {
+      addKey("Tg05", kFlt, 4, kAttrRead, Source::Sensor, (uint8_t)i, true);
+    } else if (h.kind == kSensorPower && !strcmp(h.name, "spbm EPL1")) {
+      addKey("PCPC", kFlt, 4, kAttrReadFunc, Source::Sensor, (uint8_t)i, true);
+    } else if (h.kind == kSensorPower && !strcmp(h.name, "spbm ESP1")) {
+      addKey("PSTR", kFlt, 4, kAttrReadFunc, Source::Sensor, (uint8_t)i, true);
     } else if (h.kind == kSensorTemp && startsWith(h.name, "acpitz ")) {
       addKeyIndexed("TZ%C", zones++, kFlt, 4, Source::Sensor, (uint8_t)i, true);
     } else if (h.kind == kSensorTemp && startsWith(h.name, "nvme ")) {
@@ -302,7 +313,7 @@ bool XnuSMC::start(IOService *provider)
     } else if (h.kind == kSensorTemp && !wifi && (contains(h.name, "_phy") || startsWith(h.name, "iwlwifi"))) {
       addKey("TW0P", kFlt, 4, kAttrRead, Source::Sensor, (uint8_t)i, true);
       wifi++;
-    } else if (h.kind == kSensorTemp) {
+    } else if (h.kind == kSensorTemp || h.kind == kSensorPower) {
       IOLog("XnuSMC: host sensor %u (%s): no SMC key of that meaning, left out\n", i, h.name);
     }
   }

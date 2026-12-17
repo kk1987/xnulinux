@@ -400,8 +400,8 @@ struct fki_power_info {
 long fki_power_read(struct fki_power_info *out);
 
 /*
- * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages, currents and fan speeds, found
- * at load.
+ * Host hardware-monitoring sensors (fki_sensors.c): Linux hwmon's temperatures, voltages, currents and fan speeds, and on
+ * NVIDIA N1X/GB10 hosts the SoC's power page (temperatures and power), found at load.
  * fki_sensor_read() copies sensor index's latest reading (0), or says there is no such sensor (-ENOENT, also past
  * the last one). value is INT_MIN while the sensor cannot be read. Safe from atomic foreign context.
  */
@@ -409,11 +409,12 @@ long fki_power_read(struct fki_power_info *out);
 #define FKI_SENSOR_VOLTAGE  2	/* value in millivolts */
 #define FKI_SENSOR_CURRENT  3	/* value in milliamperes */
 #define FKI_SENSOR_FAN      4	/* value in revolutions per minute */
+#define FKI_SENSOR_POWER    5	/* value in milliwatts */
 #define FKI_SENSORS_MAX     24
 struct fki_sensor {
 	unsigned int kind;
 	int value;
-	char name[48];		/* "<hwmon device> <label>", e.g. "nvme Composite" */
+	char name[48];		/* "<hwmon device> <label>", e.g. "nvme Composite"; "spbm <field>" for the SoC page */
 };
 long fki_sensor_read(unsigned int index, struct fki_sensor *out);
 
