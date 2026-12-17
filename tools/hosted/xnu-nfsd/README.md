@@ -47,9 +47,45 @@ macOS user; `-guest-uid`, `-guest-gid`), and a chown to that user lands on the h
 
 ## In the guest
 
-Mounting the server's `/` shows one empty directory per export; each export is mounted from `/<name>`:
+Mount the server's `/` once, where Finder does not look, and link a home folder to each export in it. `/` holds every
+export as a subdirectory (`unionfs.go`): Finder puts an eject button on the root of every mounted volume, `nobrowse` or
+not, so a mount per export would put one on each of `~/code`, `~/Documents` and their sidebar items.
 
 ```
-mkdir -p ~/code
-sudo mount_nfs -o vers=3,tcp,port=12049,mountport=12049,nolocks,soft,intr 192.168.77.1:/code ~/code
+sudo mkdir -p /private/var/xnu-host-shares
+sudo mount_nfs -o vers=3,tcp,port=12049,mountport=12049,nolocks,noresvport,soft,intr,nobrowse \
+    192.168.77.1:/ /private/var/xnu-host-shares
+ln -s /private/var/xnu-host-shares/code ~/code
 ```
+
+A single export can still be mounted on its own, from `192.168.77.1:/<name>`.
+
+Finder's sidebar does not take drops on an item that is such a link (dragging into the open folder works). A sidebar
+item whose bookmark names `/private/var/xnu-host-shares/<name>` itself takes them.
+
+## Limits, and the kernel's NFSv4 server instead
+
+NFSv3 has no creation time: the macOS client reports none, and Finder shows every shared file as created on
+1 January 2001 (zero in Core Foundation's reference date); a kernel with `xnu-patches/0040` shows the modification
+time instead. The kernel's NFS server serves the creation time over NFSv4 (`FATTR4_TIME_CREATE` from `statx` birth
+times, on filesystems that keep them, such as btrfs and ext4). macOS mounts NFSv4.0 only. What it takes, and what it
+costs compared with xnu-nfsd:
+
+- `vers4.0=y` in `/etc/nfs.conf` (`[nfsd]`): nfsd turns 4.0 off by default. A guest mount refused for the minor
+  version has been seen to stop the hosted kernel on a NULL dereference in the NFS client's error path.
+- One export with `crossmnt` whose subdirectories are bind mounts of the shared directories, all on one filesystem:
+  the guest then sees one volume. A directory on another filesystem has its own fsid, and macOS reaches it with a
+  mirror mount, which it performs with the user's credentials and refuses (EPERM) unless root triggers it, and which
+  it unmounts again when idle. The export cannot be a directory under a home the squashed guest user cannot enter.
+- `all_squash,anonuid=,anongid=` set to the host user, and `insecure` (the macOS client uses a non-reserved port);
+  with that, restrict port 2049 to `xnu0` and the host.
+- Owners travel as names: the same NFSv4 domain in `/etc/idmapd.conf` (`Domain`) and in the guest's `/etc/nfs.conf`
+  (`nfs.client.default_nfs4domain`), `nfs4_disable_idmapping=N` for the `nfsd` module, and a guest group of the host
+  user's group name: a name the guest cannot map is looked up again on every reply, and creating or removing small
+  files becomes several times slower.
+- Lost against xnu-nfsd: `nocase`; sharing directories from several filesystems as one volume; file handles that
+  reach only the exported directories (the kernel's handles name inodes, so a client that guesses one reaches the
+  whole filesystem); running without root.
+
+Speed is about the same for metadata (git status, find, creating and removing small files); NFSv4 writes large files
+faster. The upgrade tools keep using xnu-nfsd for the IPSW's disk images either way.

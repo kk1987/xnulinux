@@ -151,7 +151,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    speakers and microphone, which `scripts/mk-macvm-disk.sh` installs; `xnu-sound-sink` connects them to PipeWire on
    the Linux host ([docs/sound.md](docs/sound.md)).
 8. Host directories (optional): `tools/hosted/xnu-nfsd` shares directories of the Linux host with the hosted system over
-   NFSv3, as a user service of the host user (see its README).
+   NFSv3, as a user service of the host user. NFSv3 carries no creation times; its README also describes sharing them
+   with the kernel's NFSv4 server instead, which does.
 
 ## Release downloads
 
