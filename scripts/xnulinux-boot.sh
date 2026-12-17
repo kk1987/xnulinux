@@ -307,7 +307,14 @@ for try in 1 2 3 4 5 6 7 8 9; do
     disk="$DISK" ${DISK2:+disk2="$DISK2"} root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" nvram="$NVRAM" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
-  sleep 5
+  # Wait until xnu.ko has its DRAM or has given up, not a fixed time: migrating GBs out of ZONE_MOVABLE can take longer
+  # than 5 s before alloc_contig_range fails (8.8 s seen with ~36 GB of page cache there), and a failure found after the
+  # check below skips every retry. A carve-out error or an insmod that is gone ends the wait too; 120 s at most.
+  for _ in $(seq 240); do
+    sleep 0.5
+    sudo dmesg | grep -aqE "xnu: contiguous (DRAM at phys|allocation failed)|fki: carve-out .* (overlaps|is not all RAM)" && break
+    pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
+  done
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
     sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >&2
     sudo systemctl stop xnudrmd 2>/dev/null || true
