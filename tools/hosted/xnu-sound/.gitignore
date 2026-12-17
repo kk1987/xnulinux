@@ -1,2 +1,4 @@
 xnu-sound-play
+xnu-sound-sink
+dist/
 XnuAudio.driver/
