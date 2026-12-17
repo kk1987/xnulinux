@@ -6,7 +6,8 @@ Each source file names its license in an SPDX-License-Identifier line; the full 
   APSL-2.0             xnu-ko/, xnu-patches/, kexts/ (kexts/free/compat/ too)
   BSD-2-Clause-Patent  kexts/XnuDisplay/, kexts/XnuEthernet/, kexts/XnuInput/ (from macOS-DroidVM),
                        gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalShim.h (from UniXNU/AdrenoMetal)
-  MIT                  gpu/xnu-drm/darwin/, gpu/xnu-drm/test/, gpu/xnu-drm/xnudrm_proto.h; the patches to Mesa and virglrenderer
+  MIT                  gpu/xnu-drm/darwin/, gpu/xnu-drm/test/, gpu/xnu-drm/xnudrm_proto.h, tools/hosted/xnu-nfsd/ (its Go
+                       libraries are Apache-2.0); the patches to Mesa and virglrenderer
                        (under their upstream's license, as are the patches to metal2vulkan: GPL-2.0-or-later)
 
 docs/images/ holds screenshots of macOS running on xnulinux; the macOS interface and wallpaper in them are Apple's.
