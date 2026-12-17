@@ -244,7 +244,7 @@ assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtyp
 assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
 EOF
 
-# The audio parts (AUDIO, tools/hosted/xnu-audio/dist): installed, and coreaudiod and audiomxd enabled again
+# The audio parts (AUDIO, tools/hosted/xnu-sound/dist): installed, and coreaudiod and audiomxd enabled again
 mkdir -p "$T/audio/XnuAudio.driver/Contents/MacOS" "$T/no-audio"
 printf 'plug-in\n' > "$T/audio/XnuAudio.driver/Contents/MacOS/XnuAudio"; printf 'stub\n' > "$T/audio/xnu-btaudio-stub"
 printf 'plist\n' > "$T/audio/org.xnulinux.btaudio-stub.plist"

@@ -36,7 +36,7 @@ func main() {
 
 	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
 		var serr error
-		// Bind 192.168.77.1 before xnulinux brings xnu0 up, as xnu-audio-sink does.
+		// Bind 192.168.77.1 before xnulinux brings xnu0 up.
 		err := c.Control(func(fd uintptr) { serr = syscall.SetsockoptInt(int(fd), syscall.SOL_IP, syscall.IP_FREEBIND, 1) })
 		if err != nil {
 			return err

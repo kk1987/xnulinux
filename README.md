@@ -70,8 +70,8 @@ in the boot configuration to provide a custom brand string.
   each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
 - **Shared memory**: a driver of the hosted system hands Linux a run of its own memory, and Linux processes map the
   same pages from `/dev/xnu-shm` (`fki-ko/fki_shm.c`). `kexts/XnuShm` shares 64 KiB that way with the hosted system's
-  sound device, which a player on the host reads ([docs/sound.md](docs/sound.md)): neither kernel is in the path of
-  what the two processes write there.
+  sound devices, which a process on the host plays and records ([docs/sound.md](docs/sound.md)): neither kernel is in
+  the path of what the two processes write there.
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
@@ -147,9 +147,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    running.
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
-7. Sound (optional): `tools/hosted/xnu-audio/build-darwin.sh` (on the Mac, before step 3) builds the hosted system's
-   speakers, which `scripts/mk-macvm-disk.sh` installs; `xnu-audio-sink` plays them through PipeWire on the Linux host
-   (see its README).
+7. Sound (optional): `tools/hosted/xnu-sound/build-darwin.sh` (on the Mac, before step 3) builds the hosted system's
+   speakers and microphone, which `scripts/mk-macvm-disk.sh` installs; `xnu-sound-sink` connects them to PipeWire on
+   the Linux host ([docs/sound.md](docs/sound.md)).
 8. Host directories (optional): `tools/hosted/xnu-nfsd` shares directories of the Linux host with the hosted system over
    NFSv3, as a user service of the host user (see its README).
 

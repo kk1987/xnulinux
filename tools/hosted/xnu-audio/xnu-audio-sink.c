@@ -735,7 +735,9 @@ static void set_active(struct sink *s, int on)
 		s->ring_ema = TARGET;
 		if (s->have_play_peer) send_latency_to(s, &s->play_peer);
 	}
-	if (s->verbose) fprintf(stderr, "xnu-audio-sink: playback %s\n", on ? "active" : "idle");
+	if (s->verbose)	/* the totals so far: what a run did is the difference between its two lines (tests/sound) */
+		fprintf(stderr, "xnu-audio-sink: playback %s (totals: underruns %lu, drops %lu, gaps %lu, jumps %lu, "
+			"overflows %lu)\n", on ? "active" : "idle", s->underruns, s->drops, s->gaps, s->jumps, s->overflows);
 }
 
 static void set_mic_active(struct sink *s, int on)
@@ -1116,7 +1118,7 @@ int main(int argc, char **argv)
 	s.stream = pw_stream_new(s.core, "xnulinux",
 		pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
 				  PW_KEY_MEDIA_ROLE, "Music", PW_KEY_APP_NAME, "macOS (xnulinux)",
-				  PW_KEY_NODE_NAME, "xnulinux", PW_KEY_NODE_DESCRIPTION, "macOS (xnulinux)",
+				  PW_KEY_NODE_NAME, "xnulinux-udp", PW_KEY_NODE_DESCRIPTION, "macOS (xnulinux, UDP)",
 				  PW_KEY_NODE_LATENCY, LATENCY, NULL));
 	if (s.stream) {
 		static struct spa_hook stream_listener;
@@ -1140,7 +1142,7 @@ int main(int argc, char **argv)
 	s.cap_stream = pw_stream_new(s.core, "xnulinux-mic",
 		pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture",
 				  PW_KEY_MEDIA_ROLE, "Communication", PW_KEY_APP_NAME, "macOS (xnulinux)",
-				  PW_KEY_NODE_NAME, "xnulinux-mic", PW_KEY_NODE_DESCRIPTION, "macOS (xnulinux) Mic",
+				  PW_KEY_NODE_NAME, "xnulinux-udp-mic", PW_KEY_NODE_DESCRIPTION, "macOS (xnulinux, UDP) Mic",
 				  PW_KEY_NODE_LATENCY, LATENCY, NULL));
 	if (s.cap_stream) {
 		static struct spa_hook cap_stream_listener;

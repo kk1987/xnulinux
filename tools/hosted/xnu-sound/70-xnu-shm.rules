@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# /dev/xnu-shm (fki-ko/fki_shm.c) for the user at the seat, so xnu-sound-sink runs as a user unit (docs/sound.md):
+#   sudo install -m 644 70-xnu-shm.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+# and load fki.ko again (or: sudo udevadm trigger --name-match=xnu-shm).
+KERNEL=="xnu-shm", TAG+="uaccess"

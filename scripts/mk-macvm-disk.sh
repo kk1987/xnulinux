@@ -10,9 +10,9 @@
 #  - the local user, automatic login, Setup Assistant done (tools/hosted/gui-user.py)
 #  - the CPU Metal plugin in /Library/GPUBundles (the GPU line's dist/XnuCpuMetal.bundle), if it was built: without
 #    it the hosted system has no Metal device at all (the bundle is the metal2vulkan/lavapipe CPU rendering path)
-#  - the audio device (tools/hosted/xnu-audio/dist, from its build-darwin.sh), if it was built: the hosted system's
-#    speakers play on the Linux host (xnu-audio-sink); without it coreaudiod and audiomxd stay disabled and there is no
-#    sound device at all
+#  - the sound devices (tools/hosted/xnu-sound/dist, from its build-darwin.sh), if they were built: the hosted system's
+#    speakers and microphone are the Linux host's (xnu-sound-sink, docs/sound.md); without them coreaudiod and audiomxd
+#    stay disabled and there is no sound device at all
 #  - a root shell on /dev/console (xnulinux.shell), the hosted system's console
 #  - launchd's disabled list for daemons of hardware the hosted system has not (watchdog, audio, ...) and Rosetta's
 # and the static trust cache of that macOS build, for xnu.ko trustcache=. Apple's files stay on this host and in the VM.
@@ -65,7 +65,7 @@ for dst in sys.argv[2:]:
         sys.exit(f"refusing to overwrite SRC ({src}) with output path {dst}")
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
-AUDIO=${AUDIO:-$PWD/tools/hosted/xnu-audio/dist}
+AUDIO=${AUDIO:-$PWD/tools/hosted/xnu-sound/dist}
 # bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
 # coreaudiod and audiomxd: no sound device without the audio parts (AUDIO); with them they run (WebKit's media playback
 # needs audiomxd's routing even to play video), and xnu-btaudio-stub holds the Mach service of the disabled bluetoothd
