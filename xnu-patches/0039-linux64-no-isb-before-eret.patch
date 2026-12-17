@@ -1,0 +1,24 @@
+From: xnulinux
+Subject: [PATCH] linux64: no ISB before the ERET to user space
+
+linux64_el0_run wrote VBAR_EL1, TPIDR_EL0 and the rest, then an ISB (7 ns on a Cortex-X925), then ERET. The ERET is
+a context synchronization event itself (always without FEAT_ExS, which the Cortex-X925 does not have; with it when
+SCTLR_EL1.EOS is set, as Linux sets it), and nothing between the writes and the ERET depends on them.
+---
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+index c259c7e..7c7c2db 100644
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -537,7 +537,11 @@ Llinux64_el0_run_el1:
+ 	bic		x10, x10, x11
+ 	msr		SCTLR_EL1, x10
+ 1:
+-	isb
++	/*
++	 * No ISB: the ERET below synchronizes the writes above (VBAR_EL1, SCTLR_EL1, TPIDR_EL0, TPIDRRO_EL0, SP_EL0)
++	 * before user code runs. Exception return is a context synchronization event without FEAT_ExS, and with it when
++	 * SCTLR_EL1.EOS is set, as Linux sets it. Nothing between here and the ERET depends on them.
++	 */
+ 	add		x30, x0, SS64_X0
+ 	ldp		x2, x3, [x30, #16]
+ 	ldp		x4, x5, [x30, #32]
