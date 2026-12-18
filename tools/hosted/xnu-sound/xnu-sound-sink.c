@@ -53,9 +53,11 @@
 #define MAX_CORR	0.0005			/* the rate it sets, within 500 ppm (under a cent) */
 #define IDLE_MS		3000
 #define MIC_IDLE_MS	2500			/* no mic_beat for this long: the device that asked is gone */
-#define MIC_LEARN	(RATE / 2)		/* recording: the distance averaged over 0.5 s is the one kept */
+#define MIC_SETTLE	RATE			/* recording: what the device reads in its first second is not kept, */
+#define MIC_LEARN	RATE			/* the distance averaged over the next second is */
 #define TICK_MS		50
 #define LATENCY		"480/48000"
+#define TRACK_DECAY	20e-6		/* a track's line comes down this fast (20 ppm), to follow what it misses */
 #define GUEST_WRITE_MS	400.0	/* after a guest write, PipeWire reports the drag's older steps for a while */
 
 struct pw_node_rec {
@@ -95,6 +97,11 @@ struct pw_target {
 };
 
 
+struct track {			/* see track_see() */
+	double off, t;
+	int ok;
+};
+
 struct sink {
 	struct pw_main_loop *loop;
 	struct pw_loop *pwl;
@@ -132,8 +139,7 @@ struct sink {
 
 	/* playback (RT callback) */
 	uint64_t taken, runs_seen, seen_written;
-	double due_base;			/* the frame due at due_ts */
-	struct timespec due_ts;
+	struct track due;			/* the frame due, from the device's writes */
 	int buffering;
 	int active;
 	struct timespec last_data, last_cycle;
@@ -148,10 +154,12 @@ struct sink {
 	int mic_active;
 	_Atomic int cap_restart;
 	uint64_t cap_read0;			/* mic_read when the run started: the device reads once it moves */
+	uint64_t cap_read_seen;			/* mic_read when last seen */
 	double cap_sum;
 	uint32_t cap_n;
 	double cap_setpoint;			/* the distance kept, 0 until learnt */
 	struct spa_dll cap_dll;
+	struct track mic_read;			/* where the device reads the recording ring */
 	uint32_t cap_dll_period;
 	double cap_corr;
 	_Atomic uint32_t cap_fill;
@@ -698,6 +706,48 @@ static void set_mic_active(struct sink *s, int on)
  * by `lead` frames: when this side sees `written` move, the frame due then is written - lead, and from there one more
  * is due every 1/RATE s of this side's clock (never past `written`).
  */
+/*
+ * A frame position of the device's that moves at RATE, from what this side sees of it: its write or read counter,
+ * stepping once an IO cycle of the device's, seen at this side's next process call, up to a quantum (10 ms) late. Seen
+ * late, the position looks behind: the line through the latest-looking sightings is where it is. Its clock and
+ * CLOCK_MONOTONIC_RAW are the same counter, so the line holds; it comes down by TRACK_DECAY to follow anything else.
+ * Without it the DLLs' error steps by up to a quantum each call, which at their gain (3 ppm a frame) swings their rate
+ * from one limit to the other.
+ */
+static double now_raw(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+	return (double)t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void track_see(struct track *k, double pos, double t)
+{
+	double o = pos - t * RATE;
+	if (k->ok) k->off -= TRACK_DECAY * (t - k->t) * RATE;
+	if (!k->ok || o > k->off) k->off = o;
+	k->t = t, k->ok = 1;
+}
+
+static double track_at(const struct track *k, double t)
+{
+	return k->off + t * RATE;
+}
+
+/*
+ * One step of a DLL, its rate within MAX_CORR. At the limit its integral stays where it was: going on, it would hold
+ * the rate at the limit long after the error turned (as the recording did, 3 ms off and 90 s back).
+ */
+static double dll_step(struct spa_dll *d, double err)
+{
+	double z3 = d->z3, r = spa_dll_update(d, err);
+	if (r < 1.0 - MAX_CORR || r > 1.0 + MAX_CORR) {
+		d->z3 = z3;
+		r = SPA_CLAMPD(r, 1.0 - MAX_CORR, 1.0 + MAX_CORR);
+	}
+	return r;
+}
+
 static void on_process(void *data)
 {
 	struct sink *s = data;
@@ -729,15 +779,15 @@ static void on_process(void *data)
 		/* the device started over, or this side lapped (a stall): from the device's last frame */
 		if (written - s->taken > XNU_SOUND_FRAMES && runs == s->runs_seen) s->resets++;
 		s->taken = s->seen_written = written, s->runs_seen = runs, s->buffering = 1;
-		s->due_base = (double)written, s->due_ts = now;
+		s->due.ok = 0;
 	}
+	double t = now_raw();
 	if (written != s->seen_written) {
 		uint32_t lead = m ? atomic_load_explicit(&m->lead, memory_order_relaxed) : 0;
 		s->seen_written = written;
-		s->due_base = (double)written - (double)lead;
-		s->due_ts = now;
+		track_see(&s->due, (double)written - (double)lead, t);
 	}
-	double due = s->due_base + ((now.tv_sec - s->due_ts.tv_sec) + (now.tv_nsec - s->due_ts.tv_nsec) / 1e9) * RATE;
+	double due = s->due.ok ? track_at(&s->due, t) : (double)written;
 	if (due > (double)written) due = (double)written;
 	uint32_t have = (uint32_t)(written - s->taken);			/* there to play */
 	double q = due - (double)s->taken;			/* of which due (less than 0: this side is early) */
@@ -772,7 +822,7 @@ static void on_process(void *data)
 			s->dll_period = want;
 		}
 		double err = SPA_CLAMPD((double)TARGET - q, -MAX_ERROR, MAX_ERROR);
-		s->corr = SPA_CLAMPD(spa_dll_update(&s->dll, err), 1.0 - MAX_CORR, 1.0 + MAX_CORR);
+		s->corr = dll_step(&s->dll, err);
 		pw_stream_set_rate(s->stream, 1.0 / s->corr);	/* corr rises while the queue is over the target */
 	}
 	buf->datas[0].chunk->offset = 0;
@@ -783,8 +833,9 @@ static void on_process(void *data)
 
 /*
  * The default source into the recording ring. The device reads MIC_TARGET_FRAMES behind the ring's head; how far
- * behind it is on average over the first MIC_LEARN frames it reads is kept from then on, by trimming the capture
- * resampler, so the sound card's clock follows the device's and the device never has to skip or wait.
+ * behind it is on average over a second, once it has read for one (its start is not steady), is kept from then on, by
+ * trimming the capture resampler, so the sound card's clock follows the device's and the device never has to skip or
+ * wait.
  */
 static void on_cap_process(void *data)
 {
@@ -811,6 +862,8 @@ static void on_cap_process(void *data)
 	if (atomic_exchange_explicit(&s->cap_restart, 0, memory_order_acquire)) {
 		s->cap_sum = 0, s->cap_n = 0, s->cap_setpoint = 0;
 		s->cap_read0 = m ? atomic_load_explicit(&m->mic_read, memory_order_acquire) : 0;
+		s->cap_read_seen = s->cap_read0;
+		s->mic_read.ok = 0;
 		spa_dll_init(&s->cap_dll);
 		s->cap_dll_period = 0;
 		s->cap_corr = 1.0;
@@ -824,20 +877,28 @@ static void on_cap_process(void *data)
 		atomic_store_explicit(&m->mic_written, head, memory_order_release);
 
 		uint64_t read = atomic_load_explicit(&m->mic_read, memory_order_acquire);
+		double t = now_raw();
+		if (read != s->cap_read_seen) {
+			s->cap_read_seen = read;
+			track_see(&s->mic_read, (double)read, t);
+		}
 		uint64_t fill = head - read;
+		/* how far ahead of the device's reading this side is, from the track (the counter steps a cycle at once) */
+		double fill_t = s->mic_read.ok ? (double)head - track_at(&s->mic_read, t) : (double)fill;
 		atomic_store_explicit(&s->cap_fill, fill > UINT32_MAX ? UINT32_MAX : (uint32_t)fill, memory_order_relaxed);
 		if (read == s->cap_read0 || fill > XNU_SOUND_MIC_FRAMES) {
 			/* the device is not reading (yet), or stalled: nothing to follow */
 		} else if (!s->cap_setpoint) {
-			s->cap_sum += (double)fill * frames, s->cap_n += frames;
-			if (s->cap_n >= MIC_LEARN) s->cap_setpoint = s->cap_sum / s->cap_n;
+			s->cap_n += frames;
+			if (s->cap_n > MIC_SETTLE) s->cap_sum += fill_t * frames;
+			if (s->cap_n >= MIC_SETTLE + MIC_LEARN) s->cap_setpoint = s->cap_sum / (s->cap_n - MIC_SETTLE);
 		} else {
 			if (s->cap_dll_period != frames) {
 				spa_dll_set_bw(&s->cap_dll, SPA_DLL_BW_MIN, frames, RATE);
 				s->cap_dll_period = frames;
 			}
-			double err = SPA_CLAMPD(s->cap_setpoint - (double)fill, -MAX_ERROR, MAX_ERROR);
-			s->cap_corr = SPA_CLAMPD(spa_dll_update(&s->cap_dll, err), 1.0 - MAX_CORR, 1.0 + MAX_CORR);
+			double err = SPA_CLAMPD(s->cap_setpoint - fill_t, -MAX_ERROR, MAX_ERROR);
+			s->cap_corr = dll_step(&s->cap_dll, err);
 			pw_stream_set_rate(s->cap_stream, 1.0 / s->cap_corr);	/* more frames while it is emptier than kept */
 		}
 	}

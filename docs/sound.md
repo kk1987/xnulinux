@@ -50,14 +50,22 @@ Without the sink, the speakers alone play through the plain player:
 
 - **Ahead of time.** The devices' clock is the hosted system's `mach_absolute_time` at the nominal rate. coreaudiod
   mixes ahead of it, and some clients far ahead: Safari's IO cycles are 4096 frames (85 ms), mixed at once. The device
-  writes them as they come and says in `lead` how many were not due yet; the sink counts from when it saw them, by its
-  own clock (the two share none), and keeps its queue 30 ms behind the frame that is due, not behind the last written.
+  writes them as they come and says in `lead` how many were not due yet, and the sink keeps its queue 30 ms behind
+  the frame that is due, not behind the last written.
+- **Where the device is.** The two sides share no time stamps, but the device's clock and the host's
+  `CLOCK_MONOTONIC_RAW` are the same counter. The sink sees the device's counters (`written`, `mic_read`) step once
+  an IO cycle of the device's, at its own next process call, up to a quantum (10 ms) late; it draws the line through
+  the earliest-looking sightings and takes the device's position from that. Taken from the counters as they were
+  seen, the DLLs' error jumped by up to a quantum each call, which at their gain (3 ppm a frame) swung the rate from
+  one 500 ppm limit to the other: 150 ppm of flutter and a latency that wandered 8 ms (`test/loopback.py`).
 - **Drift.** The hosted system's clock is the CPU counter and PipeWire's is the sound card's crystal. The sink trims
   PipeWire's adaptive resampler with a DLL, as PipeWire's RTP receiver does, at the DLL's low bandwidth and within
   500 ppm: at `SPA_DLL_BW_MAX` a few milliseconds of jitter came out as pitch swings of 0.2 to 0.5 %. A stall of the
   graph that piles up more than 15 ms over the target is dropped back to it at once. Recording goes the same way the
   other direction: the device reads 20 ms behind the host's last frame, and the sink keeps that distance where it was
-  over the first half second by trimming the capture resampler, so the device neither runs dry nor skips.
+  on average in the second after the device's first (its start is not steady) by trimming the capture resampler, so
+  the device neither runs dry nor skips. A DLL at its limit stops integrating: one that went on held the recording
+  3 ms off for a minute and a half.
 - **Realtime.** The sink's process callbacks run in PipeWire's data thread, which needs realtime scheduling (rtkit)
   to keep their deadline while the hosted system keeps the CPUs busy: without it every stall of 19 to 24 ms between
   cycles was a click.
