@@ -148,6 +148,9 @@ def sink_stats(unit, t0, t1, stop_us):
             if k in ("setpoint", "corr"):
                 continue
             delta[f"{key} {k}"] = v - before.get(key, {}).get(k, 0)
+    for t, msg in lines:	# the guest stopped writing IDLE_MS (3 s) before the sink called playback idle
+        if t0 <= t <= t1 and "playback idle" in msg:
+            stop_us = min(stop_us, t - 3_200_000)
     ev = {"run": {}, "end": {}}
     corr, mcorr, lat = [], [], []
     for t, msg in lines:
@@ -192,7 +195,7 @@ def one(args, name, io):
     with Loop(s) as loop:
         t0 = time.time_ns() // 1000
         r = subprocess.run(["ssh", "-o", "BatchMode=yes", args.guest, remote], text=True, capture_output=True,
-                           timeout=args.time + 120)
+                           timeout=args.time + 900)
         t_done = time.time_ns() // 1000
         time.sleep(4)		# the sink's idle lines, with its totals
     t1 = time.time_ns() // 1000
@@ -202,7 +205,7 @@ def one(args, name, io):
             print("  " + line)
     m = re.search(r"^RESULT (.*)$", out, re.M)
     res = dict(kv.split("=", 1) for kv in m.group(1).split()) if m else {}
-    stop_us = t_done - 700000	# the app stops its output 0.6 s before it ends: underruns after that are the stream's end
+    stop_us = t_done - 700000	# the app stops its output 0.6 s before it ends; sink_stats finds it closer
     delta, ev, corr, mcorr, lat = sink_stats(s["unit"], t0, t1, stop_us)
     print(f"  host ({s['unit']}): " + (", ".join(f"{k} +{v:.0f}" for k, v in delta.items()) or "no totals"))
     print(f"    events while playing: {ev['run'] or 'none'}; at the stream's end: {ev['end'] or 'none'}")

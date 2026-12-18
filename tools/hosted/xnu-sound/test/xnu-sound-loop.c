@@ -143,7 +143,8 @@ int main(int argc, char **argv)
 		/* the delay d = m - n (input frame m brought back output frame n): input started first, and the loop
 		 * takes less than a second, so n is within [m - 1.5 s, m + 0.5 s], and n >= 0 */
 		if (have) lo = (long)d - TRACK, hi = (long)d + TRACK;
-		else lo = -RATE / 2, hi = 3 * RATE / 2;
+		else if (nl && w % 20) lo = (long)d - 40 * TRACK, hi = (long)d + 40 * TRACK;	/* near where it was */
+		else lo = -RATE / 2, hi = 3 * RATE / 2;	/* anywhere: 0.2 s of searching a window */
 		if (hi > m) hi = m;
 		if (lo < m - nnz) lo = m - nnz;
 		long best = lo;
@@ -282,6 +283,15 @@ int main(int argc, char **argv)
 	printf("  drift: %+.3f ms/min (first 5 s %.2f ms, last 5 s %.2f ms)\n", b * 60, nh ? head / nh : NAN,
 	       nt ? tail / nt : NAN);
 	printf("  jumps over 0.5 ms: %ld%s\n", jumps, jumps ? jump_at : "");
+	printf("  by 10 s:");	/* the mean latency of each 10 s from the first frame back, settling included */
+	for (double t0 = 0; t0 < lt[nl - 1]; t0 += 10) {
+		double sum = 0;
+		long c = 0;
+		for (long i = 0; i < nl; i++)
+			if (lt[i] >= t0 && lt[i] < t0 + 10) sum += lat[i], c++;
+		if (c) printf(" %.2f", sum / c);
+	}
+	printf("\n");
 	printf("  windows lost: %ld silent or unmatched, %ld searched again; worst match %.3f\n", lost, reacq, rmin_r);
 	printf("tone: pitch %+.1f ppm, flutter %.1f ppm rms (10 ms), wow %.1f ppm rms (100 ms), peak %.0f ppm\n", pitch, fs,
 	       ws, fpk);
