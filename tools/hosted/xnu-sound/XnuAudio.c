@@ -17,7 +17,9 @@
 // The devices' clock is the host's counter (mach_absolute_time); the sink matches its sound card to it.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <os/log.h>
 #include <math.h>
 #include <pthread.h>
@@ -32,8 +34,11 @@
 #define LATENCY_FRAMES		2400		/* output latency until the sink says (50 ms) */
 #define MIC_LATENCY_FRAMES	1440		/* input latency until the sink says (30 ms) */
 #define LAT_HYSTERESIS_FRAMES	240		/* a change of less than 5 ms is not announced */
-#define MIC_TARGET_FRAMES	960		/* recording: this far behind the host's last frame */
-#define MIC_TOO_MUCH_FRAMES	2400		/* further behind than this: back to MIC_TARGET_FRAMES */
+#define MIC_TARGET_FRAMES	960		/* recording: this far behind the host's last frame, */
+#define MIC_MARGIN_FRAMES	480		/* or a read's worth and this, if more */
+#define MIC_TOO_MUCH_FRAMES	1440		/* further behind than that and this: back to it */
+#define MIC_LOCAL_FRAMES	XNU_SOUND_MIC_COPY_FRAMES	/* the copy of the recording ring the IO thread reads */
+#define MIC_COPY_US		2000		/* how often the copy is brought up to date */
 #define MIN_DB			-96.0
 #define TICK_S			0.1		/* the control thread's period */
 #define HOST_GONE_S		1.0		/* the sink's beat stopped this long ago: it is gone */
@@ -76,6 +81,16 @@ static uint64_t mic_anchor;
 static UInt64 mic_timestamp_seed = 1;
 static _Atomic uint32_t in_latency_frames = MIC_LATENCY_FRAMES;
 static uint64_t mic_pos, mic_runs_seen;	/* the IO thread's: where it reads the recording ring */
+/*
+ * The recording ring holds XNU_SOUND_MIC_FRAMES (64 ms), less than a client's IO cycle can be (4096 frames, 85 ms, read
+ * at once): while something records, a thread copies it every 2 ms into mic_local, which the IO thread reads instead.
+ */
+static int16_t mic_local[MIC_LOCAL_FRAMES * CHANNELS];
+static _Atomic uint64_t mic_local_head;	/* the frames copied, in the ring's numbering */
+static _Atomic uint64_t mic_local_runs;	/* the ring's mic_runs they are of */
+static _Atomic bool mic_copying;
+static pthread_t mic_copier;
+static bool mic_copier_running;		/* under lock */
 static bool mic_buffering = true;
 static _Atomic bool mic_reset;			/* StartIO: the IO thread starts over */
 
@@ -281,29 +296,60 @@ static void play(const float *mix, uint32_t frames, const AudioServerPlugInIOCyc
 	atomic_store_explicit(&shared->written, w + frames, memory_order_release);
 }
 
+/* the copy of the recording ring (mic_local), at real-time priority: the host overwrites what it misses after 64 ms */
+static void *copy_loop(void *arg)
+{
+	(void)arg;
+	thread_time_constraint_policy_data_t p = {
+		.period = (uint32_t)ticks_of(MIC_COPY_US / 1e6), .computation = (uint32_t)ticks_of(100e-6),
+		.constraint = (uint32_t)ticks_of(MIC_COPY_US / 2e6), .preemptible = 1,
+	};
+	thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p,
+			  THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+	uint64_t pos = 0, runs = UINT64_MAX;
+	while (atomic_load_explicit(&mic_copying, memory_order_relaxed)) {
+		if (atomic_load_explicit(&attached, memory_order_acquire)) {
+			uint64_t r = atomic_load_explicit(&shared->mic_runs, memory_order_acquire);
+			uint64_t head = atomic_load_explicit(&shared->mic_written, memory_order_acquire);
+			if (r != runs || head < pos || head - pos > XNU_SOUND_MIC_FRAMES) {	/* a new run, or overwritten */
+				pos = head, runs = r;
+				atomic_store_explicit(&mic_local_runs, r, memory_order_release);
+			}
+			for (; pos < head; pos++)
+				memcpy(&mic_local[(pos % MIC_LOCAL_FRAMES) * 2], &shared->mic_ring[(pos % XNU_SOUND_MIC_FRAMES) * 2],
+				       CHANNELS * sizeof(int16_t));
+			atomic_store_explicit(&mic_local_head, pos, memory_order_release);
+		}
+		usleep(MIC_COPY_US);
+	}
+	return NULL;
+}
+
 /*
- * The microphone's IO thread: frames from the recording ring, MIC_TARGET_FRAMES behind the host's last one. Waiting
- * for that much at the start and after running dry, and skipping back to it when further behind than
- * MIC_TOO_MUCH_FRAMES (the sink keeps the distance steady, so only a stall gets there).
+ * The microphone's IO thread: frames from the copy of the recording ring, MIC_TARGET_FRAMES behind the host's last
+ * one, or the read's frames and MIC_MARGIN_FRAMES if more (a cycle of 4096 frames reads them all at once). Waiting for
+ * that much at the start and after running dry, and skipping back to it when MIC_TOO_MUCH_FRAMES further behind (the
+ * sink keeps the distance steady, so only a stall gets there).
  */
 static void record(float *dst, uint32_t frames)
 {
 	uint32_t n = 0;
-	if (atomic_load_explicit(&attached, memory_order_acquire)) {
-		uint64_t runs = atomic_load_explicit(&shared->mic_runs, memory_order_acquire);
-		uint64_t head = atomic_load_explicit(&shared->mic_written, memory_order_acquire);
+	if (atomic_load_explicit(&attached, memory_order_acquire) && frames <= MIC_LOCAL_FRAMES / 2) {
+		uint64_t head = atomic_load_explicit(&mic_local_head, memory_order_acquire);
+		uint64_t runs = atomic_load_explicit(&mic_local_runs, memory_order_relaxed);
 		if (atomic_exchange_explicit(&mic_reset, false, memory_order_relaxed) || runs != mic_runs_seen || head < mic_pos)
 			mic_pos = head, mic_runs_seen = runs, mic_buffering = true;
 		uint64_t have = head - mic_pos;
-		if ((mic_buffering && have >= MIC_TARGET_FRAMES) || have > MIC_TOO_MUCH_FRAMES) {
-			mic_pos = head - MIC_TARGET_FRAMES;
-			have = MIC_TARGET_FRAMES;
+		uint64_t target = frames + MIC_MARGIN_FRAMES > MIC_TARGET_FRAMES ? frames + MIC_MARGIN_FRAMES : MIC_TARGET_FRAMES;
+		if ((mic_buffering && have >= target) || have > target + MIC_TOO_MUCH_FRAMES) {
+			mic_pos = head - target;
+			have = target;
 			mic_buffering = false;
 		}
 		n = mic_buffering ? 0 : (uint32_t)(frames < have ? frames : have);
 		float g = atomic_load_explicit(&mic_gain, memory_order_relaxed) * (1.0f / 32768.0f);
 		for (uint32_t i = 0; i < n; i++) {
-			const int16_t *src = &shared->mic_ring[((mic_pos + i) % XNU_SOUND_MIC_FRAMES) * 2];
+			const int16_t *src = &mic_local[((mic_pos + i) % MIC_LOCAL_FRAMES) * 2];
 			for (int ch = 0; ch < CHANNELS; ch++) dst[i * CHANNELS + ch] = (float)src[ch] * g;
 		}
 		mic_pos += n;
@@ -692,6 +738,8 @@ static OSStatus start_io(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32
 		mic_anchor = mach_absolute_time();
 		mic_timestamp_seed++;
 		atomic_store(&mic_reset, true);
+		atomic_store(&mic_copying, true);
+		if (!mic_copier_running && pthread_create(&mic_copier, NULL, copy_loop, NULL) == 0) mic_copier_running = true;
 		if (atomic_load(&attached)) {	/* ask at once, not at the control thread's next tick */
 			atomic_store_explicit(&shared->mic_on, 1, memory_order_release);
 			atomic_fetch_add_explicit(&shared->mic_beat, 1, memory_order_release);
@@ -707,8 +755,12 @@ static OSStatus stop_io(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 
 	if (dev != OBJ_DEVICE && dev != OBJ_MIC_DEVICE) return kAudioHardwareBadObjectError;
 	pthread_mutex_lock(&lock);
 	if (dev == OBJ_DEVICE && io_clients) io_clients--;
-	if (dev == OBJ_MIC_DEVICE && mic_io_clients && --mic_io_clients == 0 && atomic_load(&attached))
-		atomic_store_explicit(&shared->mic_on, 0, memory_order_release);	/* the host's microphone off at once */
+	if (dev == OBJ_MIC_DEVICE && mic_io_clients && --mic_io_clients == 0) {
+		if (atomic_load(&attached))
+			atomic_store_explicit(&shared->mic_on, 0, memory_order_release);	/* the host's microphone off at once */
+		atomic_store(&mic_copying, false);
+		if (mic_copier_running) pthread_join(mic_copier, NULL), mic_copier_running = false;
+	}
 	pthread_mutex_unlock(&lock);
 	return 0;
 }

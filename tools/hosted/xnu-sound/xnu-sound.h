@@ -23,6 +23,7 @@
 #define XNU_SOUND_RATE 48000
 #define XNU_SOUND_FRAMES 12288          /* playback, stereo s16: 256 ms (two of Safari's cycles, and the queue) */
 #define XNU_SOUND_MIC_FRAMES 3072       /* recording, stereo s16: 64 ms */
+#define XNU_SOUND_MIC_COPY_FRAMES 32768	/* the device's copy of the recording ring: mic_read can be this far behind */
 
 /*
  * A volume and mute setting, in one word so it is never seen half written: bits 0-15 the volume as a fraction of

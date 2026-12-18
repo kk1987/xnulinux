@@ -886,7 +886,7 @@ static void on_cap_process(void *data)
 		/* how far ahead of the device's reading this side is, from the track (the counter steps a cycle at once) */
 		double fill_t = s->mic_read.ok ? (double)head - track_at(&s->mic_read, t) : (double)fill;
 		atomic_store_explicit(&s->cap_fill, fill > UINT32_MAX ? UINT32_MAX : (uint32_t)fill, memory_order_relaxed);
-		if (read == s->cap_read0 || fill > XNU_SOUND_MIC_FRAMES) {
+		if (read == s->cap_read0 || fill > XNU_SOUND_MIC_COPY_FRAMES) {
 			/* the device is not reading (yet), or stalled: nothing to follow */
 		} else if (!s->cap_setpoint) {
 			s->cap_n += frames;

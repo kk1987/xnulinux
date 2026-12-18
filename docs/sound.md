@@ -64,7 +64,9 @@ Without the sink, the speakers alone play through the plain player:
   graph that piles up more than 15 ms over the target is dropped back to it at once. Recording goes the same way the
   other direction: the device reads 20 ms behind the host's last frame, and the sink keeps that distance where it was
   on average in the second after the device's first (its start is not steady) by trimming the capture resampler, so
-  the device neither runs dry nor skips. A DLL at its limit stops integrating: one that went on held the recording
+  the device neither runs dry nor skips. The recording ring holds 64 ms, less than a client's IO cycle can read at
+  once (4096 frames, 85 ms), so while something records the device copies it every 2 ms into a buffer of its own and
+  reads from that. A DLL at its limit stops integrating: one that went on held the recording
   3 ms off for a minute and a half.
 - **Realtime.** The sink's process callbacks run in PipeWire's data thread, which needs realtime scheduling (rtkit)
   to keep their deadline while the hosted system keeps the CPUs busy: without it every stall of 19 to 24 ms between
