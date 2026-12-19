@@ -107,7 +107,7 @@ s=$SECONDS
 while :; do
   if [ "$(cat "$R/sys/module/xnu/parameters/stop_run" 2>/dev/null)" = 1 ]; then klog "fki: xnu: run stopped by the host (stop_run)"; exit 0; fi
   # (a regular file only: a FIFO stands for a console that takes nothing, and grep on it would wait for a writer)
-  if [ "$how" != deaf ] && [ -f "$R/dev/xnu-chan0" ] && grep -qx 'shutdown -h now || halt' "$R/dev/xnu-chan0"; then
+  if [ "$how" != deaf ] && [ -f "$R/dev/xnu-chan0" ] && grep -q 'event aevtshut.*|| shutdown -h now || halt$' "$R/dev/xnu-chan0"; then
     klog "fki: xnu: the hosted system halted: run ended"; exit 0; fi	# the module stays loaded, as after any halt
   if [ -n "${after:-}" ] && [ $((SECONDS - s)) -ge "$after" ]; then
     case $how in
@@ -150,7 +150,9 @@ check "... XNU's CPU is out of the deep idle states, the others are not" [ "$(ca
 check '... and xnu.ko is given no console input file: its console reads channel 0' not called '^insmod xnu-ko/xnu.ko .*console_in='
 boot stop; s=$?
 check 'stop ends it: status 0, xnu.ko unloaded' [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
-check '... by a shutdown typed into the hosted console (channel 0), and nothing else' is "$R/dev/xnu-chan0" 'shutdown -h now || halt'
+check '... by a shutdown typed into the hosted console (channel 0), and nothing else' \
+  [ "$(wc -l < "$R/dev/xnu-chan0")" = 1 ] && grep -q 'loginwindow.*aevtshut' "$R/dev/xnu-chan0"
+check '... a line of ASCII only (the channel is not 8-bit clean)' not grep -qP '[^\x20-\x7e]' "$R/dev/xnu-chan0"
 check '... which ended the run by itself: no stop_run' not grep -q 'run stopped by the host' "$T/klog"
 check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
@@ -162,7 +164,7 @@ host deaf; boot
 STOP_WAIT=1 boot stop; s=$?
 check 'stop, no shutdown within STOP_WAIT: status 0, xnu.ko unloaded, and says so' \
   [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^the hosted system did not shut down within 1 s: stopping it' "$T/out")" = 1 ]
-check '... after the shutdown, a sync typed into the hosted console' is "$R/dev/xnu-chan0" "$(printf 'shutdown -h now || halt\nsync')"
+check '... after the shutdown, a sync typed into the hosted console' [ "$(sed -n 2p "$R/dev/xnu-chan0")" = sync -a "$(wc -l < "$R/dev/xnu-chan0")" = 2 ]
 check '... and the run ended by stop_run' grep -q 'run stopped by the host (stop_run)' "$T/klog"
 host; boot
 STOP_WAIT=0 boot stop; s=$?

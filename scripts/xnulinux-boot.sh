@@ -58,18 +58,26 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from ins
   fi
   # typed into the hosted console (fki's channel 0, a root shell). A run that is over takes nothing (EPIPE), and one
   # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s
-  typed() { local e; if e=$(printf '%s\n' "$1" | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then return 0; fi
+  typed() { local e; if e=$(printf '%s\n' "$2" | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then return 0; fi	# typed WHAT LINE
     [ $? != 124 ] || e="not taken within 5 s"; echo "no $1 typed into the hosted console: ${e##*: }" >&2; return 1; }
-  # first a shutdown from inside, as the Apple menu's: launchd ends the hosted system's processes and the run ends with
-  # "the hosted system halted" (PureDarwin's zsh has no shutdown: its halt). STOP_WAIT (60) s for it, then the old
-  # way: a sync and stop_run, which abandons XNU where it is, as a power cut would (STOP_WAIT=0: only that)
+  # first a shutdown from inside, as the Apple menu's: loginwindow asks each app to quit (visible in the viewer; an app
+  # may hold it up), ends the session, and the run ends with "the hosted system halted". loginwindow's 'shut' Apple
+  # event ('rsdn' would show the shutdown dialog and its 60 s countdown), sent as the user logged in at the console. The
+  # console's channel is not 8-bit clean (UTF-8 broke the line's quoting), so the event's guillemets are printf escapes.
+  # No one logged in, or no loginwindow to take it: shutdown -h (launchd ends every process at once, no app's quit is
+  # seen); PureDarwin's zsh has neither, so halt. STOP_WAIT (60) s for it, then the old way: a sync and stop_run, which
+  # abandons XNU where it is, as a power cut would (STOP_WAIT=0: only that)
+  SHUTDOWN_LINE=$(cat <<'EOF'
+u=$(stat -f %u /dev/console 2>/dev/null); { [ "${u:-0}" != 0 ] && launchctl asuser "$u" sudo -u "#$u" osascript -e "$(printf 'tell application "loginwindow" to \302\253event aevtshut\302\273')"; } || shutdown -h now || halt
+EOF
+)
   STOP_WAIT=${STOP_WAIT:-60}; halted=0
-  if [ "$STOP_WAIT" -gt 0 ] && typed 'shutdown -h now || halt'; then
+  if [ "$STOP_WAIT" -gt 0 ] && typed shutdown "$SHUTDOWN_LINE"; then
     for _ in $(seq 1 $((STOP_WAIT * 5))); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || { halted=1; break; }; sleep 0.2; done
     [ $halted = 1 ] || echo "the hosted system did not shut down within $STOP_WAIT s: stopping it" >&2
   fi
   if [ $halted = 0 ]; then
-    if typed sync; then sleep 3; fi	# stopped all the same when the console takes nothing
+    if typed sync sync; then sleep 3; fi	# stopped all the same when the console takes nothing
     echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
   fi
   # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
