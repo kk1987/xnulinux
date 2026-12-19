@@ -2,7 +2,9 @@ A/B slots (xnulinux-slot, docs/ab-upgrade.md): mount the slot's own APFS cryptex
 /chosen/xnulinux-cryptex-uuid (xnu.ko cryptex_uuid=), read-only at /System/Volumes/Preboot/Cryptexes before launchd
 starts, so each slot has the OS and App cryptexes (with the dyld shared cache) of its own build and switching or rolling
 back a slot changes nothing on the disk. A volume that cannot be found or mounted panics the boot, which the host counts
-as a failed trial boot. kernel_mount takes the device path from kernel space for it (KERNEL_MOUNT_DEVPATH).
+as a failed trial boot. The mount is marked a system volume (MNTK_SYSTEM), as Preboot is, so
+the shutdown's non-system unmount pass leaves it for the last one: forced off earlier, it took the dyld shared cache
+from under launchd's running threads (SIGBUS, "initproc exited"). kernel_mount takes the device path from kernel space for it (KERNEL_MOUNT_DEVPATH).
 
 fs_snapshot refuses revert, delete and root to MobileSoftwareUpdate's processes and softwareupdated: about 20 s after a
 boot, com.apple.MobileSoftwareUpdate.CleanupPreparePathService reverts the System volume and deletes the other slot's
@@ -20,7 +22,7 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
  extern void IOSecureBSDRoot(const char * rootName);
  extern kern_return_t IOKitBSDInit(void );
  extern boolean_t IOSetRecoveryBoot(bsd_bootfail_mode_t, uuid_t, boolean_t);
-@@ -1252,6 +1254,41 @@
+@@ -1252,6 +1254,54 @@
  						    prebootpath, (unsigned)pre_flags);
  					}
  				}
@@ -58,6 +60,19 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 +					}
 +					printf("LINUX64: mounted cryptex slot %s (%s) at %s\n",
 +					    cx_uuid, devpath, cxpath);
++					/*
++					 * A system volume, as Preboot is: vfs_unmountall's non-system pass would otherwise force it off
++					 * while launchd's threads still run the dyld shared cache on it, and the next page they fault
++					 * in fails (SIGBUS; launchd's ends the boot in "initproc exited"). On a real Mac the cryptex is
++					 * grafted onto Preboot and goes with it in the last pass.
++					 */
++					vnode_t cxvp = NULLVP;
++					if (vnode_lookup(cxpath, 0, &cxvp, vfs_context_kernel()) == 0) {
++						vfs_setmntsystem(vnode_mount(cxvp));
++						vnode_put(cxvp);
++					} else {
++						printf("LINUX64: cryptex slot at %s not found to mark it a system volume\n", cxpath);
++					}
 +				}
  			}
  		}
