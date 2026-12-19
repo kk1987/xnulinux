@@ -4,7 +4,8 @@
 # repository's, with one change made here: the system paths they name (/sys/module, /proc/irq, /run, /etc, /var/tmp,
 # /var/log, /dev/dri, /dev/xnu-chan0, /sys/devices/system/cpu, /lib/modules) start under a temporary directory. sudo runs its command; make, insmod,
 # rmmod, dmesg, journalctl, systemctl are stand-ins. The stand-in insmod of xnu.ko "runs" as the real one does (it
-# returns when the run ends) and ends as its scenario says: by a halt, a panic, a stop, or by not loading at all.
+# returns when the run ends) and ends as its scenario says: by a halt, a panic, a stop, or by not loading at all. Its
+# hosted system shuts down when the stop types a shutdown into its console, unless the scenario is "deaf".
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: xnulinux-boot.sh is for the Linux host (bash 4, GNU date, /proc)"; exit 0; }
 ! pgrep -f "insmod xnu-ko/xnu.ko" > /dev/null || { echo "skipped: a hosted system is being started on this machine"; exit 0; }
@@ -105,6 +106,9 @@ klog "fki: xnu: mode=3: the kernel collection"; klog "fki: darwin console: xnuli
 s=$SECONDS
 while :; do
   if [ "$(cat "$R/sys/module/xnu/parameters/stop_run" 2>/dev/null)" = 1 ]; then klog "fki: xnu: run stopped by the host (stop_run)"; exit 0; fi
+  # (a regular file only: a FIFO stands for a console that takes nothing, and grep on it would wait for a writer)
+  if [ "$how" != deaf ] && [ -f "$R/dev/xnu-chan0" ] && grep -qx 'shutdown -h now || halt' "$R/dev/xnu-chan0"; then
+    klog "fki: xnu: the hosted system halted: run ended"; exit 0; fi	# the module stays loaded, as after any halt
   if [ -n "${after:-}" ] && [ $((SECONDS - s)) -ge "$after" ]; then
     case $how in
     halt) klog "fki: xnu: the hosted system halted: run ended";;
@@ -146,11 +150,23 @@ check "... XNU's CPU is out of the deep idle states, the others are not" [ "$(ca
 check '... and xnu.ko is given no console input file: its console reads channel 0' not called '^insmod xnu-ko/xnu.ko .*console_in='
 boot stop; s=$?
 check 'stop ends it: status 0, xnu.ko unloaded' [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
-check '... after a sync typed into the hosted console (channel 0)' is "$R/dev/xnu-chan0" sync
+check '... by a shutdown typed into the hosted console (channel 0), and nothing else' is "$R/dev/xnu-chan0" 'shutdown -h now || halt'
+check '... which ended the run by itself: no stop_run' not grep -q 'run stopped by the host' "$T/klog"
 check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
+
+# ---- a stop when the hosted system does not shut down (STOP_WAIT s): a sync, then stop_run
+host deaf; boot
+STOP_WAIT=1 boot stop; s=$?
+check 'stop, no shutdown within STOP_WAIT: status 0, xnu.ko unloaded, and says so' \
+  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^the hosted system did not shut down within 1 s: stopping it' "$T/out")" = 1 ]
+check '... after the shutdown, a sync typed into the hosted console' is "$R/dev/xnu-chan0" "$(printf 'shutdown -h now || halt\nsync')"
+check '... and the run ended by stop_run' grep -q 'run stopped by the host (stop_run)' "$T/klog"
+host; boot
+STOP_WAIT=0 boot stop; s=$?
+check 'stop with STOP_WAIT=0: no shutdown, only the sync and stop_run' [ $s = 0 ] && is "$R/dev/xnu-chan0" sync
 
 # ---- the disk's medium
 host; touch "$T/rotates"; boot; boot stop
@@ -200,7 +216,7 @@ check "stop, xnu.ko really not unloading: status 1 with rmmod's message" [ $s = 
 host; /bin/bash "$P/scripts/xnulinux-boot.sh" --wait > "$T/out" 2>&1 & w=$!
 wait_for 10 grep -q '^booting' "$T/out"
 /bin/bash "$P/scripts/xnulinux-boot.sh" stop > "$T/out.stop" 2>&1; kill -TERM $w 2>/dev/null; wait $w; s=$?
-check 'a stop of the service: --wait ends with status 0 and "stopped"' [ $s = 0 -a "$(grep -c '^the hosted system stopped: ' "$T/out")" != 0 ]
+check 'a stop of the service: --wait ends with status 0 and "shut down"' [ $s = 0 -a "$(grep -c '^the hosted system shut down: ' "$T/out")" != 0 ]
 
 # ---- a stop when the hosted console takes no more input (its kernel hangs, the channel's ring full: a write waits for good)
 host; boot

@@ -8,13 +8,13 @@
 # Usage: xnulinux-boot.sh            boot it and return once XNU runs
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
-#        xnulinux-boot.sh stop       end it (the disk synced first)
+#        xnulinux-boot.sh stop       end it: a shutdown from inside, or after STOP_WAIT s a sync and a stop
 #   with a start: --disk PATH (the disk, over any DISK), --disk2 PATH (the second disk, over any DISK2); any other argument
 #   is an error, and so is one beside stop
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
-#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
+#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)  STOP_WAIT (60: a stop's wait for the shutdown)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  DISK2 (none: a second disk, xnu.ko disk2=)
 #   SLOTS_CONF (none: the A/B slot file of scripts/xnulinux-slot, docs/ab-upgrade.md; its booted slot gives IMAGE, TRUSTCACHE,
@@ -50,17 +50,28 @@ irqs_back() {	# Linux's device interrupts back on the CPUs they had before the s
   while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
   sudo rm -f /run/xnu-irq-affinity
 }
-if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced first) and remove xnu.ko
+if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from inside, else its disk synced and stopped) and remove xnu.ko
   if [ ! -d /sys/module/xnu ]; then
     sudo systemctl stop xnudrmd 2>/dev/null || true
     irqs_back
     echo "no hosted system is running"; exit 0
   fi
-  # typed into the hosted console (fki's channel 0). A run that is over takes nothing (EPIPE), and one whose console no
-  # longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s. It is stopped all the same
-  if e=$(printf 'sync\n' | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then sleep 3
-  else [ $? != 124 ] || e="not taken within 5 s"; echo "no sync typed into the hosted console: ${e##*: }" >&2; fi
-  echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
+  # typed into the hosted console (fki's channel 0, a root shell). A run that is over takes nothing (EPIPE), and one
+  # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s
+  typed() { local e; if e=$(printf '%s\n' "$1" | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then return 0; fi
+    [ $? != 124 ] || e="not taken within 5 s"; echo "no $1 typed into the hosted console: ${e##*: }" >&2; return 1; }
+  # first a shutdown from inside, as the Apple menu's: launchd ends the hosted system's processes and the run ends with
+  # "the hosted system halted" (PureDarwin's zsh has no shutdown: its halt). STOP_WAIT (60) s for it, then the old
+  # way: a sync and stop_run, which abandons XNU where it is, as a power cut would (STOP_WAIT=0: only that)
+  STOP_WAIT=${STOP_WAIT:-60}; halted=0
+  if [ "$STOP_WAIT" -gt 0 ] && typed 'shutdown -h now || halt'; then
+    for _ in $(seq 1 $((STOP_WAIT * 5))); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || { halted=1; break; }; sleep 0.2; done
+    [ $halted = 1 ] || echo "the hosted system did not shut down within $STOP_WAIT s: stopping it" >&2
+  fi
+  if [ $halted = 0 ]; then
+    if typed sync; then sleep 3; fi	# stopped all the same when the console takes nothing
+    echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
+  fi
   # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
   for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
