@@ -1,0 +1,57 @@
+From: xnulinux
+Subject: [PATCH] linux64: debug: log failed user faults and pageins at shutdown
+
+Debug only, for the shutdown panic "initproc exited -- exit reason namespace 2
+subcode 0xa" (launchd's SIGBUS while vfs_unmountall runs): log a user fault
+the VM could not satisfy for launchd or for any process once shutdown has
+begun, and any vnode_pagein that failed, with the file and its mount. The
+first 32 of each.
+
+---
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2223,6 +2223,21 @@
+ 		}
+ 
+ 		codes[0] = result;
++		/*
++		 * LINUX64 debug (shutdown panic, "initproc exited ... subcode 0xa"): a user fault the VM could not satisfy,
++		 * logged for launchd and for any process once shutdown has begun. The first 32 only.
++		 */
++		{
++			extern int proc_selfpid(void);
++			extern int get_system_inshutdown(void);
++			static int linux64_fault_logged;
++			int pid = proc_selfpid();
++			if ((pid == 1 || get_system_inshutdown()) && linux64_fault_logged++ < 32) {
++				printf("LINUX64: user fault failed: pid %d addr 0x%llx pc 0x%llx esr 0x%llx type 0x%x result %d\n",
++				    pid, (unsigned long long)fault_addr, (unsigned long long)get_saved_state_pc(state),
++				    (unsigned long long)esr, (unsigned)fault_type, result);
++			}
++		}
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		kern_return_t vmfkr = KERN_SUCCESS;
+ 		thread->machine.recover_esr = 0;
+--- a/bsd/vm/vnode_pager.c
++++ b/bsd/vm/vnode_pager.c
+@@ -843,6 +843,20 @@
+ 		}
+ 	}
+ out:
++	/*
++	 * LINUX64 debug (shutdown panic: launchd's SIGBUS while the volumes unmount): a pagein that failed, with the
++	 * file and the mount it was on (a vnode reclaimed by a forced unmount is on deadfs). The first 32 only.
++	 */
++	if (result != PAGER_SUCCESS && result != PAGER_ABSENT) {
++		static int linux64_pagein_logged;
++		if (linux64_pagein_logged++ < 32) {
++			mount_t lmp = vp->v_mount;
++			printf("LINUX64: vnode_pagein failed: pid %d \"%s\" on %s (tag %d, ubc %d, lflag 0x%x) off 0x%llx size 0x%x error %d\n",
++			    proc_selfpid(), vp->v_name ? vp->v_name : "?",
++			    lmp ? lmp->mnt_vfsstat.f_mntonname : "(no mount)", (int)vp->v_tag, UBCINFOEXISTS(vp) ? 1 : 0,
++			    (unsigned)vp->v_lflag, (unsigned long long)f_offset, (unsigned)size, error);
++		}
++	}
+ 	vnode_put_from_pager(vp);
+ 
+ 	if (errorp) {
