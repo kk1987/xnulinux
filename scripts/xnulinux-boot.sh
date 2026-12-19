@@ -45,9 +45,15 @@ done
 for v in DISK_ARG DISK2_ARG MAC_CONF DISK DISK2; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
 [ ! -f /etc/xnulinux.conf ] || . /etc/xnulinux.conf
+# write_each VALUE FILE...: VALUE into each FILE that exists, all under one sudo (one per file put a few hundred sudo
+# sessions, three journal lines each, in every start and stop); a file that refuses it (a managed IRQ) is skipped
+write_each() {
+  [ $# -gt 1 ] || return 0
+  sudo sh -c 'v=$1; shift; for f; do [ -e "$f" ] && { echo "$v" > "$f"; } 2>/dev/null; done; true' sh "$@"
+}
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
-  local f v; [ -s /run/xnu-irq-affinity ] || return 0
-  while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
+  [ -s /run/xnu-irq-affinity ] || return 0
+  sudo sh -c 'while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && { echo "$v" > "$f"; } 2>/dev/null; done; true' < /run/xnu-irq-affinity
   sudo rm -f /run/xnu-irq-affinity
 }
 if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from inside, else its disk synced and stopped) and remove xnu.ko
@@ -85,7 +91,7 @@ EOF
   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
-  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done	# XNU's CPUs are Linux's again
+  write_each 0 /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable	# XNU's CPUs are Linux's again
   irqs_back
   echo "hosted system stopped"
   exit
@@ -224,15 +230,14 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   # what they were, for the stop or the end of the run to give back (kept when a start finds it there: the values are the first start's)
   [ -s /run/xnu-irq-affinity ] || for f in /proc/irq/default_smp_affinity /proc/irq/*/smp_affinity; do echo "$f $(cat "$f" 2>/dev/null)"; done | sudo tee /run/xnu-irq-affinity >/dev/null
   echo "$MASK" | sudo tee /proc/irq/default_smp_affinity >/dev/null 2>&1 || true
-  for f in /proc/irq/*/smp_affinity; do echo "$MASK" | sudo tee "$f" >/dev/null 2>&1 || true; done
+  write_each "$MASK" /proc/irq/*/smp_affinity
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
 fi
 # XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
 # one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
 XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
-for c in $XLIST; do
-  for f in /sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true; done
-done
+XIDLE=(); for c in $XLIST; do XIDLE+=(/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable); done
+write_each 1 "${XIDLE[@]}"
 # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
 # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
@@ -331,7 +336,9 @@ for try in 1 2 3 4 5 6 7 8 9; do
   # check below skips every retry. A carve-out error or an insmod that is gone ends the wait too; 120 s at most.
   for _ in $(seq 240); do
     sleep 0.5
-    sudo dmesg | grep -aqE "xnu: contiguous (DRAM at phys|allocation failed)|fki: carve-out .* (overlaps|is not all RAM)" && break
+    # (grep -c, not -q: under pipefail a dmesg cut off by an early -q fails with EPIPE ("dmesg: write error") once the
+    # ring outgrows the pipe, and the wait went on for its whole 120 s with XNU long up)
+    sudo dmesg | grep -acE "xnu: contiguous (DRAM at phys|allocation failed)|fki: carve-out .* (overlaps|is not all RAM)" >/dev/null && break
     pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
   done
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
@@ -375,7 +382,7 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   if [ -d /sys/module/xnu ]; then sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true
   # XNU's CPUs are Linux's again, as after a stop: a run that ended by itself otherwise left them out of the deep idle states
-  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done
+  write_each 0 /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable
   irqs_back
   sudo mkdir -p "$LOGDIR"
   LOG=$LOGDIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
