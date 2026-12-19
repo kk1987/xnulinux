@@ -1,0 +1,216 @@
+A/B slots (xnulinux-slot, docs/ab-upgrade.md): mount the slot's own APFS cryptex volume, named by
+/chosen/xnulinux-cryptex-uuid (xnu.ko cryptex_uuid=), read-only at /System/Volumes/Preboot/Cryptexes before launchd
+starts, so each slot has the OS and App cryptexes (with the dyld shared cache) of its own build and switching or rolling
+back a slot changes nothing on the disk. A volume that cannot be found or mounted panics the boot, which the host counts
+as a failed trial boot. The mount is marked a system volume (MNTK_SYSTEM), as Preboot is, so
+the shutdown's non-system unmount pass leaves it for the last one: forced off earlier, it took the dyld shared cache
+from under launchd's running threads (SIGBUS, "initproc exited"). kernel_mount takes the device path from kernel space for it (KERNEL_MOUNT_DEVPATH).
+
+fs_snapshot refuses revert, delete and root to MobileSoftwareUpdate's processes and softwareupdated: about 20 s after a
+boot, com.apple.MobileSoftwareUpdate.CleanupPreparePathService reverts the System volume and deletes the other slot's
+snapshot.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -265,6 +265,8 @@
+ #endif
+ 
+ extern kern_return_t IOFindBSDRoot(char *, unsigned int, dev_t *, u_int32_t *);
++extern int IOFindChosenString(const char *prop, char *buf, unsigned int bufSize);
++extern int IOFindMediaByUUID(const char *uuid, char *bsdName, unsigned int bsdNameSize);
+ extern void IOSecureBSDRoot(const char * rootName);
+ extern kern_return_t IOKitBSDInit(void );
+ extern boolean_t IOSetRecoveryBoot(bsd_bootfail_mode_t, uuid_t, boolean_t);
+@@ -1252,6 +1254,54 @@
+ 						    prebootpath, (unsigned)pre_flags);
+ 					}
+ 				}
++				/*
++				 * LINUX64 (xnulinux): for A/B macOS slots, mount the slot's dedicated APFS Cryptex volume
++				 * (Cryptex-A / Cryptex-B, holding OS/ and App/ with dyld_shared_cache) natively onto
++				 * /System/Volumes/Preboot/Cryptexes before launchd starts. Pass APFS_MOUNT_FILESYSTEM (1)
++				 * so apfs.kext attaches to the already-mounted container without calling bdevvp() again.
++				 * Fail closed on error so a broken slot triggers host auto-rollback.
++				 */
++				char cx_uuid[64] = "";
++				if (IOFindChosenString("xnulinux-cryptex-uuid", cx_uuid, sizeof(cx_uuid)) == 0 && cx_uuid[0]) {
++					char bsdname[64] = "";
++					int ferr = IOFindMediaByUUID(cx_uuid, bsdname, sizeof(bsdname));
++					if (ferr != 0 || !bsdname[0]) {
++						panic("LINUX64: cryptex slot volume %s not found: %d", cx_uuid, ferr);
++					}
++					char devpath[80];
++					snprintf(devpath, sizeof(devpath), "/dev/%s", bsdname);
++					struct {
++						char *fspec;
++						uint8_t apfs_tail[0x144];
++					} cx_args;
++					bzero(&cx_args, sizeof(cx_args));
++					cx_args.fspec = devpath;
++					*(uint16_t *)(cx_args.apfs_tail + 0x08) = 1; /* APFS_MOUNT_FILESYSTEM */
++					*(int32_t *)(cx_args.apfs_tail + 0x13c) = -1; /* default uid */
++					*(int32_t *)(cx_args.apfs_tail + 0x140) = -1; /* default gid */
++					char cxpath[] = "/System/Volumes/Preboot/Cryptexes";
++					int cerr = kernel_mount("apfs", NULLVP, NULLVP, cxpath, &cx_args, sizeof(cx_args),
++					    MNT_RDONLY | MNT_DONTBROWSE, KERNEL_MOUNT_DEVPATH, vfs_context_kernel());
++					if (cerr != 0) {
++						panic("LINUX64: cannot mount cryptex slot %s (%s) at %s: %d",
++						    cx_uuid, devpath, cxpath, cerr);
++					}
++					printf("LINUX64: mounted cryptex slot %s (%s) at %s\n",
++					    cx_uuid, devpath, cxpath);
++					/*
++					 * A system volume, as Preboot is: vfs_unmountall's non-system pass would otherwise force it off
++					 * while launchd's threads still run the dyld shared cache on it, and the next page they fault
++					 * in fails (SIGBUS; launchd's ends the boot in "initproc exited"). On a real Mac the cryptex is
++					 * grafted onto Preboot and goes with it in the last pass.
++					 */
++					vnode_t cxvp = NULLVP;
++					if (vnode_lookup(cxpath, 0, &cxvp, vfs_context_kernel()) == 0) {
++						vfs_setmntsystem(vnode_mount(cxvp));
++						vnode_put(cxvp);
++					} else {
++						printf("LINUX64: cryptex slot at %s not found to mark it a system volume\n", cxpath);
++					}
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/bsd/sys/mount_internal.h b/bsd/sys/mount_internal.h
+--- a/bsd/sys/mount_internal.h
++++ b/bsd/sys/mount_internal.h
+@@ -488,6 +488,7 @@
+ #define KERNEL_MOUNT_DEVFS             0x100 /* kernel startup mount of devfs */
+ #define KERNEL_MOUNT_FMOUNT            0x200 /* is fmount() system call */
+ #define KERNEL_MOUNT_KMOUNT            0x400 /* is kernel_mount() call */
++#define KERNEL_MOUNT_DEVPATH           0x800 /* LINUX64: mount kernel-space { char *fspec; ... } via VFC_VFSLOCALARGS */
+ 
+ /* mask for checking if any of the "mount volume by role" flags are set */
+ #define KERNEL_MOUNT_VOLBYROLE_MASK (KERNEL_MOUNT_DATAVOL | KERNEL_MOUNT_VMVOL | KERNEL_MOUNT_PREBOOTVOL | KERNEL_MOUNT_RECOVERYVOL)
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -1354,7 +1354,8 @@
+ 	 */
+ 	if (kernelmount && (vfsp->vfc_vfsflags & VFC_VFSLOCALARGS) &&
+ 	    ((internal_flags & KERNEL_MOUNT_VOLBYROLE_MASK) == 0) &&
+-	    ((internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) == 0)) {
++	    ((internal_flags & KERNEL_MOUNT_BASESYSTEMROOT) == 0) &&
++	    ((internal_flags & KERNEL_MOUNT_DEVPATH) == 0)) {
+ 		error = EINVAL;  /* unsupported request */
+ 		goto out1;
+ 	}
+@@ -1522,6 +1523,14 @@
+ 			mp->mnt_supl_kern_flag |= MNTK_SUPL_BASESYSTEM;
+ 		}
+ #endif // CONFIG_BASESYSTEMROOT
++		if (internal_flags & KERNEL_MOUNT_DEVPATH) {
++			_Static_assert(sizeof(char **) == sizeof(fsmountargs), "fsmountargs should fit a (kernel) address");
++			char **devnamepp = (char **)fsmountargs;
++			char *devnamep = *devnamepp;
++			devpath = CAST_USER_ADDR_T(devnamep);
++			do_copyin_devpath = false;
++			fsmountargs += sizeof(char *);
++		}
+ 
+ 		/*
+ 		 * LINUX64 (xnulinux): the kernel-initiated MNT_UPDATE with NULL fsmountargs that
+@@ -1560,6 +1569,9 @@
+ 				seg = UIO_SYSSPACE;
+ 			}
+ #endif // CONFIG_BASESYSTEMROOT
++			if (internal_flags & KERNEL_MOUNT_DEVPATH) {
++				seg = UIO_SYSSPACE;
++			}
+ 
+ 			NDINIT(&nd, LOOKUP, OP_MOUNT, FOLLOW, seg, devpath, ctx);
+ 			if (flags & MNT_NOFOLLOW) {
+@@ -15644,6 +15656,22 @@
+ 		}
+ 	}
+ 
++	/*
++	 * LINUX64 (xnulinux): protect A/B slot snapshots from macOS's OTA cleanup service
++	 * (com.apple.MobileSoftwareUpdate.CleanupPreparePathService), which otherwise calls
++	 * SNAPSHOT_OP_REVERT and SNAPSHOT_OP_DELETE ~20s after boot and destroys the inactive
++	 * A/B slot's snapshot.
++	 */
++	if (uap->op == SNAPSHOT_OP_REVERT || uap->op == SNAPSHOT_OP_DELETE || uap->op == SNAPSHOT_OP_ROOT) {
++		char comm[2 * MAXCOMLEN + 1] = "";
++		proc_name(proc_pid(p), comm, sizeof(comm));
++		if (strncmp(comm, "com.apple.Mobile", 16) == 0 ||
++		    strncmp(comm, "softwareupdated", 15) == 0) {
++			printf("LINUX64: blocked %s fs_snapshot op=%u to protect A/B slot snapshots\n", comm, uap->op);
++			return EPERM;
++		}
++	}
++
+ 	switch (uap->op) {
+ 	case SNAPSHOT_OP_CREATE:
+ 		error = snapshot_create(uap->dirfd, uap->name1, uap->flags, ctx);
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1088,6 +1088,61 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++int
++IOFindChosenString(const char *prop, char *buf, unsigned int bufSize)
++{
++	if (!prop || !prop[0] || !buf || bufSize == 0) {
++		return EINVAL;
++	}
++	buf[0] = '\0';
++	DTEntry chosen = NULL;
++	if (kSuccess != SecureDTLookupEntry(NULL, "/chosen", &chosen) || !chosen) {
++		return ENOENT;
++	}
++	const void *val = NULL;
++	unsigned int sz = 0;
++	if (kSuccess != SecureDTGetProperty(chosen, prop, &val, &sz) || !val || sz == 0) {
++		return ENOENT;
++	}
++	unsigned int n = sz;
++	if (n >= bufSize) {
++		n = bufSize - 1;
++	}
++	memcpy(buf, val, n);
++	buf[n] = '\0';
++	return 0;
++}
++
++int
++IOFindMediaByUUID(const char *uuid, char *bsdName, unsigned int bsdNameSize)
++{
++	if (!uuid || !uuid[0] || !bsdName || bsdNameSize == 0) {
++		return EINVAL;
++	}
++	OSDictionary *matching = IOService::serviceMatching("IOMedia");
++	OSDictionary *props = OSDictionary::withCapacity(1);
++	OSString *u = OSString::withCString(uuid);
++	if (!matching || !props || !u) {
++		OSSafeReleaseNULL(matching);
++		OSSafeReleaseNULL(props);
++		OSSafeReleaseNULL(u);
++		return ENOMEM;
++	}
++	props->setObject("UUID", u);
++	matching->setObject(gIOPropertyMatchKey, props);
++	u->release();
++	props->release();
++	IOService *service = IOService::waitForMatchingService(matching, 10ULL * kSecondScale);
++	matching->release();
++	if (!service) {
++		return ENOENT;
++	}
++	OSString *iostr = OSDynamicCast(OSString, service->getProperty(kIOBSDNameKey));
++	int err = iostr ? (strlcpy(bsdName, iostr->getCStringNoCopy(), bsdNameSize), 0) : ENOENT;
++	service->release();
++	return err;
++}
++
+ void
+ IOSetImageBoot(void)
+ {

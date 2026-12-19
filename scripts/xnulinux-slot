@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host A/B slot manager for xnulinux (/var/lib/xnulinux/slots.conf).
+
+Manages dual macOS system slots (A and B), each with its own kernel collection,
+static trustcache, APFS root snapshot name, and dedicated APFS Cryptex volume UUID.
+Supports trial boots (--try N) with automatic panic/failure rollback driven by
+scripts/xnulinux-boot.sh.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_CONF = "/var/lib/xnulinux/slots.conf"
+VALID_SLOTS = ("A", "B")
+SLOT_FIELDS = ("VERSION", "BUILD", "IMAGE", "TRUSTCACHE", "SNAPSHOT", "CRYPTEX_UUID")
+TOP_FIELDS = ("ACTIVE_SLOT", "GOOD_SLOT", "PENDING_SLOT", "TRIES_LEFT")
+
+
+def other_slot(slot: str) -> str:
+    return "B" if slot == "A" else "A"
+
+
+def load_conf(path: Path) -> dict[str, str]:
+    data: dict[str, str] = {
+        "ACTIVE_SLOT": "A",
+        "GOOD_SLOT": "A",
+        "PENDING_SLOT": "",
+        "TRIES_LEFT": "0",
+    }
+    for s in VALID_SLOTS:
+        data[f"SLOT_{s}_VERSION"] = ""
+        data[f"SLOT_{s}_BUILD"] = ""
+        data[f"SLOT_{s}_IMAGE"] = f"xnu/slots/{s}/kc.bin"
+        data[f"SLOT_{s}_TRUSTCACHE"] = f"xnu/slots/{s}/trustcache.bin"
+        data[f"SLOT_{s}_SNAPSHOT"] = ""
+        data[f"SLOT_{s}_CRYPTEX_UUID"] = ""
+    if not path.exists():
+        return data
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        data[k] = v
+    return data
+
+
+def format_val(v: str) -> str:
+    if not v:
+        return ""
+    if all(c.isalnum() or c in "._-/:@" for c in v):
+        return v
+    return shlex.quote(v)
+
+
+def save_conf(path: Path, data: dict[str, str]) -> None:
+    lines = [
+        "# xnulinux A/B slot configuration (managed by scripts/xnulinux-slot)",
+        "# Sourced directly by scripts/xnulinux-boot.sh when SLOTS_CONF is set.",
+    ]
+    for k in TOP_FIELDS:
+        lines.append(f"{k}={format_val(str(data.get(k, '')))}")
+    for s in VALID_SLOTS:
+        lines.append("")
+        for f in SLOT_FIELDS:
+            k = f"SLOT_{s}_{f}"
+            lines.append(f"{k}={format_val(str(data.get(k, '')))}")
+    text = "\n".join(lines) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".slots.conf.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def require_slot(slot: str) -> str:
+    s = slot.upper()
+    if s not in VALID_SLOTS:
+        sys.exit(f"xnulinux-slot: slot must be A or B (got {slot!r})")
+    return s
+
+
+def slot_ready(data: dict[str, str], slot: str, check_files: bool = True) -> tuple[bool, str]:
+    snap = data.get(f"SLOT_{slot}_SNAPSHOT", "")
+    cx = data.get(f"SLOT_{slot}_CRYPTEX_UUID", "")
+    img = data.get(f"SLOT_{slot}_IMAGE", "")
+    tc = data.get(f"SLOT_{slot}_TRUSTCACHE", "")
+    if not snap:
+        return False, f"slot {slot} has no SNAPSHOT configured"
+    if not cx:
+        return False, f"slot {slot} has no CRYPTEX_UUID configured"
+    if not img:
+        return False, f"slot {slot} has no IMAGE configured"
+    if not tc:
+        return False, f"slot {slot} has no TRUSTCACHE configured"
+    if check_files:
+        fw_img = Path("/lib/firmware") / img
+        if not fw_img.is_file() or fw_img.stat().st_size == 0:
+            return False, f"slot {slot} kernel collection missing: {fw_img}"
+        fw_tc = Path("/lib/firmware") / tc
+        if not fw_tc.is_file() or fw_tc.stat().st_size == 0:
+            return False, f"slot {slot} trustcache missing: {fw_tc}"
+    return True, ""
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    if not conf_path.exists():
+        print(f"No slot config at {conf_path} (run `scripts/xnulinux-slot init ...`).")
+        return 1
+    data = load_conf(conf_path)
+    active = data.get("ACTIVE_SLOT", "")
+    good = data.get("GOOD_SLOT", "")
+    pending = data.get("PENDING_SLOT", "")
+    tries = data.get("TRIES_LEFT", "0")
+    effective = pending or active
+    print(f"Config:   {conf_path}")
+    print(f"Boot:     Slot {effective}" + (f" (PENDING, tries_left={tries}, fallback={good})" if pending else f" (confirmed good={good})"))
+    print("")
+    for s in VALID_SLOTS:
+        tags = []
+        if s == active:
+            tags.append("ACTIVE")
+        if s == good:
+            tags.append("GOOD")
+        if s == pending:
+            tags.append(f"PENDING({tries})")
+        tag_str = f" [{' '.join(tags)}]" if tags else ""
+        ver = data.get(f"SLOT_{s}_VERSION", "") or "-"
+        bld = data.get(f"SLOT_{s}_BUILD", "") or "-"
+        snap = data.get(f"SLOT_{s}_SNAPSHOT", "") or "-"
+        cx = data.get(f"SLOT_{s}_CRYPTEX_UUID", "") or "-"
+        img = data.get(f"SLOT_{s}_IMAGE", "") or "-"
+        tc = data.get(f"SLOT_{s}_TRUSTCACHE", "") or "-"
+        ok, reason = slot_ready(data, s, check_files=True)
+        state = "ready" if ok else f"unready ({reason})"
+        print(f"Slot {s}{tag_str}: macOS {ver} ({bld}) — {state}")
+        print(f"  snapshot:   {snap}")
+        print(f"  cryptex:    {cx}")
+        print(f"  image:      /lib/firmware/{img}")
+        print(f"  trustcache: /lib/firmware/{tc}")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    data = load_conf(conf_path)
+    active = require_slot(args.active)
+    data["ACTIVE_SLOT"] = active
+    data["GOOD_SLOT"] = active
+    data["PENDING_SLOT"] = ""
+    data["TRIES_LEFT"] = "0"
+    if args.version is not None:
+        data[f"SLOT_{active}_VERSION"] = args.version
+    if args.build is not None:
+        data[f"SLOT_{active}_BUILD"] = args.build
+    if args.snapshot is not None:
+        data[f"SLOT_{active}_SNAPSHOT"] = args.snapshot
+    if args.cryptex_a is not None:
+        data["SLOT_A_CRYPTEX_UUID"] = args.cryptex_a
+    if args.cryptex_b is not None:
+        data["SLOT_B_CRYPTEX_UUID"] = args.cryptex_b
+    if args.image is not None:
+        data[f"SLOT_{active}_IMAGE"] = args.image
+    if args.trustcache is not None:
+        data[f"SLOT_{active}_TRUSTCACHE"] = args.trustcache
+    save_conf(conf_path, data)
+    print(f"Initialized {conf_path} with active/good Slot {active}.")
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    data = load_conf(conf_path)
+    s = require_slot(args.slot)
+    for field in SLOT_FIELDS:
+        val = getattr(args, field.lower(), None)
+        if val is not None:
+            data[f"SLOT_{s}_{field}"] = val
+    save_conf(conf_path, data)
+    print(f"Updated Slot {s} metadata in {conf_path}.")
+    return 0
+
+
+def cmd_switch(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    if not conf_path.exists():
+        sys.exit(f"xnulinux-slot: {conf_path} does not exist")
+    data = load_conf(conf_path)
+    target = require_slot(args.slot)
+    if args.try_count is not None and target == data["GOOD_SLOT"]:
+        sys.exit(f"xnulinux-slot: Slot {target} is GOOD_SLOT, the fallback of a trial boot: a trial boots the other "
+                 "slot (switch without --try to boot this one)")
+    if not args.force:
+        ok, reason = slot_ready(data, target, check_files=True)
+        if not ok:
+            sys.exit(f"xnulinux-slot: refusing switch to Slot {target}: {reason} (pass --force to override)")
+    if args.try_count is not None:
+        if args.try_count < 1:
+            sys.exit("xnulinux-slot: --try must be >= 1")
+        data["PENDING_SLOT"] = target
+        data["TRIES_LEFT"] = str(args.try_count)
+        save_conf(conf_path, data)
+        print(f"Armed trial boot of Slot {target} ({args.try_count} tries; fallback Slot {data['GOOD_SLOT']}).")
+        print("Restart xnulinux (`sudo systemctl restart xnulinux`) and run `scripts/xnulinux-slot mark-good` once verified.")
+    else:
+        data["ACTIVE_SLOT"] = target
+        data["GOOD_SLOT"] = target
+        data["PENDING_SLOT"] = ""
+        data["TRIES_LEFT"] = "0"
+        save_conf(conf_path, data)
+        print(f"Switched active/good slot to Slot {target}. Restart xnulinux to boot it.")
+    return 0
+
+
+def cmd_mark_good(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    if not conf_path.exists():
+        sys.exit(f"xnulinux-slot: {conf_path} does not exist")
+    data = load_conf(conf_path)
+    slot = require_slot(args.slot) if args.slot else (data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT"))
+    slot = require_slot(slot)
+    data["ACTIVE_SLOT"] = slot
+    data["GOOD_SLOT"] = slot
+    data["PENDING_SLOT"] = ""
+    data["TRIES_LEFT"] = "0"
+    save_conf(conf_path, data)
+    ver = data.get(f"SLOT_{slot}_VERSION", "")
+    bld = data.get(f"SLOT_{slot}_BUILD", "")
+    print(f"Confirmed Slot {slot} (macOS {ver} {bld}) as ACTIVE and GOOD.")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    if not conf_path.exists():
+        sys.exit(f"xnulinux-slot: {conf_path} does not exist")
+    data = load_conf(conf_path)
+    good = require_slot(data.get("GOOD_SLOT") or "A")
+    prev = data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT")
+    if prev == good and not data.get("PENDING_SLOT"):
+        target = other_slot(good)
+        ok, reason = slot_ready(data, target, check_files=True)
+        if not ok:
+            sys.exit(f"xnulinux-slot: already on GOOD slot {good} and Slot {target} is not ready ({reason})")
+        data["ACTIVE_SLOT"] = target
+        data["GOOD_SLOT"] = target
+        data["PENDING_SLOT"] = ""
+        data["TRIES_LEFT"] = "0"
+        save_conf(conf_path, data)
+        print(f"Switched back from Slot {good} to Slot {target}. Restart xnulinux to boot it.")
+        return 0
+    data["ACTIVE_SLOT"] = good
+    data["PENDING_SLOT"] = ""
+    data["TRIES_LEFT"] = "0"
+    save_conf(conf_path, data)
+    print(f"Rolled back pending Slot {prev} -> GOOD Slot {good}. Restart xnulinux to boot it.")
+    return 0
+
+
+def cmd_boot_failed(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    if not conf_path.is_file():
+        sys.exit(f"xnulinux-slot: no {conf_path}")
+    data = load_conf(conf_path)
+    boot_slot = args.slot.upper()
+    pending = data.get("PENDING_SLOT", "").upper()
+    good = data["GOOD_SLOT"].upper()
+    if not pending or pending != boot_slot:
+        return 0
+    tries = int(data["TRIES_LEFT"]) - 1
+    if tries <= 0:
+        data["ACTIVE_SLOT"] = good
+        data["PENDING_SLOT"] = ""
+        data["TRIES_LEFT"] = "0"
+        save_conf(conf_path, data)
+        print(
+            f"slot: pending Slot {boot_slot} failed (rc={args.rc}); auto-rolled back to GOOD Slot {good}",
+            file=sys.stderr,
+        )
+    else:
+        data["TRIES_LEFT"] = str(tries)
+        save_conf(conf_path, data)
+        print(
+            f"slot: pending Slot {boot_slot} failed (rc={args.rc}); {tries} tries left before rollback to Slot {good}",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_inactive(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    data = load_conf(conf_path)
+    active = data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT") or "A"
+    print(other_slot(require_slot(active)))
+    return 0
+
+
+def cmd_get(args: argparse.Namespace) -> int:
+    conf_path = Path(args.conf)
+    data = load_conf(conf_path)
+    print(data.get(args.key, ""))
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Manage xnulinux A/B macOS slots")
+    p.add_argument("--conf", default=os.environ.get("SLOTS_CONF", DEFAULT_CONF), help="Path to slots.conf")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show A/B slot status")
+    sub.add_parser("inactive", help="Print the currently inactive slot (A or B)")
+
+    pg = sub.add_parser("get", help="Print a raw key from slots.conf")
+    pg.add_argument("key")
+
+    pi = sub.add_parser("init", help="Initialize slots.conf for the current system")
+    pi.add_argument("--active", default="A", help="Active/good slot (default: A)")
+    pi.add_argument("--version", help="macOS version string (e.g. 27.2)")
+    pi.add_argument("--build", help="macOS build string (e.g. 26B123)")
+    pi.add_argument("--snapshot", help="Root APFS snapshot name for active slot")
+    pi.add_argument("--cryptex-a", help="APFS volume UUID for Cryptex-A")
+    pi.add_argument("--cryptex-b", help="APFS volume UUID for Cryptex-B")
+    pi.add_argument("--image", help="Firmware-relative kc.bin path")
+    pi.add_argument("--trustcache", help="Firmware-relative trustcache path")
+
+    ps = sub.add_parser("set", help="Update metadata fields for a slot")
+    ps.add_argument("slot", help="Slot A or B")
+    ps.add_argument("--version")
+    ps.add_argument("--build")
+    ps.add_argument("--image")
+    ps.add_argument("--trustcache")
+    ps.add_argument("--snapshot")
+    ps.add_argument("--cryptex-uuid", dest="cryptex_uuid")
+
+    psw = sub.add_parser("switch", help="Switch active slot (or arm a trial boot with --try N)")
+    psw.add_argument("slot", help="Target slot (A or B)")
+    psw.add_argument("--try", dest="try_count", type=int, default=None, help="Trial boot count before auto-rollback")
+    psw.add_argument("--force", action="store_true", help="Skip readiness checks (e.g. for testing rollback)")
+
+    pm = sub.add_parser("mark-good", help="Confirm current/pending slot as GOOD")
+    pm.add_argument("slot", nargs="?", help="Optional explicit slot (defaults to PENDING_SLOT or ACTIVE_SLOT)")
+
+    sub.add_parser("rollback", help="Roll back pending slot to GOOD_SLOT (or flip to the other slot)")
+
+    pf = sub.add_parser("_boot-failed", help=argparse.SUPPRESS)
+    pf.add_argument("slot")
+    pf.add_argument("rc")
+
+    args = p.parse_args()
+    handlers = {
+        "status": cmd_status,
+        "inactive": cmd_inactive,
+        "get": cmd_get,
+        "init": cmd_init,
+        "set": cmd_set,
+        "switch": cmd_switch,
+        "mark-good": cmd_mark_good,
+        "rollback": cmd_rollback,
+        "_boot-failed": cmd_boot_failed,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
