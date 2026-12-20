@@ -2685,6 +2685,199 @@ static void el0_patch_image(struct xnu_image *im)
 	}
 }
 
+static const struct fileset_entry_lc *fileset_find_entry(const struct xnu_image *im, const char *bundle_id)
+{
+	if (im->filetype != MH_FILESET)
+		return 0;
+	const struct mh64 *mh = (const void *)im->file;
+	const struct lc *l = (const void *)(im->file + sizeof(*mh));
+	const struct lc *end = (const void *)(im->file + sizeof(*mh) + mh->sizeofcmds);
+	for (u32_t fi = 0; fi < mh->ncmds && XNU_LC_OK(l, end);
+	     fi++, l = (const void *)((const char *)l + l->cmdsize)) {
+		if (l->cmd != LC_FILESET_ENTRY || l->cmdsize < sizeof(struct fileset_entry_lc))
+			continue;
+		const struct fileset_entry_lc *fe = (const void *)l;
+		if (fe->entry_id < fe->cmdsize &&
+		    x_str_bounded_eq((const char *)fe + fe->entry_id, fe->cmdsize - fe->entry_id, bundle_id))
+			return fe;
+	}
+	return 0;
+}
+
+static u64_t fileset_find_sym(const struct xnu_image *im, const struct fileset_entry_lc *fe, const char *sym_name)
+{
+	if (!fe || fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(struct mh64))
+		return 0;
+	const struct mh64 *cmh = (const void *)(im->file + fe->fileoff);
+	if (cmh->magic != MH_MAGIC_64 ||
+	    cmh->sizeofcmds > im->file_size - fe->fileoff - sizeof(*cmh) ||
+	    cmh->ncmds > cmh->sizeofcmds / sizeof(struct lc))
+		return 0;
+	const struct lc *cl = (const void *)(cmh + 1);
+	const struct lc *cend = (const void *)((const char *)cl + cmh->sizeofcmds);
+	for (u32_t ci = 0; ci < cmh->ncmds && XNU_LC_OK(cl, cend);
+	     ci++, cl = (const void *)((const char *)cl + cl->cmdsize)) {
+		if (cl->cmd != LC_SYMTAB || cl->cmdsize < sizeof(struct symtab_lc))
+			continue;
+		const struct symtab_lc *st = (const void *)cl;
+		if ((u64_t)st->symoff > im->file_size ||
+		    (u64_t)st->nsyms > (im->file_size - st->symoff) / sizeof(struct nlist64) ||
+		    (u64_t)st->stroff > im->file_size ||
+		    (u64_t)st->strsize > im->file_size - st->stroff)
+			return 0;
+		const struct nlist64 *nl = (const void *)(im->file + st->symoff);
+		const char *strs = (const char *)(im->file + st->stroff);
+		for (u32_t j = 0; j < st->nsyms; j++) {
+			if ((nl[j].n_type & 0xe0) || !nl[j].n_value || nl[j].n_strx >= st->strsize)
+				continue;
+			if (x_str_bounded_eq(strs + nl[j].n_strx, st->strsize - nl[j].n_strx, sym_name))
+				return nl[j].n_value;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+/*
+ * Fix two AppleUSBUserHCI.kext bugs in AppleUSBUserHCIRequest::update(const IOUSBHostCIMessage *)
+ * for IOUSBHostCIMessageTypeIsochronousTransfer (0x3b):
+ *   1. _bytesTransferred ([this, #124]) is never updated for 0x3b transfers, so finish() calls
+ *      clientBuffer->writeBytes(0, _bounceBuffer, 0) and copies 0 bytes back to user space for
+ *      any bounce-buffered ISOC IN transfer (all ReadIsochPipeAsync calls, e.g. bluetoothd SCO).
+ *   2. AppleUSBRequest::update() is never called after populating _transactionList[idx], so
+ *      AppleUSBIORequest::update() never copies completeCount/status/timeStamp back into the
+ *      legacy IOUSBHostIsochronousFrame list (leaving frActCount == 0 in ReadIsochPipeAsync).
+ *
+ * Hook the final `str w22, [x19, #120]` of the 0x3b case to a 15-instruction trampoline placed in
+ * zero-filled executable space right after AppleUSBUserHCI's __TEXT_EXEC segment.
+ */
+static void patch_apple_usb_user_hci_isoc(const struct xnu_image *im)
+{
+	const struct fileset_entry_lc *uhci_fe = fileset_find_entry(im, "com.apple.driver.usb.AppleUSBUserHCI");
+	const struct fileset_entry_lc *common_fe = fileset_find_entry(im, "com.apple.driver.usb.AppleUSBCommon");
+	if (!uhci_fe || !common_fe)
+		return;
+	u64_t update_unslid = fileset_find_sym(im, uhci_fe,
+		"__ZN22AppleUSBUserHCIRequest6updateEPK18IOUSBHostCIMessage");
+	u64_t base_update_unslid = fileset_find_sym(im, common_fe, "__ZN15AppleUSBRequest6updateEv");
+	if (!update_unslid || !base_update_unslid)
+		return;
+
+	/* Locate AppleUSBUserHCI's __TEXT_EXEC bounds to bound the scan and find the trailing cave. */
+	u64_t exec_lo = 0, exec_hi = 0;
+	const struct mh64 *umh = (const void *)(im->file + uhci_fe->fileoff);
+	const struct lc *ul = (const void *)(umh + 1);
+	const struct lc *uend = (const void *)((const char *)ul + umh->sizeofcmds);
+	for (u32_t ci = 0; ci < umh->ncmds && XNU_LC_OK(ul, uend);
+	     ci++, ul = (const void *)((const char *)ul + ul->cmdsize)) {
+		if (ul->cmd != LC_SEGMENT_64 || ul->cmdsize < sizeof(struct seg64))
+			continue;
+		const struct seg64 *s = (const void *)ul;
+		if ((s->initprot & 4) && s->vmsize) {
+			exec_lo = s->vmaddr;
+			exec_hi = s->vmaddr + s->vmsize;
+			break;
+		}
+	}
+	if (!exec_lo || update_unslid < exec_lo || update_unslid >= exec_hi)
+		return;
+
+	u64_t scan_bytes = exec_hi - update_unslid;
+	if (scan_bytes > 0xa00ULL)
+		scan_bytes = 0xa00ULL;
+	u64_t update_va, base_update_va;
+	if (!macho_va_to_loaded(im, update_unslid, scan_bytes, &update_va) ||
+	    !macho_va_to_loaded(im, base_update_unslid, 8, &base_update_va) ||
+	    (update_va & 3) || (base_update_va & 3) ||
+	    !va_in_loaded_segs_prot(im, update_va, scan_bytes, 5) ||
+	    !va_in_loaded_segs_prot(im, base_update_va, 8, 5))
+		return;
+	const u32_t *base_ins = (const u32_t *)base_update_va;
+	if (base_ins[0] != 0xd503245fU || base_ins[1] != 0xf9401000U) {
+		logs("xnu: skipping AppleUSBUserHCI isoc patch (unexpected AppleUSBRequest::update prologue)");
+		return;
+	}
+
+	/* Match exact 5-instruction sequence around `str w22, [x19, #120]` at end of case 0x3b. */
+	u32_t *ins = (u32_t *)update_va;
+	u64_t nwords = scan_bytes / 4;
+	u64_t hook_idx = 0;
+	unsigned matches = 0;
+	for (u64_t i = 0; i + 5 <= nwords; i++) {
+		if (ins[i + 0] == 0xf9000140U &&	/* str  x0,  [x10] */
+		    ins[i + 1] == 0x11000516U &&	/* add  w22, w8, #1 */
+		    ins[i + 2] == 0xb9007a76U &&	/* str  w22, [x19, #120] */
+		    ins[i + 3] == 0xf9400270U &&	/* ldr  x16, [x19] */
+		    ins[i + 4] == 0xdac11a30U) {	/* autda x16, x17 */
+			hook_idx = i + 2;
+			matches++;
+		}
+	}
+	if (matches != 1) {
+		logkv("xnu: skipping AppleUSBUserHCI isoc patch (pattern matches != 1)", matches);
+		return;
+	}
+
+	/* Find a 64-byte all-zero 16-byte-aligned cave right after AppleUSBUserHCI's __TEXT_EXEC. */
+	u64_t cave_unslid = (exec_hi + 15ULL) & ~15ULL;
+	u64_t cave_va = 0;
+	if (!macho_va_to_loaded(im, cave_unslid, 64, &cave_va) ||
+	    (cave_va & 15) || !va_in_loaded_segs_prot(im, cave_va, 64, 5)) {
+		logs("xnu: skipping AppleUSBUserHCI isoc patch (no executable cave after __TEXT_EXEC)");
+		return;
+	}
+	u32_t *cave = (u32_t *)cave_va;
+	for (unsigned i = 0; i < 16; i++) {
+		if (cave[i] != 0) {
+			logs("xnu: skipping AppleUSBUserHCI isoc patch (cave not zero-filled)");
+			return;
+		}
+	}
+
+	u64_t hook_va = update_va + hook_idx * 4;
+	long long d_hook = (long long)(cave_va - hook_va) >> 2;
+	long long d_call = (long long)(base_update_va - (cave_va + 44)) >> 2;
+	if (d_hook < -(1LL << 25) || d_hook >= (1LL << 25) ||
+	    d_call < -(1LL << 25) || d_call >= (1LL << 25)) {
+		logs("xnu: skipping AppleUSBUserHCI isoc patch (branch out of range)");
+		return;
+	}
+
+	/*
+	 * Trampoline (called via `bl` from `str w22, [x19, #120]`):
+	 *   x10 = &txnList[idx].timeStamp (+16), so [x10, #-8] = {offset, completeCount}.
+	 *   If completeCount != 0, bump _bytesTransferred ([x19, #124]) to max(cur, offset + completeCount).
+	 *   Then invoke AppleUSBRequest::update(x19) to mirror txnList[idx] -> _frameList[idx],
+	 *   restore x17 = x24 (PAC discriminator used by the next `autda x16, x17`), and return.
+	 */
+	const u32_t tramp[15] = {
+		0xd503245fU,						/* bti c */
+		0xb9007a76U,						/* str w22, [x19, #120] */
+		0x297f2548U,						/* ldp w8, w9, [x10, #-8] */
+		0x340000c9U,						/* cbz w9, +24 */
+		0x0b090108U,						/* add w8, w8, w9 */
+		0xb9407e69U,						/* ldr w9, [x19, #124] */
+		0x6b09011fU,						/* cmp w8, w9 */
+		0x54000049U,						/* b.ls +8 */
+		0xb9007e68U,						/* str w8, [x19, #124] */
+		0xa9bf7bffU,						/* stp xzr, x30, [sp, #-16]! */
+		0xaa1303e0U,						/* mov x0, x19 */
+		0x94000000U | ((u32_t)d_call & 0x03ffffffU),		/* bl AppleUSBRequest::update */
+		0xa8c17bffU,						/* ldp xzr, x30, [sp], #16 */
+		0xaa1803f1U,						/* mov x17, x24 */
+		0xd65f03c0U,						/* ret */
+	};
+	for (unsigned i = 0; i < 15; i++) {
+		cave[i] = tramp[i];
+		__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0" : : "r"(&cave[i]) : "memory");
+	}
+	ins[hook_idx] = 0x94000000U | ((u32_t)d_hook & 0x03ffffffU);	/* bl cave */
+	__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0" : : "r"(&ins[hook_idx]) : "memory");
+	__asm__ volatile("dsb ish\n\tisb" : : : "memory");
+	logkv("xnu: patched AppleUSBUserHCIRequest::update isoc IN at", hook_va);
+	logkv("xnu:   trampoline at", cave_va);
+}
+
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
 	if (img.filetype == MH_FILESET) {
@@ -2705,6 +2898,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	if (el0_mode)
 		el0_patch_image(&img);
+	if (img.filetype == MH_FILESET)
+		patch_apple_usb_user_hci_isoc(&img);
 	u64_t a_init = macho_sym(&img, "_arm_init"), a_hook = macho_sym(&img, "_linux64_hook"),
 	      a_slide = macho_sym(&img, "_linux64_slide"), a_el0 = macho_sym(&img, "_linux64_el0"),
 	      a_el0_caps = macho_sym(&img, "_linux64_el0_caps"),
