@@ -5,7 +5,8 @@
 # /var/log, /dev/dri, /dev/xnu-chan0, /sys/devices/system/cpu, /lib/modules) start under a temporary directory. sudo runs its command; make, insmod,
 # rmmod, dmesg, journalctl, systemctl are stand-ins. The stand-in insmod of xnu.ko "runs" as the real one does (it
 # returns when the run ends) and ends as its scenario says: by a halt, a panic, a stop, or by not loading at all. Its
-# hosted system shuts down when the stop types a shutdown into its console, unless the scenario is "deaf".
+# hosted system shuts down when the stop types a shutdown into its console, unless the scenario is "deaf" (nothing
+# typed ends it) or "blocked" (an app holds up loginwindow's shutdown; shutdown -h ends it).
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: xnulinux-boot.sh is for the Linux host (bash 4, GNU date, /proc)"; exit 0; }
 ! pgrep -f "insmod xnu-ko/xnu.ko" > /dev/null || { echo "skipped: a hosted system is being started on this machine"; exit 0; }
@@ -57,7 +58,7 @@ case $1 in 20) set -- 0.3;; 5) set -- 0.6;; 3|2|1) set -- 0.2;; esac	# the scrip
 PATH=${PATH#*:} exec sleep "$@"
 EOF
 stub timeout <<'EOF'
-[ "$1" != 5 ] || set -- 0.5 "${@:2}"	# the stop's wait for the console, shortened
+[ "$1" != 2 ] || set -- 0.5 "${@:2}"	# the stop's wait for the console, shortened
 PATH=${PATH#*:} exec timeout "$@"
 EOF
 stub dmesg <<'EOF'
@@ -102,12 +103,18 @@ refused) klog "fki: xnu: FKI caps 0x000000000000000c"; klog "fki: xnu: cannot re
   echo "insmod: ERROR: could not insert module $1: Unknown symbol in module" >&2; exit 1;;	# xnu.ko's init returned -2
 esac
 mkdir -p "$R/sys/module/xnu/parameters"; echo 0 > "$R/sys/module/xnu/parameters/stop_run"
-klog "fki: xnu: mode=3: the kernel collection"; klog "fki: darwin console: xnulinux# "
+klog "fki: xnu: mode=3: the kernel collection"
+klog "fki: xnu: contiguous DRAM at phys 0x0000000400000000"	# what the start waits for (without it, its whole 120 s)
+klog "fki: darwin console: xnulinux# "
 s=$SECONDS
 while :; do
   if [ "$(cat "$R/sys/module/xnu/parameters/stop_run" 2>/dev/null)" = 1 ]; then klog "fki: xnu: run stopped by the host (stop_run)"; exit 0; fi
   # (a regular file only: a FIFO stands for a console that takes nothing, and grep on it would wait for a writer)
-  if [ "$how" != deaf ] && [ -f "$R/dev/xnu-chan0" ] && grep -q 'event aevtshut.*|| shutdown -h now || halt$' "$R/dev/xnu-chan0"; then
+  if [ -f "$R/dev/xnu-chan0" ] && case $how in
+      deaf) false;;
+      blocked) grep -qx 'shutdown -h now || halt' "$R/dev/xnu-chan0";;
+      *) grep -q 'event aevtshut.*|| shutdown -h now || halt$' "$R/dev/xnu-chan0";;
+    esac; then
     klog "fki: xnu: the hosted system halted: run ended"; exit 0; fi	# the module stays loaded, as after any halt
   if [ -n "${after:-}" ] && [ $((SECONDS - s)) -ge "$after" ]; then
     case $how in
@@ -159,12 +166,21 @@ check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
 
-# ---- a stop when the hosted system does not shut down (STOP_WAIT s): a sync, then stop_run
-host deaf; boot
+# ---- a stop whose loginwindow shutdown an app holds up (STOP_WAIT s): shutdown -h
+host blocked; boot
 STOP_WAIT=1 boot stop; s=$?
-check 'stop, no shutdown within STOP_WAIT: status 0, xnu.ko unloaded, and says so' \
-  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^the hosted system did not shut down within 1 s: stopping it' "$T/out")" = 1 ]
-check '... after the shutdown, a sync typed into the hosted console' [ "$(sed -n 2p "$R/dev/xnu-chan0")" = sync -a "$(wc -l < "$R/dev/xnu-chan0")" = 2 ]
+check 'stop, loginwindow held up for STOP_WAIT: status 0, xnu.ko unloaded, and says so' \
+  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^the hosted system did not shut down within 1 s: shutdown -h' "$T/out")" = 1 ]
+check '... shutdown -h typed after the loginwindow line, and nothing more' \
+  [ "$(sed -n 2p "$R/dev/xnu-chan0")" = 'shutdown -h now || halt' -a "$(wc -l < "$R/dev/xnu-chan0")" = 2 ]
+check '... which ended the run: no stop_run' not grep -q 'run stopped by the host' "$T/klog"
+
+# ---- a stop when nothing typed ends the run (STOP_WAIT, then STOP_FORCE_WAIT s): a sync, then stop_run
+host deaf; boot
+STOP_WAIT=1 STOP_FORCE_WAIT=1 boot stop; s=$?
+check 'stop, no halt after either shutdown: status 0, xnu.ko unloaded, and says so' \
+  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^the hosted system did not halt within 1 s more: stopping it' "$T/out")" = 1 ]
+check '... after both shutdowns, a sync typed into the hosted console' [ "$(sed -n 3p "$R/dev/xnu-chan0")" = sync -a "$(wc -l < "$R/dev/xnu-chan0")" = 3 ]
 check '... and the run ended by stop_run' grep -q 'run stopped by the host (stop_run)' "$T/klog"
 host; boot
 STOP_WAIT=0 boot stop; s=$?
@@ -226,7 +242,8 @@ rm -f "$R/dev/xnu-chan0"; mkfifo "$R/dev/xnu-chan0"	# nobody reads it: a write t
 within 20 boot stop; s=$?
 check 'stop with a console that takes nothing: it does not wait for it, the run is stopped (status 0, xnu.ko unloaded)' \
   [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
-check '... and says the sync was not typed' grep -qx 'no sync typed into the hosted console: not taken within 5 s' "$T/out"
+check '... says the shutdown was not typed' grep -qx 'no shutdown typed into the hosted console: not taken within 2 s' "$T/out"
+check '... and types nothing more into a console that is gone' not grep -q '^no \(shutdown -h\|sync\) typed' "$T/out"
 rm -f "$R/dev/xnu-chan0"
 
 # ---- fki.ko not loaded at the start (its load at boot failed: after a kernel update it was the old kernel's)

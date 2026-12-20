@@ -8,13 +8,14 @@
 # Usage: xnulinux-boot.sh            boot it and return once XNU runs
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
-#        xnulinux-boot.sh stop       end it: a shutdown from inside, or after STOP_WAIT s a sync and a stop
+#        xnulinux-boot.sh stop       end it: a shutdown from inside, forced (shutdown -h) after STOP_WAIT s, cut after
+#                                    STOP_FORCE_WAIT s more
 #   with a start: --disk PATH (the disk, over any DISK), --disk2 PATH (the second disk, over any DISK2); any other argument
 #   is an error, and so is one beside stop
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
-#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)  STOP_WAIT (60: a stop's wait for the shutdown)
+#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)  STOP_WAIT (30)  STOP_FORCE_WAIT (15) (a stop's waits)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  DISK2 (none: a second disk, xnu.ko disk2=)
 #   SLOTS_CONF (none: the A/B slot file of scripts/xnulinux-slot, docs/ab-upgrade.md; its booted slot gives IMAGE, TRUSTCACHE,
@@ -64,31 +65,49 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from ins
     echo "no hosted system is running"; exit 0
   fi
   # typed into the hosted console (fki's channel 0, a root shell). A run that is over takes nothing (EPIPE), and one
-  # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s
-  typed() { local e; if e=$(printf '%s\n' "$2" | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then return 0; fi	# typed WHAT LINE
-    [ $? != 124 ] || e="not taken within 5 s"; echo "no $1 typed into the hosted console: ${e##*: }" >&2; return 1; }
-  # first a shutdown from inside, as the Apple menu's: loginwindow asks each app to quit (visible in the viewer; an app
-  # may hold it up), ends the session, and the run ends with "the hosted system halted". loginwindow's 'shut' Apple
-  # event ('rsdn' would show the shutdown dialog and its 60 s countdown), sent as the user logged in at the console. The
-  # console's channel is not 8-bit clean (UTF-8 broke the line's quoting), so the event's guillemets are printf escapes.
-  # No one logged in, or no loginwindow to take it: shutdown -h (launchd ends every process at once, no app's quit is
-  # seen); PureDarwin's zsh has neither, so halt. STOP_WAIT (60) s for it, then the old way: a sync and stop_run, which
-  # abandons XNU where it is, as a power cut would (STOP_WAIT=0: only that)
+  # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 2 s, then the
+  # console counts as gone and nothing more is typed (a ring with room takes a line at once)
+  typed() {	# typed WHAT LINE
+    local e rc=0; e=$(printf '%s\n' "$2" | sudo timeout 2 tee -a /dev/xnu-chan0 2>&1 >/dev/null) || rc=$?
+    [ $rc != 0 ] || return 0
+    [ $rc != 124 ] || e="not taken within 2 s"; echo "no $1 typed into the hosted console: ${e##*: }" >&2; return 1
+  }
+  running() { pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; }
+  ended_within() { local _; for _ in $(seq 1 $(($1 * 5))); do running || return 0; sleep 0.2; done; ! running; }	# SECONDS
+  # Three steps, each only when the one before did not end the run, the worst case about 70 s (the unit's
+  # TimeoutStopSec is 90):
+  # 1. A shutdown as the Apple menu's, STOP_WAIT (30) s: loginwindow asks each app to quit (visible in the viewer),
+  #    ends the session, and the run ends with "the hosted system halted". loginwindow's 'shut' Apple event ('rsdn'
+  #    would show the shutdown dialog and its 60 s countdown), sent as the user logged in at the console. The console's
+  #    channel is not 8-bit clean (UTF-8 broke the line's quoting), so the event's guillemets are printf escapes. No one
+  #    logged in, or no loginwindow to take it: shutdown -h at once; PureDarwin's zsh has neither, so halt. An app can
+  #    hold it up for good (a document to save, WeChat), which is what the next step is for.
+  # 2. shutdown -h, STOP_FORCE_WAIT (15) s: launchd ends every process at once and unmounts the volumes cleanly.
+  # 3. A sync, then stop_run, which abandons XNU where it is, as a power cut would. The first XNU CPU to make a host call
+  #    sees it and kicks the others there (stop_park), about a second in all; 15 s at most, after which the stop fails and
+  #    systemd's SIGTERM and SIGKILL of the loading insmod end the run the same way.
+  # STOP_WAIT=0: step 3 only.
   SHUTDOWN_LINE=$(cat <<'EOF'
 u=$(stat -f %u /dev/console 2>/dev/null); { [ "${u:-0}" != 0 ] && launchctl asuser "$u" sudo -u "#$u" osascript -e "$(printf 'tell application "loginwindow" to \302\253event aevtshut\302\273')"; } || shutdown -h now || halt
 EOF
 )
-  STOP_WAIT=${STOP_WAIT:-60}; halted=0
-  if [ "$STOP_WAIT" -gt 0 ] && typed shutdown "$SHUTDOWN_LINE"; then
-    for _ in $(seq 1 $((STOP_WAIT * 5))); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || { halted=1; break; }; sleep 0.2; done
-    [ $halted = 1 ] || echo "the hosted system did not shut down within $STOP_WAIT s: stopping it" >&2
+  STOP_WAIT=${STOP_WAIT:-30}; STOP_FORCE_WAIT=${STOP_FORCE_WAIT:-15}; console=1; ended=0
+  if [ "$STOP_WAIT" -gt 0 ]; then
+    if ! typed shutdown "$SHUTDOWN_LINE"; then console=0
+    elif ended_within "$STOP_WAIT"; then ended=1
+    else
+      echo "the hosted system did not shut down within $STOP_WAIT s: shutdown -h" >&2
+      if ! typed "shutdown -h" 'shutdown -h now || halt'; then console=0
+      elif ended_within "$STOP_FORCE_WAIT"; then ended=1
+      else echo "the hosted system did not halt within $STOP_FORCE_WAIT s more: stopping it" >&2
+      fi
+    fi
   fi
-  if [ $halted = 0 ]; then
-    if typed sync sync; then sleep 3; fi	# stopped all the same when the console takes nothing
+  if [ $ended = 0 ]; then
+    if [ $console = 1 ] && typed sync sync; then sleep 3; fi
     echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
+    ended_within 15 || echo "the run did not end within 15 s of stop_run" >&2
   fi
-  # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
-  for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
   sudo systemctl stop xnudrmd 2>/dev/null || true

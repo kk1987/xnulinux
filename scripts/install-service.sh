@@ -4,7 +4,7 @@
 # macOS as a system service. It starts at boot, is stopped cleanly (its disk synced) when the VM shuts down, and is
 # started again after a panic or a run that ended by itself; each run's kernel log is in /var/log/xnulinux/.
 #   sudo systemctl status xnulinux     journalctl -u xnulinux     settings: /etc/xnulinux.conf (then: systemctl restart xnulinux)
-#   scripts/install-service.sh remove    stop the hosted system (its disk synced first) and take the service away again
+#   scripts/install-service.sh remove    stop the hosted system (shut down from inside: xnulinux-boot.sh stop) and take the service away again
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 if [ "${1:-}" = remove ]; then
@@ -57,7 +57,8 @@ WorkingDirectory=$P
 ExecStart=$P/scripts/xnulinux-boot.sh --wait
 ExecStop=$P/scripts/xnulinux-boot.sh stop
 TimeoutStartSec=infinity
-TimeoutStopSec=180
+# xnulinux-boot.sh stop takes about 70 s at most (a shutdown, a forced one, then a cut)
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=10
 
