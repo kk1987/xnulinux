@@ -4,9 +4,10 @@
 // raw HCI user channel (HCI_CHANNEL_USER, so BlueZ lets go of it) and serves it over USB/IP as a USB Bluetooth
 // dongle, an ASUS USB-BT500 (0b05:190e), which macOS's bluetoothd accepts as an external controller. The guest's
 // sing-usbip client (usbci-host, AppleUSBUserHCI) imports it; HCI commands arrive as class requests on endpoint 0,
-// events leave on interrupt endpoint 0x81, ACL data goes both ways on bulk endpoints 0x02 and 0x82. The SCO
-// interface is described (bluetoothd checks its alternate settings) but carries no data: isochronous transfers are
-// refused, so there is no voice over SCO (a headset's microphone in calls).
+// events leave on interrupt endpoint 0x81, ACL data goes both ways on bulk endpoints 0x02 and 0x82, SCO data (the
+// voice of a headset in calls) on isochronous endpoints 0x03 and 0x83. The isochronous transfers complete one frame
+// (1 ms) after another, as on a real bus. SCO needs Linux's btusb to follow the links on the user channel, which it
+// does not do by itself (README.md).
 //
 // One guest at a time. The user channel stays open between guest sessions, so a guest restart doesn't reset the
 // chip. When the channel fails (the controller was removed or reset by Linux), the program exits for its service
@@ -62,6 +63,7 @@ const (
 
 	hciPktCmd = 0x01
 	hciPktACL = 0x02
+	hciPktSCO = 0x03
 	hciPktEvt = 0x04
 
 	// ASUS USB-BT500: on the list of USB dongles that macOS's bluetoothd drives
@@ -71,6 +73,10 @@ const (
 	busID = "99-1"
 
 	maxQueued = 256 // packets held for an endpoint while the guest has no transfer waiting on it
+
+	isoSlack = 20 * time.Millisecond
+
+	maxSCOQueued = 8192 // bytes of SCO data held for the guest, about half a second of a voice link
 )
 
 type sockaddrHCI struct {
@@ -296,6 +302,100 @@ type btServer struct {
 	hasGlobalRand  bool
 	injectOp       uint16
 	injectCC       chan byte
+
+	// SCO data from the controller, whole HCI packets, the first one partly sent
+	scoMu       sync.Mutex
+	scoIn       [][]byte
+	scoInBytes  int
+	scoOut      []byte // SCO data from the guest, not yet a whole HCI packet
+	scoTx       uint64
+	scoRx       uint64
+	scoDropped  uint64
+	scoGuestIn  uint64 // bytes the guest took in isochronous IN frames
+	scoGuestOut uint64 // bytes the guest sent in isochronous OUT frames
+}
+
+// logSCO logs the SCO traffic every few seconds while it moves (-v).
+func (s *btServer) logSCO() {
+	var last [5]uint64
+	for range time.Tick(5 * time.Second) {
+		s.scoMu.Lock()
+		cur := [5]uint64{s.scoTx, s.scoRx, s.scoDropped, s.scoGuestIn, s.scoGuestOut}
+		s.scoMu.Unlock()
+		if cur != last {
+			log.Printf("SCO: %d packets to the controller, %d from it, %d dropped; guest took %d bytes, sent %d",
+				cur[0], cur[1], cur[2], cur[3], cur[4])
+			last = cur
+		}
+	}
+}
+
+// queueSCO keeps a SCO packet from the controller for the guest's isochronous IN transfers, dropping the oldest
+// ones when the guest doesn't take them.
+func (s *btServer) queueSCO(pkt []byte) {
+	s.scoMu.Lock()
+	defer s.scoMu.Unlock()
+	s.scoRx++
+	s.scoIn = append(s.scoIn, pkt)
+	s.scoInBytes += len(pkt)
+	for s.scoInBytes > maxSCOQueued && len(s.scoIn) > 1 {
+		s.scoInBytes -= len(s.scoIn[0])
+		s.scoIn = s.scoIn[1:]
+		s.scoDropped++
+	}
+}
+
+// takeSCO fills an isochronous IN frame of up to n bytes from the controller's SCO data, as a stream: the guest
+// puts the packets together again by their headers.
+func (s *btServer) takeSCO(n int) []byte {
+	s.scoMu.Lock()
+	defer s.scoMu.Unlock()
+	var out []byte
+	for len(out) < n && len(s.scoIn) > 0 {
+		head := s.scoIn[0]
+		k := min(n-len(out), len(head))
+		out = append(out, head[:k]...)
+		s.scoInBytes -= k
+		if k == len(head) {
+			s.scoIn = s.scoIn[1:]
+		} else {
+			s.scoIn[0] = head[k:]
+		}
+	}
+	s.scoGuestIn += uint64(len(out))
+	return out
+}
+
+// sendSCO sends the whole HCI packets in the guest's isochronous OUT data to the controller.
+func (s *btServer) sendSCO(data []byte) {
+	s.scoMu.Lock()
+	s.scoGuestOut += uint64(len(data))
+	s.scoOut = append(s.scoOut, data...)
+	var pkts [][]byte
+	for len(s.scoOut) >= 3 && len(s.scoOut) >= 3+int(s.scoOut[2]) {
+		n := 3 + int(s.scoOut[2])
+		pkts = append(pkts, append([]byte{hciPktSCO}, s.scoOut[:n]...))
+		s.scoOut = s.scoOut[n:]
+	}
+	s.scoTx += uint64(len(pkts))
+	s.scoMu.Unlock()
+	for _, pkt := range pkts {
+		if err := s.hci.WritePacket(pkt); err != nil {
+			log.Printf("SCO to the controller: %v", err)
+		}
+	}
+}
+
+// resetSCO drops the SCO data in flight when the guest changes the SCO interface's setting, as a link comes or goes,
+// so that a partial packet can't misalign the next link's data.
+func (s *btServer) resetSCO(alt uint16) {
+	s.scoMu.Lock()
+	defer s.scoMu.Unlock()
+	if s.verbose {
+		log.Printf("SCO interface at alt %d: %d packets to the controller, %d from it, %d dropped so far",
+			alt, s.scoTx, s.scoRx, s.scoDropped)
+	}
+	s.scoIn, s.scoInBytes, s.scoOut = nil, 0, nil
 }
 
 func (s *btServer) pushEvent(payload []byte) {
@@ -376,6 +476,8 @@ func (s *btServer) readHCI() error {
 			default:
 				log.Printf("ACL queue full, %d bytes dropped", len(payload))
 			}
+		case hciPktSCO:
+			s.queueSCO(payload)
 		}
 	}
 }
@@ -545,6 +647,7 @@ func (s *btServer) handleImport(conn net.Conn) {
 			drained = true
 		}
 	}
+	s.resetSCO(0)
 
 	var rep bytes.Buffer
 	_ = binary.Write(&rep, binary.BigEndian, usbipVersion)
@@ -577,6 +680,104 @@ func writeRetSubmit(w io.Writer, wmu *sync.Mutex, seqNum uint32, status int32, d
 	return nil
 }
 
+type isoPacket struct {
+	offset, length, actual int
+}
+
+// writeRetSubmitIso completes an isochronous transfer: the data of its packets, packed, then their descriptors.
+func writeRetSubmitIso(w io.Writer, wmu *sync.Mutex, seqNum uint32, dir uint32, packets []isoPacket, data []byte) error {
+	actual := 0
+	for _, p := range packets {
+		actual += p.actual
+	}
+	buf := make([]byte, 48, 48+len(data)+16*len(packets))
+	binary.BigEndian.PutUint32(buf[0:4], retSubmit)
+	binary.BigEndian.PutUint32(buf[4:8], seqNum)
+	binary.BigEndian.PutUint32(buf[24:28], uint32(actual))
+	binary.BigEndian.PutUint32(buf[32:36], uint32(len(packets)))
+	if dir == dirIn {
+		buf = append(buf, data...)
+	}
+	for _, p := range packets {
+		buf = binary.BigEndian.AppendUint32(buf, uint32(p.offset))
+		buf = binary.BigEndian.AppendUint32(buf, uint32(p.length))
+		buf = binary.BigEndian.AppendUint32(buf, uint32(p.actual))
+		buf = binary.BigEndian.AppendUint32(buf, 0)
+	}
+	wmu.Lock()
+	defer wmu.Unlock()
+	_, err := w.Write(buf)
+	return err
+}
+
+type isoTransfer struct {
+	seq     uint32
+	dir     uint32
+	packets []isoPacket
+}
+
+// isoPipe completes an isochronous endpoint's transfers on a 1 ms frame clock, in order: completing them at once
+// would have the guest spin. The guest's client has one transfer of an endpoint on the wire at a time, so the clock
+// doesn't wait out the round trip: a transfer that comes in late completes at once, until the clock is more than
+// isoSlack behind (an idle endpoint) and starts again.
+type isoPipe struct {
+	mu      sync.Mutex
+	pending map[uint32]bool
+	ch      chan isoTransfer
+}
+
+func newIsoPipe() *isoPipe {
+	return &isoPipe{pending: make(map[uint32]bool), ch: make(chan isoTransfer, 1024)}
+}
+
+func (p *isoPipe) submit(t isoTransfer) bool {
+	p.mu.Lock()
+	p.pending[t.seq] = true
+	p.mu.Unlock()
+	select {
+	case p.ch <- t:
+		return true
+	default:
+		p.claim(t.seq)
+		return false
+	}
+}
+
+// claim takes a transfer for completion or unlinking, whichever comes first.
+func (p *isoPipe) claim(seq uint32) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.pending[seq] {
+		return false
+	}
+	delete(p.pending, seq)
+	return true
+}
+
+func (p *isoPipe) run(done <-chan struct{}, complete func(isoTransfer)) {
+	next := time.Now()
+	for {
+		var t isoTransfer
+		select {
+		case <-done:
+			return
+		case t = <-p.ch:
+		}
+		if now := time.Now(); next.Before(now.Add(-isoSlack)) {
+			next = now
+		}
+		next = next.Add(time.Duration(len(t.packets)) * time.Millisecond)
+		select {
+		case <-done:
+			return
+		case <-time.After(time.Until(next)):
+		}
+		if p.claim(t.seq) {
+			complete(t)
+		}
+	}
+}
+
 func writeRetUnlink(w io.Writer, wmu *sync.Mutex, seqNum uint32, status int32) error {
 	var hdr [48]byte
 	binary.BigEndian.PutUint32(hdr[0:4], retUnlink)
@@ -597,6 +798,23 @@ func (s *btServer) runDataSession(conn net.Conn) {
 	acl := &inPipe{name: "ACL in"}
 	done := make(chan struct{})
 	defer close(done)
+
+	scoOutPipe, scoInPipe := newIsoPipe(), newIsoPipe()
+	go scoOutPipe.run(done, func(t isoTransfer) {
+		for i := range t.packets {
+			t.packets[i].actual = t.packets[i].length
+		}
+		_ = writeRetSubmitIso(conn, &wmu, t.seq, dirOut, t.packets, nil)
+	})
+	go scoInPipe.run(done, func(t isoTransfer) {
+		var data []byte
+		for i := range t.packets {
+			chunk := s.takeSCO(t.packets[i].length)
+			t.packets[i].actual = len(chunk)
+			data = append(data, chunk...)
+		}
+		_ = writeRetSubmitIso(conn, &wmu, t.seq, dirIn, t.packets, data)
+	})
 
 	go func() {
 		for {
@@ -646,6 +864,7 @@ func (s *btServer) runDataSession(conn net.Conn) {
 			qmu.Lock()
 			found := evt.unlink(target) || acl.unlink(target)
 			qmu.Unlock()
+			found = found || scoOutPipe.claim(target) || scoInPipe.claim(target)
 			if found {
 				_ = writeRetSubmit(conn, &wmu, target, -int32(syscall.ECONNRESET), dirIn, nil)
 				_ = writeRetUnlink(conn, &wmu, seq, -int32(syscall.ECONNRESET))
@@ -668,9 +887,27 @@ func (s *btServer) runDataSession(conn net.Conn) {
 					return
 				}
 			}
+			var isoPkts []isoPacket
 			if numPkts > 0 { // isochronous packet descriptors
-				if _, err := io.CopyN(io.Discard, conn, int64(numPkts)*16); err != nil {
+				if numPkts > 1024 {
+					log.Printf("isochronous transfer of %d packets", numPkts)
 					return
+				}
+				raw := make([]byte, numPkts*16)
+				if _, err := io.ReadFull(conn, raw); err != nil {
+					return
+				}
+				for i := 0; i < numPkts; i++ {
+					d := raw[i*16:]
+					p := isoPacket{
+						offset: int(binary.BigEndian.Uint32(d[0:4])),
+						length: int(binary.BigEndian.Uint32(d[4:8])),
+					}
+					if p.offset < 0 || p.length < 0 || p.offset+p.length > max(bufLen, 0) {
+						log.Printf("isochronous packet %d out of its transfer", i)
+						return
+					}
+					isoPkts = append(isoPkts, p)
 				}
 			}
 
@@ -695,7 +932,18 @@ func (s *btServer) runDataSession(conn net.Conn) {
 				} else {
 					_ = writeRetSubmit(conn, &wmu, seq, 0, dirOut, outData)
 				}
-			default: // SCO (isochronous) and anything else
+			case ep == 3 && len(isoPkts) > 0:
+				pipe := scoInPipe
+				if dir == dirOut {
+					for _, p := range isoPkts {
+						s.sendSCO(outData[p.offset : p.offset+p.length])
+					}
+					pipe = scoOutPipe
+				}
+				if !pipe.submit(isoTransfer{seq: seq, dir: dir, packets: isoPkts}) {
+					_ = writeRetSubmit(conn, &wmu, seq, -int32(syscall.EAGAIN), dir, nil)
+				}
+			default:
 				_ = writeRetSubmit(conn, &wmu, seq, -int32(syscall.EPIPE), dir, nil)
 			}
 		default:
@@ -845,6 +1093,9 @@ func (s *btServer) handleEP0(conn net.Conn, wmu *sync.Mutex, seq, dir uint32, bu
 		if s.verbose {
 			log.Printf("SET_INTERFACE(%d, alt %d)", wIdx, wVal)
 		}
+		if wIdx == 1 {
+			s.resetSCO(wVal)
+		}
 		_ = writeRetSubmit(conn, wmu, seq, 0, dirOut, nil)
 	case (bmReqType == 0x80 || bmReqType == 0x81 || bmReqType == 0x82) && bReq == 0x00: // GET_STATUS
 		_ = writeRetSubmit(conn, wmu, seq, 0, dirIn, []byte{0x01, 0x00})
@@ -935,6 +1186,9 @@ func main() {
 		err := srv.readHCI()
 		log.Fatalf("hci%d: %v", srv.hciDev, err) // the service manager starts us again
 	}()
+	if srv.verbose {
+		go srv.logSCO()
+	}
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

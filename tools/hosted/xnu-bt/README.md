@@ -16,6 +16,7 @@ macOS: org.xnulinux.bt-usbip (usbci-host + libsingusbip) → AppleUSBUserHCI →
 | `main.go` | `xnu-bt-usbip`, the host side (Go, no dependencies) |
 | `xnu-bt-usbip.service` | its systemd unit, started and stopped with `xnulinux.service` |
 | `org.xnulinux.bt-usbip.plist` | the guest's LaunchDaemon that imports the controller |
+| `btusb-user-sco.patch` | Linux `btusb` patch so SCO links on `HCI_CHANNEL_USER` switch the USB isochronous altsetting |
 | `xnu-patches/0042-linux64-bluetoothd-usb-ble-adv.patch` | bluetoothd's patches for a third-party controller |
 
 ## How it works
@@ -23,7 +24,13 @@ macOS: org.xnulinux.bt-usbip (usbci-host + libsingusbip) → AppleUSBUserHCI →
 - `xnu-bt-usbip` takes the controller from Linux through a raw HCI user channel (BlueZ lets go of it) and serves it over
   USB/IP as an ASUS USB-BT500 (`0b05:190e`), one of the USB dongles that macOS's `bluetoothd` drives itself through
   `AppleUSBHostInterfaceUserClient` (macOS has no kernel Bluetooth transport since 12). HCI commands come as class
-  requests on endpoint 0, events go out on the interrupt endpoint, ACL data both ways on the bulk endpoints.
+  requests on endpoint 0, events go out on the interrupt endpoint, ACL data both ways on the bulk endpoints, and SCO
+  voice both ways on isochronous endpoints `0x03` / `0x83`.
+- For SCO voice (headset microphone and HFP calls), three pieces work together: Linux's `btusb` needs
+  `btusb-user-sco.patch` to follow SCO links on `HCI_CHANNEL_USER` and switch the controller's isochronous alternate
+  setting; `xnu-bt-usbip` bridges HCI SCO packets to the USB/IP isochronous endpoints on a 1 ms frame clock; and
+  `xnu.ko` patches `AppleUSBUserHCIRequest::update` at load time so `AppleUSBUserHCI` updates `_bytesTransferred` and
+  mirrors `_transactionList` into the legacy `IOUSBHostIsochronousFrame` list for `ReadIsochPipeAsync`.
 - In the guest, the USB/IP client of the USB passthrough (`usbci-host` with `libsingusbip.dylib`, on
   `AppleUSBUserHCI`) imports it, and imports it again whenever the host side comes back.
 - `bluetoothd` takes the dongle for a `THIRD_PARTY_DONGLE`. For that chipset it wants the internal controller's info in
@@ -76,10 +83,11 @@ controller's address; `journalctl -u xnu-bt-usbip` on the host shows `guest atta
 
 ## Limits
 
-- No voice over SCO: isochronous transfers are refused, so a headset's microphone in calls doesn't work. Music and
-  other A2DP audio go over ACL and work.
-- The patch matches one `bluetoothd`, the arm64e slice of 27.3 (26C62). On another macOS build `bluetoothd` runs
-  unpatched, and Bluetooth fails as it did before.
+- SCO voice over `HCI_CHANNEL_USER` requires the host kernel's `btusb` module to be built with `btusb-user-sco.patch`
+  (e.g. via DKMS); without it, stock `btusb` leaves the controller's isochronous interface at altsetting 0 and no SCO
+  packets cross the USB bus.
+- The `bluetoothd` patch matches one `bluetoothd`, the arm64e slice of 27.3 (26C62). On another macOS build `bluetoothd`
+  runs unpatched, and Bluetooth fails as it did before.
 - Not yet working: AirPods connecting on their own when worn, and switching between devices of the same Apple Account.
   The AirPods pair, but as a local pairing (`CloudPaired: No` in `wdutil info`), not through the iCloud pairing record.
 - `bluetoothd` sends a vendor command (`0xfd3c`) that the MT7925 fails with status 1; nothing seen depends on it.

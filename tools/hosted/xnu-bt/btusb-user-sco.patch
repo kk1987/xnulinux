@@ -1,0 +1,191 @@
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -1047,6 +1047,14 @@
+ 
+ 	unsigned int sco_num;
+ 	unsigned int air_mode;
++
++	/* SCO links seen on the HCI user channel (see btusb_uc_event()) */
++	spinlock_t uc_lock;
++	unsigned int uc_sco_num;
++	struct {
++		u16 handle;
++		unsigned int air_mode;
++	} uc_sco[3];
+ 	bool usb_alt6_packet_flow;
+ 	int isoc_altsetting;
+ 	int suspend_count;
+@@ -1278,11 +1286,119 @@
+ 	spin_unlock_irqrestore(&data->rxlock, flags);
+ }
+ 
++/* With the HCI user channel the core neither sees the SCO links come and go
++ * nor calls btusb_notify(), so the isochronous interface would stay at its
++ * zero bandwidth setting and no SCO data could pass. Follow the links in the
++ * traffic instead: the voice setting from the commands the user channel
++ * sends, the links from the controller's events.
++ */
++static void btusb_uc_update(struct hci_dev *hdev)
++{
++	struct btusb_data *data = hci_get_drvdata(hdev);
++
++	data->sco_num = data->uc_sco_num;
++	if (data->uc_sco_num)
++		data->air_mode = data->uc_sco[data->uc_sco_num - 1].air_mode;
++	schedule_work(&data->work);
++}
++
++static void btusb_uc_command(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btusb_data *data = hci_get_drvdata(hdev);
++	struct hci_command_hdr *hdr;
++	unsigned int off;
++	unsigned long flags;
++
++	if (!hci_dev_test_flag(hdev, HCI_USER_CHANNEL) ||
++	    hci_skb_pkt_type(skb) != HCI_COMMAND_PKT ||
++	    skb->len < HCI_COMMAND_HDR_SIZE)
++		return;
++
++	hdr = (void *)skb->data;
++	switch (le16_to_cpu(hdr->opcode)) {
++	case HCI_OP_RESET:
++		/* The controller drops its links without telling */
++		spin_lock_irqsave(&data->uc_lock, flags);
++		if (data->uc_sco_num) {
++			data->uc_sco_num = 0;
++			btusb_uc_update(hdev);
++		}
++		spin_unlock_irqrestore(&data->uc_lock, flags);
++		return;
++	case HCI_OP_WRITE_VOICE_SETTING:
++		off = 0;
++		break;
++	case HCI_OP_SETUP_SYNC_CONN:
++		off = offsetof(struct hci_cp_setup_sync_conn, voice_setting);
++		break;
++	case HCI_OP_ACCEPT_SYNC_CONN_REQ:
++		off = offsetof(struct hci_cp_accept_sync_conn_req, content_format);
++		break;
++	default:
++		return;
++	}
++
++	if (skb->len >= HCI_COMMAND_HDR_SIZE + off + 2)
++		hdev->voice_setting =
++			get_unaligned_le16(skb->data + HCI_COMMAND_HDR_SIZE + off);
++}
++
++static void btusb_uc_event(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btusb_data *data = hci_get_drvdata(hdev);
++	struct hci_event_hdr *hdr = (void *)skb->data;
++	void *ev = skb->data + HCI_EVENT_HDR_SIZE;
++	unsigned int len = skb->len - HCI_EVENT_HDR_SIZE;
++	unsigned long flags;
++	unsigned int i;
++	u16 handle;
++
++	if (!hci_dev_test_flag(hdev, HCI_USER_CHANNEL) ||
++	    skb->len < HCI_EVENT_HDR_SIZE)
++		return;
++
++	spin_lock_irqsave(&data->uc_lock, flags);
++	switch (hdr->evt) {
++	case HCI_EV_SYNC_CONN_COMPLETE: {
++		struct hci_ev_sync_conn_complete *cc = ev;
++
++		if (len < sizeof(*cc) || cc->status ||
++		    data->uc_sco_num == ARRAY_SIZE(data->uc_sco))
++			break;
++		i = data->uc_sco_num++;
++		data->uc_sco[i].handle = hci_handle(le16_to_cpu(cc->handle));
++		/* As hci_sync_conn_complete_evt(): transparent, else CVSD */
++		data->uc_sco[i].air_mode = cc->air_mode == 0x03 ?
++					   HCI_NOTIFY_ENABLE_SCO_TRANSP :
++					   HCI_NOTIFY_ENABLE_SCO_CVSD;
++		btusb_uc_update(hdev);
++		break;
++	}
++	case HCI_EV_DISCONN_COMPLETE: {
++		struct hci_ev_disconn_complete *dc = ev;
++
++		if (len < sizeof(*dc) || dc->status)
++			break;
++		handle = hci_handle(le16_to_cpu(dc->handle));
++		for (i = 0; i < data->uc_sco_num; i++) {
++			if (data->uc_sco[i].handle != handle)
++				continue;
++			data->uc_sco[i] = data->uc_sco[--data->uc_sco_num];
++			btusb_uc_update(hdev);
++			break;
++		}
++		break;
++	}
++	}
++	spin_unlock_irqrestore(&data->uc_lock, flags);
++}
++
+ static int btusb_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+ {
+ 	struct btusb_data *data = hci_get_drvdata(hdev);
+ 	int err;
+ 
++	btusb_uc_event(hdev, skb);
+ 	err = data->recv_event(hdev, skb);
+ 
+ 	if (data->intr_interval) {
+@@ -2109,6 +2225,8 @@
+ 	usb_kill_anchored_urbs(&data->tx_anchor);
+ }
+ 
++static inline int __set_isoc_interface(struct hci_dev *hdev, int altsetting);
++
+ static int btusb_close(struct hci_dev *hdev)
+ {
+ 	struct btusb_data *data = hci_get_drvdata(hdev);
+@@ -2126,6 +2244,18 @@
+ 
+ 	btusb_stop_traffic(data);
+ 
++	/* Links of a user channel end with it; give the isochronous bandwidth
++	 * back as btusb_work() would.
++	 */
++	if (data->uc_sco_num) {
++		data->uc_sco_num = 0;
++		data->sco_num = 0;
++		if (data->isoc && data->isoc_altsetting)
++			__set_isoc_interface(hdev, 0);
++		if (test_and_clear_bit(BTUSB_DID_ISO_RESUME, &data->flags))
++			usb_autopm_put_interface(data->isoc ? data->isoc : data->intf);
++	}
++
+ 	/* rx_work must only be canceled once the URBs that can rearm it are
+ 	 * gone, and it must be canceled synchronously since btusb_disconnect()
+ 	 * frees the btusb_data it dereferences right after hci_unregister_dev().
+@@ -2308,6 +2438,8 @@
+ 
+ 	BT_DBG("%s", hdev->name);
+ 
++	btusb_uc_command(hdev, skb);
++
+ 	switch (hci_skb_pkt_type(skb)) {
+ 	case HCI_COMMAND_PKT:
+ 		urb = alloc_ctrl_urb(hdev, skb);
+@@ -2767,6 +2899,8 @@
+ 
+ 	BT_DBG("%s", hdev->name);
+ 
++	btusb_uc_command(hdev, skb);
++
+ 	switch (hci_skb_pkt_type(skb)) {
+ 	case HCI_COMMAND_PKT:
+ 		if (btintel_test_flag(hdev, INTEL_BOOTLOADER)) {
+@@ -4262,6 +4396,7 @@
+ 	init_usb_anchor(&data->diag_anchor);
+ 	init_usb_anchor(&data->ctrl_anchor);
+ 	spin_lock_init(&data->rxlock);
++	spin_lock_init(&data->uc_lock);
+ 
+ 	data->recv_event = hci_recv_frame;
+ 	data->recv_bulk = btusb_recv_bulk;
