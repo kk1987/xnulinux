@@ -214,16 +214,24 @@ class Kext:
         out, off = where
         return out.addr + off
 
-    def vtable(self):
-        """The address of the vtable of the spec's `vtable` class (the C++ class of this kext whose superclass is in
-        another kext), or None."""
-        vt = self.spec.get('vtable')
+    def vtable(self, vt=None):
+        """The address of the vtable of `vt` (default: the spec's `vtable` class, the C++ class of this kext whose
+        superclass is in another kext), or None."""
+        if vt is None:
+            vt = self.spec.get('vtable')
         if not vt:
             return None
         name = f'__ZTV{len(vt["class"])}{vt["class"]}'
         if name not in self.globals:
             raise LinkError(f'{self.spec["bundle"]}: no vtable {name}')
         return self.addr_of(self.globals[name])
+
+    def vtable_specs(self):
+        if self.spec.get('vtables'):
+            return list(self.spec['vtables'])
+        if self.spec.get('vtable'):
+            return [self.spec['vtable']]
+        return []
 
     def link(self, resolve, inherited=None):
         """Resolves every relocation (`resolve(name)`: the address of a symbol outside this kext, or None) and returns
@@ -329,14 +337,25 @@ class Kext:
                         raise LinkError(f'{o.path}: relocation type {typ} at {s.sectname}+{raddr:#x}')
                     addend = 0
         if pending:
-            vt = self.vtable()
+            vts = [(vt, self.vtable(vt)) for vt in self.vtable_specs()]
             for place, name, f, add in pending:
-                j = (place - vt - 16) // 8 if vt is not None else -1
-                t = inherited(j) if j >= 0 and (place - vt) % 8 == 0 and inherited else None
-                if t is None:
+                res = None
+                for vt, vt_addr in vts:
+                    if vt_addr is not None and place >= vt_addr + 16 and (place - vt_addr) % 8 == 0:
+                        j = (place - vt_addr - 16) // 8
+                        if j < vt['slots'] and inherited:
+                            res = inherited(vt['class'], j) if callable(inherited) else None
+                            if res is not None:
+                                if isinstance(res, Fixup):
+                                    f.target = (res.target + add) & 0xffffffffffffffff
+                                    if vt.get('inherit_pac'):
+                                        f.key, f.div, f.addr_div = res.key, res.div, res.addr_div
+                                else:
+                                    f.target = (res + add) & 0xffffffffffffffff
+                                break
+                if res is None:
                     unresolved.add(name)
                     continue
-                f.target = (t + add) & 0xffffffffffffffff
                 fixups[place] = f
         # the GOT
         if self.got:

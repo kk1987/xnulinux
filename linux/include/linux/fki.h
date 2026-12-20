@@ -234,7 +234,7 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
  * any CPU; the foreign kernel has one reader and one writer in a channel at a time.
  */
-#define FKI_CHANNELS 2
+#define FKI_CHANNELS 3
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
 #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
 /* The foreign kernel's end: 0, -EBUSY when it is open already, -ENODEV when there is no such channel. */

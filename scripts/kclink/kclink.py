@@ -384,9 +384,8 @@ def main():
     kept_syms = {}
     native_linked = {}
 
-    def base_vtable(spec):
-        """The address of the spec's `vtable` superclass's vtable, in the kept or already-linked native kext that has it."""
-        vt = spec['vtable']
+    def base_vtable(spec, vt):
+        """The address of `vt`'s superclass's vtable, in the kept or already-linked native kext that has it."""
         name = f'__ZTV{len(vt["base"])}{vt["base"]}'
         if vt['base_kext'] in keep:
             if vt['base_kext'] not in kept_syms:
@@ -426,44 +425,54 @@ def main():
     natives = {}
     linked = []
     for spec, kx in specs:
+        vts = kx.vtable_specs()
+        bvts = {}
         inherited = None
-        if spec.get('vtable'):
-            bvt = base_vtable(spec)
-            inherited = lambda j, bvt=bvt: slot(bvt, j)     # noqa: E731
+        if vts:
+            for vt in vts:
+                bvts[vt['class']] = base_vtable(spec, vt)
+            inherited = lambda cls, j, bvts=bvts: slot_fixup(bvts[cls], j) if cls in bvts else None  # noqa: E731
         try:
             r = kx.link(resolve, inherited)
         except kextld.LinkError as e:
             fail(str(e))
-        if spec.get('vtable'):
+        own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
+        for vt in vts:
             # the slots this kext does not override must be its superclass's: a header that does not match the
             # superclass the collection has shows here
-            vt, nvt = spec['vtable'], kx.vtable()
+            bvt, nvt = bvts[vt['class']], kx.vtable(vt)
             # the spec's slot count is the superclass's own in this collection: a superclass that gained virtual methods
             # (macOS 27.3's IOMobileFramebuffer is larger) has slots the check below would not look at
             real = max((j for j in range(bvt[1]) if slot(bvt, j) is not None), default=-1) + 1
             if vt['slots'] != real:
                 fail(f'{spec["bundle"]}: the spec says {vt["base"]}\'s vtable has {vt["slots"]} slots, this collection\'s has {real}')
-            own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
             bad = []
+            bad_pac = []
             for j in range(vt['slots']):
                 if j in vt.get('ignore_slots', []):
                     continue
                 f = r['fixups'].get(nvt + 16 + 8 * j)
                 t = f.target if f else None
+                bf = slot_fixup(bvt, j)
+                is_override = t is not None and any(a <= t < b for a, b in own)
+                if not is_override and vt.get('inherit_pac') and f and bf and t == bf.target:
+                    f.key, f.div, f.addr_div = bf.key, bf.div, bf.addr_div
                 # a slot's pointer is signed by the mangled name of the method that first declared it: an override
                 # whose declaration is spelled differently from the superclass's fails authentication when called.
-                # Reported, not refused: XnuDisplay's 26.5-derived header has such slots that nothing calls.
-                bf = slot_fixup(bvt, j)
                 if f and bf and (f.key, f.div) != (bf.key, bf.div):
                     print(f'vtable check {vt["class"]} slot {j}: signed key {f.key} diversity {f.div:#x}, '
                           f'{vt["base"]}\'s key {bf.key} diversity {bf.div:#x}')
-                if t is not None and any(a <= t < b for a, b in own):
+                    if is_override and vt.get('strict_pac'):
+                        bad_pac.append(j)
+                if is_override:
                     continue
                 if t != slot(bvt, j):
                     bad.append(j)
             print(f'vtable check {vt["class"]} vs {vt["base"]}: {len(bad)} problem slots')
             if bad:
                 fail(f'{spec["bundle"]}: slots {bad[:20]} of {vt["class"]}\'s vtable are not {vt["base"]}\'s')
+            if bad_pac:
+                fail(f'{spec["bundle"]}: overridden slots {bad_pac[:20]} of {vt["class"]}\'s vtable have PAC mismatch vs {vt["base"]}')
         for va, f in r['fixups'].items():
             fixups[va - hdr] = f
         natives.update(r['symbols'])
