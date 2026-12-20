@@ -85,9 +85,15 @@ controller's address; `journalctl -u xnu-bt-usbip` on the host shows `guest atta
 
 - SCO voice over `HCI_CHANNEL_USER` requires the host kernel's `btusb` module to be built with `btusb-user-sco.patch`
   (e.g. via DKMS); without it, stock `btusb` leaves the controller's isochronous interface at altsetting 0 and no SCO
-  packets cross the USB bus.
+  packets cross the USB bus. The patch is against `btusb_main.c` of 7.3.8; a DKMS package of it should be pinned to
+  that kernel (`BUILD_EXCLUSIVE_KERNEL`) rather than rebuilt from the same source for a newer one.
+- In calls (HFP), the headset's microphone works but nothing plays in the headset. The voice does reach the MT7925:
+  correct handle, 48-byte packets on altsetting 2, the guest's audio inside. The controller doesn't put it on the
+  air. Linux's own BlueZ and PipeWire on the same machine get the same silence with CVSD and with mSBC, so it is the
+  controller (or its firmware), not this bridge. With SCO flow control on, the MT7925 reports no completed SCO
+  packets at all.
 - The `bluetoothd` patch matches one `bluetoothd`, the arm64e slice of 27.3 (26C62). On another macOS build `bluetoothd`
   runs unpatched, and Bluetooth fails as it did before.
-- Not yet working: AirPods connecting on their own when worn, and switching between devices of the same Apple Account.
-  The AirPods pair, but as a local pairing (`CloudPaired: No` in `wdutil info`), not through the iCloud pairing record.
+- AirPods connect on their own when worn, but don't switch between devices of the same Apple Account: they pair as
+  a local pairing (`CloudPaired: No` in `wdutil info`), not through the iCloud pairing record.
 - `bluetoothd` sends a vendor command (`0xfd3c`) that the MT7925 fails with status 1; nothing seen depends on it.
