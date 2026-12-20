@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: MIT -->
+<!-- The guest side of tools/hosted/xnu-bt: imports the host's Bluetooth controller from xnu-bt-usbip, and imports it
+     again whenever the host side comes back. usbci-host and libsingusbip.dylib are the USB/IP client of the USB
+     passthrough (README.md). Install as /Library/LaunchDaemons/org.xnulinux.bt-usbip.plist, root:wheel 644. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.xnulinux.bt-usbip</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/usbci-host</string>
+		<string>/usr/local/lib/libsingusbip.dylib</string>
+		<string>run</string>
+		<string>-c</string>
+		<string>192.168.77.1:3242</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>3</integer>
+	<key>StandardOutPath</key>
+	<string>/var/log/xnu-bt-usbip.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/xnu-bt-usbip.log</string>
+</dict>
+</plist>

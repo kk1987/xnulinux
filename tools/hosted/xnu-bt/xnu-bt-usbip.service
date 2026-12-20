@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# The host's Bluetooth controller in the hosted macOS, while it runs (tools/hosted/xnu-bt/README.md). A system unit
+# that starts and stops with xnulinux.service; Linux has the controller back when it stops:
+#   go -C tools/hosted/xnu-bt build -o /tmp/xnu-bt-usbip . && sudo install -m 755 /tmp/xnu-bt-usbip /usr/local/bin/
+#   sudo install -m 644 tools/hosted/xnu-bt/xnu-bt-usbip.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable xnu-bt-usbip && sudo systemctl start xnu-bt-usbip
+#
+# USB/IP has no authentication and 192.168.77.1 may be reachable from the LAN, so only the guest may connect.
+[Unit]
+Description=xnulinux: the host's Bluetooth controller for the hosted macOS (USB/IP, 192.168.77.1:3242)
+After=xnulinux.service
+BindsTo=xnulinux.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/xnu-bt-usbip -listen 192.168.77.1:3242 -hci 0
+Restart=always
+RestartSec=3
+IPAddressDeny=any
+IPAddressAllow=192.168.77.77
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+RestrictAddressFamilies=AF_BLUETOOTH AF_INET AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=xnulinux.service
