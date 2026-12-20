@@ -16,6 +16,7 @@ macOS: org.xnulinux.bt-usbip (usbci-host + libsingusbip) → AppleUSBUserHCI →
 | `main.go` | `xnu-bt-usbip`, the host side (Go, no dependencies) |
 | `xnu-bt-usbip.service` | its systemd unit, started and stopped with `xnulinux.service` |
 | `org.xnulinux.bt-usbip.plist` | the guest's LaunchDaemon that imports the controller |
+| `xnu-bt-input-guard.m`, `org.xnulinux.bt-input-guard.plist` | a guest agent that keeps the default input off Bluetooth headsets (Limits) |
 | `btusb-user-sco.patch` | Linux `btusb` patch so SCO links on `HCI_CHANNEL_USER` switch the USB isochronous altsetting |
 | `xnu-patches/0042-linux64-bluetoothd-usb-ble-adv.patch` | bluetoothd's patches for a third-party controller |
 
@@ -78,6 +79,15 @@ mkdir -p /etc/bluetool && touch /etc/bluetool/SkipBluetoothAutomaticFirmwareUpda
 `BlueTool` from trying to load Apple firmware into the controller; they were set while this was brought up, and whether
 `bluetoothd` still needs them was not checked.
 
+And, since the MT7925 doesn't transmit HCI SCO voice (Limits), the input guard, in the guest as root:
+
+```sh
+clang -O2 -fobjc-arc -framework Foundation -framework CoreAudio -o /tmp/xnu-bt-input-guard xnu-bt-input-guard.m
+install -m 755 -o root -g wheel /tmp/xnu-bt-input-guard /usr/local/bin/
+install -m 644 -o root -g wheel org.xnulinux.bt-input-guard.plist /Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u <user>) /Library/LaunchAgents/org.xnulinux.bt-input-guard.plist
+```
+
 Check: `system_profiler SPBluetoothDataType` shows `State: On`, `Chipset: THIRD_PARTY_DONGLE` and the host
 controller's address; `journalctl -u xnu-bt-usbip` on the host shows `guest attached`. `-v` logs every HCI command.
 
@@ -92,6 +102,10 @@ controller's address; `journalctl -u xnu-bt-usbip` on the host shows `guest atta
   air. Linux's own BlueZ and PipeWire on the same machine get the same silence with CVSD and with mSBC, so it is the
   controller (or its firmware), not this bridge. With SCO flow control on, the MT7925 reports no completed SCO
   packets at all.
+  macOS makes a headset the default input when it connects, and System Settings > Sound > Input opens the default
+  input for its level meter, so just opening that pane would cut the headset's sound. `xnu-bt-input-guard` puts the
+  default input back on the previous (non-Bluetooth) one whenever it becomes a Bluetooth device, so the headset stays
+  on A2DP; an app that opens the headset's microphone by name still switches it to HFP.
 - The `bluetoothd` patch matches one `bluetoothd`, the arm64e slice of 27.3 (26C62). On another macOS build `bluetoothd`
   runs unpatched, and Bluetooth fails as it did before.
 - AirPods connect on their own when worn, but don't switch between devices of the same Apple Account: they pair as
