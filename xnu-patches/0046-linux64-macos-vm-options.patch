@@ -1,0 +1,36 @@
+From: xnulinux
+Subject: [PATCH] linux64: the VM options of a Mac
+
+MASTER.arm64.bcm2837 began as MASTER.arm64.iPhoneOS and kept its
+VM_BASE: jetsam, freeze, vps_dynamic_prio, phantom_cache,
+config_secluded_memory, config_cs_validation_bitmap and
+config_map_ranges, and no encrypted_swap. On the hosted Mac that means
+iOS memory policy: under pressure memorystatus kills processes where
+a Mac would swap; CONFIG_FREEZE adds the freezer's swap budget to the
+compressor's kernel VA reservation; and swap, when there is any, is
+not encrypted although vm.swapusage says "(encrypted)".
+
+Take VM_BASE from MASTER.arm64.MacOSX. encrypted_swap uses per-boot
+keys through corecrypto's AES-XTS, with no SEP. The DroidVM stub for
+compressor_is_thrashing is read only under CONFIG_JETSAM now (as in
+the OnePlus Pad 2 Pro port's config-adopt-macos-vm-options patch).
+
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -90,3 +90,3 @@
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2860,7 +2860,9 @@
+ 	/*
+ 	 * Thrashing detection disabled.
+ 	 */
++#if CONFIG_JETSAM
+ 	bool compressor_is_thrashing = false; /* port: still read after the label below */
++#endif /* CONFIG_JETSAM */
+ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
+ 
+ 	bool compressor_is_thrashing = vm_compressor_is_thrashing();

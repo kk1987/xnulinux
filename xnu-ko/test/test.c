@@ -798,7 +798,7 @@ static int boot_data(uint64_t image_end)
 		arg(line, "debug", "0x8");
 		arg(line, "linux64_vm16k", want.vm16k ? "1" : 0);	/* arm_init: 16 KB VM pages */
 		if (xr_bootarg(line, "vm_compression_limit", err, sizeof(err)))	/* in VM pages */
-			CK(strtoull(err, 0, 10) * (want.vm16k ? 16384 : 4096) == 6ULL << 30, "vm_compression_limit=%s is not 6 GB of %d KB pages", err,
+			CK(strtoull(err, 0, 10) * (want.vm16k ? 16384 : 4096) == 14ULL << 30, "vm_compression_limit=%s is not 14 GB of %d KB pages", err,
 			    want.vm16k ? 16 : 4);
 		else CK(0, "the command line has no vm_compression_limit");
 		arg(line, "rd", want.md0 ? "md0" : 0);			/* IOFindBSDRoot */

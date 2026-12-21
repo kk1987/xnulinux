@@ -371,10 +371,12 @@ module_param(region_info, charp, 0444);
 static unsigned long ecid;
 module_param(ecid, ulong, 0444);
 
-/* the compressor's limit is in VM pages: 6 GB either way */
+/* The compressor's limit is in VM pages, 14 GiB either way: its kernel VA, in the fixed window it shares with zones
+ * (16 GiB, xnu-patches/0047) and the kmem ranges. With 6 GiB (about 79,000 segments) 12 GiB of RAM ran the compressor
+ * out before its swap threshold, and the guest stalled instead of swapping. */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
-static const char *cmdline_4k = " vm_compression_limit=1572864";
-static const char *cmdline_16k = " vm_compression_limit=393216 linux64_vm16k=1";
+static const char *cmdline_4k = " vm_compression_limit=3670016";
+static const char *cmdline_16k = " vm_compression_limit=917504 linux64_vm16k=1";
 /* vm16k=1 (the default): XNU's VM pages are 16 KB, as on a Mac, over the host's 4 KB translation granule (XNU's
  * PAGE_RATIO 4): a quarter of the page faults of 4 KB pages; vm16k=0 gives 4 KB VM pages */
 static int vm16k = 1;
