@@ -71,11 +71,14 @@ com.apple.driver.AppleUSBAudio
 # demand; PPP/L2TP VPNs; the 802.11 family (no Wi-Fi device yet, for a virtual one later);
 # IOUserEthernet for virtual network interfaces, BootCache. Bluetooth HID (AppleBluetoothHIDKeyboard, -HIDMouse,
 # -Multitouch, -Remote, IOBluetoothHIDDriver) waits for a Bluetooth controller in the hosted system: their 90 KiB of
-# prelink info do not fit below the kernel's __DATA with 4096 CPU slots. Not kept: EndpointSecurity (its MAC policy hook faults
-# on a PAC failure in mac_proc_notify_service_port_derive as launchd starts); and, as they cannot be: smbfs, tmpfs,
+# prelink info do not fit below the kernel's __DATA with 4096 CPU slots. Not kept, as they cannot be: smbfs, tmpfs,
 # udf and webdav sit, like nfs and com.apple.kext.triggers, inside the kernel's __TEXT_EXEC once the hosted kernel
 # outgrows Apple's; autofs links against Apple's triggers, which the collection builds from source instead (see nfs
 # in vm-xnu-rebuild.sh)
+# EndpointSecurity, for endpointsecurityd and xprotectd (without it they exit every 30 and 10 s): its MAC policy fills
+# Darwin 26's service port derive check, which xnu-patches/0044 restores (before it the hook faulted on a PAC failure
+# as launchd started)
+com.apple.iokit.EndpointSecurity
 com.apple.driver.AppleGameControllerPersonality
 com.apple.iokit.IOGameControllerFamily
 com.apple.driver.AppleHIDKeyboard
