@@ -174,13 +174,6 @@ void fki_thread_wait(const volatile unsigned long *flag)
 }
 EXPORT_SYMBOL(fki_thread_wait);
 
-void fki_thread_wake(void *thread)
-{
-	if (thread)
-		wake_up_process(thread);
-}
-EXPORT_SYMBOL(fki_thread_wake);
-
 void fki_msleep(unsigned int ms)
 {
 	unsigned long t = msecs_to_jiffies(ms) + 1;
@@ -196,6 +189,26 @@ struct fki_runs {
 	void (*fn)(void *);
 	void *arg;
 };
+
+/*
+ * A wakeup, from any context: called on the foreign kernel's stack, it runs on one of Linux's, as the scheduler's call
+ * tree is not for the rest of a stack that is already deep in the foreign kernel. Interrupts stay as they are.
+ */
+static void fki_wakes(void (*fn)(void *), void *arg)
+{
+	preempt_disable();	/* fki_arch_linux_runs() takes this CPU's stack */
+	fki_arch_linux_runs(fn, arg);
+	preempt_enable();
+}
+
+static void fki_thread_wake_body(void *thread) { wake_up_process(thread); }
+
+void fki_thread_wake(void *thread)
+{
+	if (thread)
+		fki_wakes(fki_thread_wake_body, thread);
+}
+EXPORT_SYMBOL(fki_thread_wake);
 
 /* fn runs with interrupts on and turns them off again; then, before the foreign kernel resumes, fki_fpsimd_forget */
 static void fki_runs_then_forget(void *p)
@@ -292,8 +305,9 @@ static atomic_t fki_kick_claimed[NR_CPUS];
 static void fki_kick_fn(void *unused) { atomic_set_release(&fki_kick_claimed[smp_processor_id()], 0); }
 static DEFINE_PER_CPU(call_single_data_t, fki_kick_csd);
 
-void fki_kick_cpu(int cpu)
+static void fki_kick_body(void *arg)
 {
+	int cpu = *(int *)arg;
 	struct task_struct *t;
 
 	cpu = fki_cpu_map(cpu);
@@ -308,6 +322,11 @@ void fki_kick_cpu(int cpu)
 		if (smp_call_function_single_async(cpu, per_cpu_ptr(&fki_kick_csd, cpu)))
 			atomic_set_release(&fki_kick_claimed[cpu], 0);
 	}
+}
+
+void fki_kick_cpu(int cpu)
+{
+	fki_wakes(fki_kick_body, &cpu);
 }
 EXPORT_SYMBOL(fki_kick_cpu);
 

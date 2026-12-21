@@ -10,12 +10,14 @@
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/fs.h>
+#include <linux/kprobes.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
+#include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <asm/cpufeature.h>
@@ -200,7 +202,9 @@ static long idle_fn(void *p)
 	return 0;
 }
 
-static struct kick { unsigned long go; unsigned int wake, ms; int cpu, set_wake; } kick;
+static struct kick { unsigned long go; unsigned int wake, ms; int cpu, set_wake, irq; } kick;
+
+static void kick_irq(void *arg) { fki_kick_cpu(kick.cpu); }
 
 static int kick_fn(void *arg)
 {
@@ -210,17 +214,20 @@ static int kick_fn(void *arg)
 	fki_msleep(kick.ms);
 	if (kick.set_wake)
 		WRITE_ONCE(kick.wake, 1);
-	fki_kick_cpu(kick.cpu);
+	if (kick.irq)
+		smp_call_function_single(map(kick.cpu), kick_irq, NULL, 1);
+	else
+		fki_kick_cpu(kick.cpu);
 	return 0;
 }
 
 /* the idle call of the foreign kernel's CPU 0 (this task) with a kick from its CPU `from` after ms */
-static s64 kicked(int from, unsigned int ms, int set_wake, const volatile unsigned int *wake)
+static s64 kicked(int from, unsigned int ms, int set_wake, const volatile unsigned int *wake, int irq)
 {
 	struct idle i = { .ns = 5 * NSEC_PER_SEC, .max_ns = 5 * NSEC_PER_SEC, .wake = wake };
 	void *th;
 
-	kick = (struct kick){ .ms = ms, .cpu = 0, .set_wake = set_wake };
+	kick = (struct kick){ .ms = ms, .cpu = 0, .set_wake = set_wake, .irq = irq };
 	th = fki_thread_start(kick_fn, NULL, from, "ifacetest-kick");
 	if (!th)
 		return -1;
@@ -229,6 +236,62 @@ static s64 kicked(int from, unsigned int ms, int set_wake, const volatile unsign
 	in_foreign(idle_fn, &i, NULL);
 	fki_thread_stop(th);
 	return i.us;
+}
+
+/* the stack Linux's wakeups are called on, when the foreign kernel makes them from its own */
+static struct wakes { void *thread; int cpu, on, seen, foreign; } wakes;
+
+static int __kprobes wakes_probe(struct kprobe *p, struct pt_regs *regs)
+{
+	if (wakes.on && raw_smp_processor_id() == wakes.cpu && irqs_disabled_flags(regs->pstate)) {
+		wakes.seen++;
+		wakes.foreign += (void *)regs->sp > stack_top - THREAD_SIZE && (void *)regs->sp <= stack_top;
+	}
+	return 0;
+}
+
+static int wakes_thread(void *arg)
+{
+	static unsigned long never;
+
+	fki_thread_wait(&never);
+	return 0;
+}
+
+static long wakes_fn(void *p)
+{
+	wakes.cpu = raw_smp_processor_id();
+	wakes.on = 1;
+	if (p)
+		fki_kick_cpu(*(int *)p);
+	else
+		fki_thread_wake(wakes.thread);
+	wakes.on = 0;
+	return 0;
+}
+
+static void t_wakes(int other)
+{
+	struct kprobe wake = { .symbol_name = "wake_up_process", .pre_handler = wakes_probe };
+	struct kprobe call = { .symbol_name = "smp_call_function_single_async", .pre_handler = wakes_probe };
+	int err = register_kprobe(&wake), err2 = register_kprobe(&call);
+
+	wakes = (struct wakes){ .thread = fki_thread_start(wakes_thread, NULL, other, "ifacetest-wakes") };
+	CHECK(!err && !err2 && wakes.thread, "probes of wake_up_process() and smp_call_function_single_async(): %d, %d", err, err2);
+	if (!err && !err2 && wakes.thread) {
+		in_foreign(wakes_fn, NULL, NULL);
+		CHECK(wakes.seen == 1 && !wakes.foreign, "fki_thread_wake() on the foreign kernel's stack: %d wakeup(s), %d on that stack", wakes.seen, wakes.foreign);
+		wakes.seen = wakes.foreign = 0;
+		if (other) {
+			in_foreign(wakes_fn, &other, NULL);
+			CHECK(wakes.seen == 1 && !wakes.foreign, "fki_kick_cpu(%d) on the foreign kernel's stack: %d call(s), %d on that stack", other, wakes.seen, wakes.foreign);
+		}
+	}
+	fki_thread_stop(wakes.thread);
+	if (!err)
+		unregister_kprobe(&wake);
+	if (!err2)
+		unregister_kprobe(&call);
 }
 
 static struct hammer { unsigned long round; unsigned int wake; } hammer;
@@ -310,10 +373,14 @@ static void t_idle(void)
 	in_foreign(idle_fn, &i, NULL);
 	CHECK(i.us < 20000, "fki_idle_until(a deadline in 5 s, a wake word already set): back after %lld us", i.us);
 
-	us = kicked(from, 40, 1, &kick.wake);
+	us = kicked(from, 40, 1, &kick.wake, 0);
 	CHECK(us >= 0 && us < 1000000, "fki_idle_until(5 s) and, 40 ms later, fki_kick_cpu(0) with the wake word set, from the foreign CPU %d: back after %lld us", from, us);
-	us = kicked(from, 40, 0, NULL);
+	us = kicked(from, 40, 0, NULL, 0);
 	CHECK(us >= 0 && us < 1000000, "the same without a wake word: back after %lld us", us);
+	us = kicked(from, 40, 1, &kick.wake, 1);	/* (that call's frames are on the stack fki lets Linux run on) */
+	CHECK(us >= 0 && us < 1000000, "the same from an interrupt on the CPU that sleeps: back after %lld us", us);
+
+	t_wakes(from);
 
 	th = fki_thread_start(hammer_fn, NULL, from, "ifacetest-kick");
 	if (th) {

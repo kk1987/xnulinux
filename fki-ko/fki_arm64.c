@@ -912,9 +912,14 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 {
 	struct fki_alt_call c = { .fn = fn, .arg = arg, .daif = read_sysreg(daif) };
 	unsigned long sp = current_stack_pointer;
-	int cpu = smp_processor_id();
+	int cpu = raw_smp_processor_id();
 	int owner;
 
+	/* an interrupt runs on a stack of Linux's already, and the alternate one may be in use below it */
+	if (in_interrupt()) {
+		fn(arg);
+		return;
+	}
 	if (on_task_stack(current, sp, 1)) {
 		fki_alt_call_body(&c);
 		return;
