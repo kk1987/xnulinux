@@ -413,11 +413,14 @@ def main():
             return a, (end - a - 16) // 8
         fail(f'{spec["bundle"]}: vtable base kext {vt["base_kext"]} not kept')
 
-    def slot(vtable, j):
+    def slot_fixup(vtable, j):
         a, n = vtable
         if not 0 <= j < n:
             return None
-        f = fixups.get(a + 16 + 8 * j - hdr)
+        return fixups.get(a + 16 + 8 * j - hdr)
+
+    def slot(vtable, j):
+        f = slot_fixup(vtable, j)
         return f.target if f else None
 
     natives = {}
@@ -447,6 +450,13 @@ def main():
                     continue
                 f = r['fixups'].get(nvt + 16 + 8 * j)
                 t = f.target if f else None
+                # a slot's pointer is signed by the mangled name of the method that first declared it: an override
+                # whose declaration is spelled differently from the superclass's fails authentication when called.
+                # Reported, not refused: XnuDisplay's 26.5-derived header has such slots that nothing calls.
+                bf = slot_fixup(bvt, j)
+                if f and bf and (f.key, f.div) != (bf.key, bf.div):
+                    print(f'vtable check {vt["class"]} slot {j}: signed key {f.key} diversity {f.div:#x}, '
+                          f'{vt["base"]}\'s key {bf.key} diversity {bf.div:#x}')
                 if t is not None and any(a <= t < b for a, b in own):
                     continue
                 if t != slot(bvt, j):

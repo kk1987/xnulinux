@@ -641,6 +641,7 @@ static inline void acct_add(int c, unsigned long call, u64_t ticks)
 _Static_assert(sizeof(struct fki_utcb_regs) == 36 * sizeof(fki_u64), "fki_utcb_regs size");
 _Static_assert(FKI_SENSORS_MAX == LINUX64_SENSORS_MAX && FKI_SENSOR_TEMP == LINUX64_SENSOR_TEMP &&
 	       FKI_SENSOR_VOLTAGE == LINUX64_SENSOR_VOLTAGE && FKI_SENSOR_CURRENT == LINUX64_SENSOR_CURRENT &&
+	       FKI_SENSOR_FAN == LINUX64_SENSOR_FAN && FKI_SENSOR_POWER == LINUX64_SENSOR_POWER &&
 	       sizeof(((struct fki_sensor *)0)->name) == sizeof(((struct linux64_sensor *)0)->name), "host sensors");
 _Static_assert(__builtin_offsetof(struct linux64_utcb_req, sp) - __builtin_offsetof(struct linux64_utcb_req, x) ==
 	       __builtin_offsetof(struct fki_utcb_regs, sp), "utcb_req sp offset");

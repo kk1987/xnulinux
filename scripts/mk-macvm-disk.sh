@@ -73,7 +73,9 @@ AUDIO=${AUDIO:-$PWD/tools/hosted/xnu-audio/dist}
 AUDIO_DAEMONS="com.apple.audiomxd com.apple.audio.coreaudiod"
 ENABLE=""
 if [ -d "$AUDIO/XnuAudio.driver" ]; then ENABLE=$AUDIO_DAEMONS; AUDIO_DAEMONS=""; fi
-DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS com.apple.PerfPowerServices
+# PerfPowerServices runs since XnuSMC answers through AppleSMCClient (its sandbox refused XnuSMCClient, and its
+# PLSMCMetricsAgent spun on the failed open); its Extended part stays off, untried
+DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon $AUDIO_DAEMONS
  com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd
  com.apple.MobileSoftwareUpdate.CleanupPreparePathService ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
