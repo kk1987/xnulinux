@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# /dev/xnu-shm (fki-ko/fki_shm.c) for the user at the seat, so xnu-sound-sink runs as a user unit (docs/sound.md):
+#   sudo install -m 644 70-xnu-shm.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+# and load fki.ko again (or: sudo udevadm trigger --name-match=xnu-shm).
+# MODE 0660 (group root, no other members) keeps the ACL mask open: under the default 0600 a later udev event, such
+# as the "udevadm trigger" of a systemd upgrade, chmods the node and the mask drops to ---, and uaccess, seeing its
+# entry already there, does not raise it again, so the seat user's ACL stops working.
+KERNEL=="xnu-shm", MODE="0660", TAG+="uaccess"
