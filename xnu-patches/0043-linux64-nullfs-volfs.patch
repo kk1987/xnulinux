@@ -1,0 +1,26 @@
+From: xnulinux
+Subject: [PATCH] linux64: nullfs and volfs, as on the Mac
+
+MASTER.arm64.bcm2837 started from the iPhoneOS configuration, whose FILESYS_BASE has neither nullfs nor config_volfs;
+MASTER.arm64.MacOSX has both. macOS needs them:
+
+- volfs: namei() translates /.vol/<fsid>/<inode> only with CONFIG_VOLFS, and returns ENOENT without it. Spotlight's
+  mds resolves an indexed object's parent through getattrlist("/.vol/<fsid>/<oid>"), so every object fails in
+  _oidParentForOid ("stat succeeded, getattrlist returned error 2", some 650 times an hour in the hosted system) and
+  the index stays empty: mdfind finds nothing, not even Calculator.app.
+- nullfs: Gatekeeper's App Translocation mounts a quarantined app bundle with mount("nullfs"); without the
+  filesystem it fails with ENODEV, and lsvfs has no nullfs.
+
+The same change as the OnePlus Pad 2 Pro port's (yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent).
+
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -33,7 +33,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_mount_prebootrecovery config_appledouble ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases config_mount_prebootrecovery config_appledouble ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
