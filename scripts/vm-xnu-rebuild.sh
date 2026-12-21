@@ -32,6 +32,13 @@ case ${XNU_ASSERTIONS:-1} in
   0) PATCHES+=("$P/options/no-assertions.patch") ;;
   *) echo "XNU_ASSERTIONS=$XNU_ASSERTIONS: 0 or 1" >&2; exit 1 ;;
 esac
+# XNU_LEAN=1: the development kernel without UBSan, IOKit statistics, lock statistics and precise user/kernel time
+# (xnu-patches/options/lean-development.patch). Also a change of configuration: the whole kernel is compiled again
+case ${XNU_LEAN:-0} in
+  0) ;;
+  1) PATCHES+=("$P/options/lean-development.patch") ;;
+  *) echo "XNU_LEAN=$XNU_LEAN: 0 or 1" >&2; exit 1 ;;
+esac
 FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||')
 SNAP=$(mktemp -d)
 for f in $FILES; do [ -e $T/$f ] && mkdir -p $SNAP/$(dirname $f) && cp -p $T/$f $SNAP/$f; done

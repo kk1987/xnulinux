@@ -6,8 +6,8 @@
 #   scripts/build-slot.sh --kc PATH/to/kernelcache.bin --out /lib/firmware/xnu/slots/B --amfi-platform 27 [--jobs N]
 #
 # The build tree is vm-xnu-build.sh's ~/w/dvm. With BUILD_IMAGE in /etc/xnulinux.conf the build runs in that Docker
-# image, BUILD_HOME mounted as its home (scripts/xnulinux_host.py); without, on this host. XNU_ASSERTIONS and
-# KEXT_LENIENT reach vm-xnu-rebuild.sh either way.
+# image, BUILD_HOME mounted as its home (scripts/xnulinux_host.py); without, on this host. XNU_ASSERTIONS,
+# XNU_LEAN and KEXT_LENIENT reach vm-xnu-rebuild.sh either way.
 set -euo pipefail
 
 KC_IN=""
@@ -38,10 +38,10 @@ KC_DIR="$(cd "$(dirname "$KC_IN")" && pwd)"
 KC_BASE="$(basename "$KC_IN")"
 OUT_ABS="$(cd "$OUT_DIR" && pwd)"
 
-echo "build-slot: KC=$KC_DIR/$KC_BASE -> OUT=$OUT_ABS (AMFI_PLATFORM=$AMFI_PLATFORM, XNU_ASSERTIONS=${XNU_ASSERTIONS:-1}, JOBS=$JOBS${BUILD_IMAGE:+, in $BUILD_IMAGE})"
+echo "build-slot: KC=$KC_DIR/$KC_BASE -> OUT=$OUT_ABS (AMFI_PLATFORM=$AMFI_PLATFORM, XNU_ASSERTIONS=${XNU_ASSERTIONS:-1}, XNU_LEAN=${XNU_LEAN:-0}, JOBS=$JOBS${BUILD_IMAGE:+, in $BUILD_IMAGE})"
 if [ -z "$BUILD_IMAGE" ]; then
   POC=$REPO_ROOT KC_IN="$KC_DIR/$KC_BASE" OUT_DIR="$OUT_ABS" AMFI_PLATFORM=$AMFI_PLATFORM JOBS=$JOBS SLOT_KC=1 KEXT_LENIENT=${KEXT_LENIENT:-0} \
-    XNU_ASSERTIONS=${XNU_ASSERTIONS:-1} \
+    XNU_ASSERTIONS=${XNU_ASSERTIONS:-1} XNU_LEAN=${XNU_LEAN:-0} \
     bash "$REPO_ROOT/scripts/vm-xnu-rebuild.sh"
   exit
 fi
@@ -60,5 +60,6 @@ docker run --rm \
   -e "SLOT_KC=1" \
   -e "KEXT_LENIENT=${KEXT_LENIENT:-0}" \
   -e "XNU_ASSERTIONS=${XNU_ASSERTIONS:-1}" \
+  -e "XNU_LEAN=${XNU_LEAN:-0}" \
   "$BUILD_IMAGE" \
   bash "$CHOME/w/poc/scripts/vm-xnu-rebuild.sh"
