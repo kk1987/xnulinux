@@ -256,7 +256,7 @@ static void fki_yield_body(void *p)
 
 void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile unsigned int *wake)
 {
-	u64 now = fki_counter(), freq = fki_counter_frequency(), ns;
+	u64 now = fki_counter(), freq = fki_counter_frequency(), sec, rem, ns;
 	struct fki_idle_args a;
 
 	if (counter_deadline <= now) {
@@ -264,9 +264,13 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
 		fki_linux_runs(fki_yield_body, NULL);
 		return;
 	}
-	ns = div64_u64((counter_deadline - now) * 1000000ULL, freq) * 1000ULL;
-	if (ns > max_ns)
+	/* whole seconds, then the rest (rem < freq < 2^32): the ticks of a few hours times 10^6 already overflow 64 bits */
+	max_ns = min_t(u64, max_ns, KTIME_MAX);
+	sec = div64_u64_rem(counter_deadline - now, freq, &rem);
+	if (sec > div_u64(max_ns, NSEC_PER_SEC))
 		ns = max_ns;
+	else
+		ns = min_t(u64, max_ns, sec * NSEC_PER_SEC + div64_u64(rem * NSEC_PER_SEC, freq));
 	a.ns = ns;
 	a.wake = wake;
 	fki_linux_runs(fki_idle_body, &a);

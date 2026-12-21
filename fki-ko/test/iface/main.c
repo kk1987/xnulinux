@@ -186,7 +186,7 @@ static void t_clock(void)
 
 /* ---- fki_idle_until() and fki_kick_cpu() ---- */
 
-struct idle { u64 ns, max_ns; const volatile unsigned int *wake; int past; s64 us; int atomic; };
+struct idle { u64 ns, ticks, max_ns; const volatile unsigned int *wake; int past; s64 us; int atomic; };
 
 static long idle_fn(void *p)
 {
@@ -194,7 +194,7 @@ static long idle_fn(void *p)
 	u64 f = fki_counter_frequency();
 	ktime_t t0 = ktime_get();
 
-	fki_idle_until(i->past ? fki_counter() - 1 : fki_counter() + div64_u64(i->ns * f, NSEC_PER_SEC), i->max_ns, i->wake);
+	fki_idle_until(i->past ? fki_counter() - 1 : fki_counter() + (i->ticks ?: div64_u64(i->ns * f, NSEC_PER_SEC)), i->max_ns, i->wake);
 	i->us = ktime_us_delta(ktime_get(), t0);
 	i->atomic = in_atomic_foreign();
 	return 0;
@@ -300,6 +300,9 @@ static void t_idle(void)
 	i = (struct idle){ .ns = 5 * NSEC_PER_SEC, .max_ns = 30 * NSEC_PER_MSEC };
 	in_foreign(idle_fn, &i, NULL);
 	CHECK(i.us >= 29000 && i.us < 130000, "fki_idle_until(a deadline in 5 s, at most 30 ms): back after %lld us", i.us);
+	i = (struct idle){ .ticks = div_u64(U64_MAX, 1000000) + 1000, .max_ns = 30 * NSEC_PER_MSEC };	/* 5 hours at 1 GHz */
+	in_foreign(idle_fn, &i, NULL);
+	CHECK(i.us >= 29000 && i.us < 130000, "fki_idle_until(a deadline in %llu ticks, at most 30 ms): back after %lld us", i.ticks, i.us);
 	i = (struct idle){ .past = 1, .max_ns = NSEC_PER_SEC };
 	in_foreign(idle_fn, &i, NULL);
 	CHECK(i.us < 20000 && i.atomic, "fki_idle_until(a deadline that has passed): back after %lld us", i.us);
