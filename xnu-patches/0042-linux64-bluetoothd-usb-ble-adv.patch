@@ -1,0 +1,158 @@
+From: xnulinux
+Subject: [PATCH] linux64: bluetoothd takes a USB controller as its own
+
+The hosted system's Bluetooth controller is the host's, presented over USB/IP as an ASUS USB-BT500
+(tools/hosted/xnu-bt). bluetoothd drives it as a THIRD_PARTY_DONGLE, but for that chipset it first wants the
+internal controller's info in NVRAM, which it cannot write here, and then turns off LE extended advertising, scanning
+and connecting, so none of the Continuity advertisements (AirDrop, Handoff, Nearby) are sent. Patch eight instructions
+of macOS 27.3's arm64e bluetoothd in memory as its pages are validated, the way BlueToolFixup does on Intel Macs. The
+binary is recognized by the cdhash of its signature, so another build is left alone; the original instructions are put
+back before a page is hashed again.
+---
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6164,6 +6164,92 @@
+ 	return validated;
+ }
+ 
++/*
++ * LINUX64 (xnulinux): Bluetooth through the synthetic USB controller of tools/hosted/xnu-bt (an ASUS USB-BT500 to
++ * bluetoothd, which takes it for a THIRD_PARTY_DONGLE). For that chipset bluetoothd wants NVRAM keys it cannot write
++ * here, and it turns off LE extended advertising, scanning and connecting, so no Continuity advertisement goes out.
++ * As BlueToolFixup does on Intel Macs, the code is patched in memory as its pages are validated: in one binary only,
++ * the arm64e slice of /usr/sbin/bluetoothd in macOS 27.3 (26C62), known by the cdhash of its signature, and at a site
++ * only while it holds the instruction it replaces. Before a page is hashed again its sites are put back, so the hash
++ * matches the signature. The page patched is the vnode's cached page: read() of the file sees the patched bytes too
++ * while the page is resident. Another build of bluetoothd is left as it is (Bluetooth then fails as it did before).
++ * Offsets are in the fat file.
++ */
++#define LINUX64_BTD_SLICE       0xc34000ULL
++static const uint8_t linux64_btd_cdhash[CS_CDHASH_LEN] = {
++	0xab, 0x01, 0x1c, 0xe0, 0x73, 0x37, 0x96, 0x96, 0xf6, 0xae,
++	0x5a, 0x2e, 0x8c, 0xb8, 0x3a, 0x1f, 0xcf, 0x61, 0x84, 0xfc,
++};
++static const struct {
++	uint64_t foff;
++	uint32_t orig;
++	uint32_t repl;
++} linux64_btd_sites[] = {
++	/* HasInternalControllerAddr: the controller info missing from NVRAM counts as present (mov w24, #0 -> #1) */
++	{ 0xe34458ULL, 0x52800018U, 0x52800038U },
++	/* LE extended scanning: no chipset gate (cbz w0 -> nop), and the chipset supports it (blraa -> mov w0, #1) */
++	{ 0x10b45e0ULL, 0x34000ce0U, 0xd503201fU },
++	{ 0x10b4608ULL, 0xd73f0910U, 0x52800020U },
++	/* LE extended advertising: the same */
++	{ 0x10b497cULL, 0x34000ce0U, 0xd503201fU },
++	{ 0x10b49a4ULL, 0xd73f0910U, 0x52800020U },
++	/* advertising sets of the chipset: 4 (blraa -> mov w0, #4) */
++	{ 0x11c5b1cULL, 0xd73f0910U, 0x52800080U },
++	/* LE extended create connection: supported (blraa -> mov w0, #1) */
++	{ 0x11c5ba8ULL, 0xd73f0910U, 0x52800020U },
++	/* LE_Set_Advertising_Set_Random_Address stays in use: the flag is not cleared (bl -> nop) */
++	{ 0x11c5f30ULL, 0x97f25aa6U, 0xd503201fU },
++};
++
++static bool
++linux64_btd_is_target(struct vnode *vp, struct cs_blob *blobs)
++{
++	if (vp == NULL || vp->v_name == NULL || strcmp(vp->v_name, "bluetoothd") != 0) {
++		return false;
++	}
++	for (struct cs_blob *b = blobs; b != NULL; b = b->csb_next) {
++		if ((uint64_t)b->csb_base_offset == LINUX64_BTD_SLICE &&
++		    memcmp(b->csb_cdhash, linux64_btd_cdhash, CS_CDHASH_LEN) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Patches (patched) or puts back (!patched) the sites in the bytes [off, off + size) of the file, at data */
++static void
++linux64_btd_patch(struct vnode *vp, struct cs_blob *blobs, memory_object_offset_t off, const void *data,
++    vm_size_t size, bool patched)
++{
++	bool checked = false;
++	unsigned changed = 0;
++
++	for (size_t i = 0; i < sizeof(linux64_btd_sites) / sizeof(linux64_btd_sites[0]); i++) {
++		uint64_t foff = linux64_btd_sites[i].foff;
++		uint32_t from = patched ? linux64_btd_sites[i].orig : linux64_btd_sites[i].repl;
++		uint32_t to = patched ? linux64_btd_sites[i].repl : linux64_btd_sites[i].orig;
++
++		if (foff < off || foff + 4 > off + size) {
++			continue;
++		}
++		if (!checked) {
++			if (!linux64_btd_is_target(vp, blobs)) {
++				return;
++			}
++			checked = true;
++		}
++		uint32_t *p = (uint32_t *)((uintptr_t)data + (uintptr_t)(foff - off));
++		if (*p == from) {
++			*p = to;
++			__asm__ volatile ("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb" : : "r"(p) : "memory");
++			changed++;
++		}
++	}
++	if (patched && changed > 0) {
++		printf("linux64-bt: patched bluetoothd @ 0x%llx (%u sites)\n", (unsigned long long)off, changed);
++	}
++}
++
+ boolean_t
+ cs_validate_range(
+ 	struct vnode    *vp,
+@@ -6202,12 +6288,14 @@
+ 	if (cs_config & CS_CONFIG_INTEGRITY_SKIP) {
+ 		*tainted = 0;
+ 
++		linux64_btd_patch(vp, blobs, page_offset, data, dsize, true);
+ 		/* Return early to avoid paying the cost of hashing */
+ 		return true;
+ 	}
+ #endif
+ 
+ 	*tainted = 0;
++	linux64_btd_patch(vp, blobs, page_offset, data, dsize, false);
+ 
+ 	for (offset_in_range = 0;
+ 	    offset_in_range < dsize;
+@@ -6237,6 +6325,9 @@
+ 		offset_in_range += bytes_processed;
+ 	}
+ 
++	if (all_subranges_validated) {
++		linux64_btd_patch(vp, blobs, page_offset, data, dsize, true);
++	}
+ 	return all_subranges_validated;
+ }
+ 
+@@ -6279,6 +6370,7 @@
+ 		*tainted_p = VMP_CS_ALL_FALSE;
+ 		*nx_p = VMP_CS_ALL_FALSE;
+ 
++		linux64_btd_patch(vp, blobs, page_offset, data, PAGE_SIZE, true);
+ 		/* Return early to avoid paying the cost of hashing */
+ 		return;
+ 	}
+@@ -6287,6 +6379,7 @@
+ 	*validated_p = VMP_CS_ALL_FALSE;
+ 	*tainted_p = VMP_CS_ALL_FALSE;
+ 	*nx_p = VMP_CS_ALL_FALSE;
++	linux64_btd_patch(vp, blobs, page_offset, data, PAGE_SIZE, false);
+ 
+ 	for (offset_in_page = 0;
+ 	    offset_in_page < PAGE_SIZE;
+@@ -6341,6 +6434,9 @@
+ 		offset_in_page += FOURK_PAGE_SIZE;
+ 	}
+ 
++	if (*validated_p != VMP_CS_ALL_FALSE) {
++		linux64_btd_patch(vp, blobs, page_offset, data, PAGE_SIZE, true);
++	}
+ 	return;
+ }
+ 

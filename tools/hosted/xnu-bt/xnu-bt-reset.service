@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Cold-resets the Bluetooth controller once per boot, before xnu-bt-usbip first takes it (tools/hosted/xnu-bt/README.md):
+# an MT7925 that has stopped putting SCO voice on the air plays again only after a power cycle; reloading btusb or its
+# firmware isn't enough. The GPIO is the HP OmniBook X 14's: its DSDT resets the controller's USB port
+# (\_SB.USB5.RHUB.PRT3, power resource PWFR, _RST) by pulling bit 19 of a GPIO bank low for 200 ms, which is line 147 of
+# gpiochip0 (NVDA9221:00). Other machines need their own CHIP and LINE, or no unit.
+#   sudo install -m 644 tools/hosted/xnu-bt/xnu-bt-reset.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable xnu-bt-reset
+# `sudo systemctl restart xnu-bt-reset` resets it again; a running xnu-bt-usbip loses the controller and is restarted.
+[Unit]
+Description=xnulinux: cold-reset the Bluetooth controller once per boot
+Before=xnu-bt-usbip.service bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=CHIP=/dev/gpiochip0 LINE=147
+# -t 0: set the line and exit, leaving it at that value.
+ExecStart=/usr/bin/gpioset -c ${CHIP} -t 0 ${LINE}=0
+ExecStart=/usr/bin/sleep 0.25
+ExecStart=/usr/bin/gpioset -c ${CHIP} -t 0 ${LINE}=1
+# Wait for the controller to come back with its firmware loaded (hci0 again, about 2 s).
+ExecStart=/bin/sh -c 'sleep 1; for i in $(seq 50); do [ -e /sys/class/bluetooth/hci0 ] && exit 0; sleep 0.2; done; echo "no hci0 after the reset" >&2; exit 1'
+
+[Install]
+WantedBy=multi-user.target
