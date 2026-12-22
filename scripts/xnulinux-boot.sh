@@ -8,13 +8,14 @@
 # Usage: xnulinux-boot.sh            boot it and return once XNU runs
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
-#        xnulinux-boot.sh stop       end it (the disk synced first)
+#        xnulinux-boot.sh stop       end it: a shutdown from inside, forced (shutdown -h) after STOP_WAIT s, cut after
+#                                    STOP_FORCE_WAIT s more
 #   with a start: --disk PATH (the disk, over any DISK), --disk2 PATH (the second disk, over any DISK2); any other argument
 #   is an error, and so is one beside stop
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
-#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
+#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)  STOP_WAIT (30)  STOP_FORCE_WAIT (15) (a stop's waits)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  DISK2 (none: a second disk, xnu.ko disk2=)
 #   SLOTS_CONF (none: the A/B slot file of scripts/xnulinux-slot, docs/ab-upgrade.md; its booted slot gives IMAGE, TRUSTCACHE,
@@ -45,28 +46,74 @@ done
 for v in DISK_ARG DISK2_ARG MAC_CONF DISK DISK2; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
 [ ! -f /etc/xnulinux.conf ] || . /etc/xnulinux.conf
+# write_each VALUE 'GLOB'...: VALUE into each file the GLOBs (quoted: expanded by root's sh, so sudo's log line names
+# them, not the hundreds of files) match, all under one sudo (one per file put a few hundred sudo sessions, three
+# journal lines each, in every start and stop); a file that refuses it (a managed IRQ) is skipped
+write_each() {
+  [ $# -gt 1 ] || return 0
+  sudo sh -c 'v=$1; shift; for g; do for f in $g; do [ -e "$f" ] && { echo "$v" > "$f"; } 2>/dev/null; done; done; true' sh "$@"
+}
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
-  local f v; [ -s /run/xnu-irq-affinity ] || return 0
-  while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
+  [ -s /run/xnu-irq-affinity ] || return 0
+  sudo sh -c 'while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && { echo "$v" > "$f"; } 2>/dev/null; done; true' < /run/xnu-irq-affinity
   sudo rm -f /run/xnu-irq-affinity
 }
-if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced first) and remove xnu.ko
+# The GPU bridge stopped, without waiting: its unit is ordered to stop after xnulinux.service, whose own stop this may be
+drm_stop() { sudo systemctl stop --no-block xnudrmd 2>/dev/null || true; }
+if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from inside, else its disk synced and stopped) and remove xnu.ko
   if [ ! -d /sys/module/xnu ]; then
-    sudo systemctl stop xnudrmd 2>/dev/null || true
+    drm_stop
     irqs_back
     echo "no hosted system is running"; exit 0
   fi
-  # typed into the hosted console (fki's channel 0). A run that is over takes nothing (EPIPE), and one whose console no
-  # longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s. It is stopped all the same
-  if e=$(printf 'sync\n' | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then sleep 3
-  else [ $? != 124 ] || e="not taken within 5 s"; echo "no sync typed into the hosted console: ${e##*: }" >&2; fi
-  echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
-  # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
-  for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
+  # typed into the hosted console (fki's channel 0, a root shell). A run that is over takes nothing (EPIPE), and one
+  # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 2 s, then the
+  # console counts as gone and nothing more is typed (a ring with room takes a line at once)
+  typed() {	# typed WHAT LINE
+    local e rc=0; e=$(printf '%s\n' "$2" | sudo timeout 2 tee -a /dev/xnu-chan0 2>&1 >/dev/null) || rc=$?
+    [ $rc != 0 ] || return 0
+    [ $rc != 124 ] || e="not taken within 2 s"; echo "no $1 typed into the hosted console: ${e##*: }" >&2; return 1
+  }
+  running() { pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null; }
+  ended_within() { local _; for _ in $(seq 1 $(($1 * 5))); do running || return 0; sleep 0.2; done; ! running; }	# SECONDS
+  # Three steps, each only when the one before did not end the run, the worst case about 70 s (the unit's
+  # TimeoutStopSec is 90):
+  # 1. A shutdown as the Apple menu's, STOP_WAIT (30) s: loginwindow asks each app to quit (visible in the viewer),
+  #    ends the session, and the run ends with "the hosted system halted". loginwindow's 'shut' Apple event ('rsdn'
+  #    would show the shutdown dialog and its 60 s countdown), sent as the user logged in at the console. The console's
+  #    channel is not 8-bit clean (UTF-8 broke the line's quoting), so the event's guillemets are printf escapes. No one
+  #    logged in, or no loginwindow to take it: shutdown -h at once; PureDarwin's zsh has neither, so halt. An app can
+  #    hold it up for good (a document to save, WeChat), which is what the next step is for.
+  # 2. shutdown -h, STOP_FORCE_WAIT (15) s: launchd ends every process at once and unmounts the volumes cleanly.
+  # 3. A sync, then stop_run, which abandons XNU where it is, as a power cut would. The first XNU CPU to make a host call
+  #    sees it and kicks the others there (stop_park), about a second in all; 15 s at most, after which the stop fails and
+  #    systemd's SIGTERM and SIGKILL of the loading insmod end the run the same way.
+  # STOP_WAIT=0: step 3 only.
+  SHUTDOWN_LINE=$(cat <<'EOF'
+u=$(stat -f %u /dev/console 2>/dev/null); { [ "${u:-0}" != 0 ] && launchctl asuser "$u" sudo -u "#$u" osascript -e "$(printf 'tell application "loginwindow" to \302\253event aevtshut\302\273')"; } || shutdown -h now || halt
+EOF
+)
+  STOP_WAIT=${STOP_WAIT:-30}; STOP_FORCE_WAIT=${STOP_FORCE_WAIT:-15}; console=1; ended=0
+  if [ "$STOP_WAIT" -gt 0 ]; then
+    if ! typed shutdown "$SHUTDOWN_LINE"; then console=0
+    elif ended_within "$STOP_WAIT"; then ended=1
+    else
+      echo "the hosted system did not shut down within $STOP_WAIT s: shutdown -h" >&2
+      if ! typed "shutdown -h" 'shutdown -h now || halt'; then console=0
+      elif ended_within "$STOP_FORCE_WAIT"; then ended=1
+      else echo "the hosted system did not halt within $STOP_FORCE_WAIT s more: stopping it" >&2
+      fi
+    fi
+  fi
+  if [ $ended = 0 ]; then
+    if [ $console = 1 ] && typed sync sync; then sleep 3; fi
+    echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
+    ended_within 15 || echo "the run did not end within 15 s of stop_run" >&2
+  fi
   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
-  sudo systemctl stop xnudrmd 2>/dev/null || true
-  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done	# XNU's CPUs are Linux's again
+  drm_stop
+  write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'	# XNU's CPUs are Linux's again
   irqs_back
   echo "hosted system stopped"
   exit
@@ -158,7 +205,10 @@ if [ -z "$FKI_BUILTIN" ]; then
   # srcversion is empty on both sides on a kernel without CONFIG_MODULE_SRCVERSION_ALL: not loaded is its own test
   SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
   if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
-    sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
+    # they hold fki's /dev/xnu-hostcall and /dev/xnu-chan3; xnu-videod, started along with xnulinux.service, comes back below
+    sudo systemctl stop xnudrmd 2>/dev/null || true
+    VIDEOD=$(systemctl show -p ActiveState --value xnu-videod 2>/dev/null || true)
+    case $VIDEOD in active|activating) sudo systemctl stop xnu-videod;; esac
     if [ -d /sys/module/fki ] && ! sudo rmmod fki 2>/dev/null; then
       # Ask any open xnu-sdl-viewer to temporarily release /dev/xnu-fb and /dev/xnu-input while fki reloads
       pkill -USR1 -x xnu-sdl-viewer 2>/dev/null || true
@@ -173,6 +223,7 @@ if [ -z "$FKI_BUILTIN" ]; then
       exit 1
     fi
     sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+    case $VIDEOD in active|activating) sudo systemctl start --no-block xnu-videod;; esac
   fi
 fi
 HAS_MOVABLE=$(awk '/zone[[:space:]]+Movable/{m=1} m && /^[[:space:]]*present/{print $2; exit}' /proc/zoneinfo 2>/dev/null || echo 0)
@@ -205,27 +256,28 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   # what they were, for the stop or the end of the run to give back (kept when a start finds it there: the values are the first start's)
   [ -s /run/xnu-irq-affinity ] || for f in /proc/irq/default_smp_affinity /proc/irq/*/smp_affinity; do echo "$f $(cat "$f" 2>/dev/null)"; done | sudo tee /run/xnu-irq-affinity >/dev/null
   echo "$MASK" | sudo tee /proc/irq/default_smp_affinity >/dev/null 2>&1 || true
-  for f in /proc/irq/*/smp_affinity; do echo "$MASK" | sudo tee "$f" >/dev/null 2>&1 || true; done
+  write_each "$MASK" '/proc/irq/*/smp_affinity'
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
 fi
 # XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
 # one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
 XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
-for c in $XLIST; do
-  for f in /sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true; done
-done
+XIDLE=(); for c in $XLIST; do XIDLE+=("/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable"); done
+write_each 1 "${XIDLE[@]}"
 # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
 # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
 sudo systemctl stop xnudrmd 2>/dev/null || true
 sudo systemctl reset-failed xnudrmd 2>/dev/null || true
+# Before=xnulinux.service: units stop in the reverse of their start order, so at the host's shutdown the GPU bridge
+# outlives the hosted system. Stopped first, WindowServer aborts on its dead GPU and the shutdown from inside never ends.
 if [ "$GPU" = remote ]; then
   # The renderer is another machine's (gpu/xnu-m2v-remote: xm2v-server there). xm2v-relay takes xnudrmd's place on the
   # host-call device and carries the hosted system's Metal calls to it; the boot-arg tells the hosted system's
   # libxnu_m2v to send them. With no relay the system would have no Metal device at all: no boot without it.
   : "${GPU_REMOTE:?GPU=remote needs GPU_REMOTE=host:port (the machine that runs xm2v-server)}"
   bash gpu/xnu-m2v-remote/build.sh relay
-  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-m2v-remote/xm2v-relay" "${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}"
+  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-m2v-remote/xm2v-relay" "${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)	# this start's lines, not an earlier one's
   for _ in $(seq 1 50); do
@@ -242,7 +294,7 @@ if [ "$GPU" = remote ]; then
 elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   make -s -C gpu/xnu-drm >/dev/null
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
-  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 100); do
@@ -312,7 +364,9 @@ for try in 1 2 3 4 5 6 7 8 9; do
   # check below skips every retry. A carve-out error or an insmod that is gone ends the wait too; 120 s at most.
   for _ in $(seq 240); do
     sleep 0.5
-    sudo dmesg | grep -aqE "xnu: contiguous (DRAM at phys|allocation failed)|fki: carve-out .* (overlaps|is not all RAM)" && break
+    # (grep -c, not -q: under pipefail a dmesg cut off by an early -q fails with EPIPE ("dmesg: write error") once the
+    # ring outgrows the pipe, and the wait went on for its whole 120 s with XNU long up)
+    sudo dmesg | grep -acE "xnu: contiguous (DRAM at phys|allocation failed)|fki: carve-out .* (overlaps|is not all RAM)" >/dev/null && break
     pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
   done
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
@@ -354,9 +408,9 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   # next start (systemd's restart after a panic) finds it and refuses
   # (a stop that was asked for unloads it as well: whichever of the two gets there second finds it gone)
   if [ -d /sys/module/xnu ]; then sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2; fi
-  sudo systemctl stop xnudrmd 2>/dev/null || true
+  drm_stop
   # XNU's CPUs are Linux's again, as after a stop: a run that ended by itself otherwise left them out of the deep idle states
-  for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true; done
+  write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'
   irqs_back
   sudo mkdir -p "$LOGDIR"
   LOG=$LOGDIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
