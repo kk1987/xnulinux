@@ -1,0 +1,40 @@
+From 6c8296887a92e3260241d739b2a16a20269ed9f4 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 11:51:47 -0800
+Subject: [PATCH 04/10] port: 0029-reflect-void-pointees
+
+---
+ crates/metal2vulkan/src/reflection/derive.rs | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
+index d1444dff3..c56fd1138 100644
+--- a/crates/metal2vulkan/src/reflection/derive.rs
++++ b/crates/metal2vulkan/src/reflection/derive.rs
+@@ -487,6 +487,12 @@ impl Cx<'_> {
+             )),
+             None => {
+                 let name = self.type_name(arg, ty)?;
++                // xnulinux: a `void` pointee (SPIRV-Cross pads argument buffers with
++                // `constant void* _m0_pad`) answers `MTLDataTypeNone` instead of refusing the
++                // whole reflection. Unmeasured against Metal.
++                if name == "void" {
++                    return Ok((DataType::None, TypeDetail::Plain));
++                }
+                 let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
+                 Ok((dt, TypeDetail::Plain))
+             }
+@@ -607,8 +613,12 @@ impl Cx<'_> {
+                         {
+                             (0, 0, DataType::None, TypeDetail::Plain)
+                         } else {
+-                            let (size, align) = self.size_align(arg, &ia.ty)?;
+                             let (pointee, detail) = self.pointee(arg, &ia.ty, b.layout, nested)?;
++                            // xnulinux: a `void` pointee states no size; answer 0 (see `pointee`).
++                            let (size, align) = match self.size_align(arg, &ia.ty) {
++                                Err(_) if pointee == DataType::None => (0, 1),
++                                r => r?,
++                            };
+                             (size, align, pointee, detail)
+                         };
+                         let pointer = PointerType::new(

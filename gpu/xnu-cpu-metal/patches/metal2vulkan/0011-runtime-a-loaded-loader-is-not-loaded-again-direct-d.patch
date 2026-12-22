@@ -1,0 +1,108 @@
+From b84b4f8c8f60f462b0739a7b687a068d6d10b075 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 14:11:55 -0800
+Subject: [PATCH 11/11] runtime: a loaded loader is not loaded again; direct drivers
+ skip its list
+
+Ports xnulinux's earlier loader-already-loaded and the half of
+direct-driver-loading upstream does not have.
+
+dyld lets one thread load images at a time, and a thread inside an
+image's initializer under dlopen is that thread until the initializer
+returns: dlopen on another thread waits for it, also for an image that
+is loaded. XnuCpuMetal opens its device on a background queue while
+the caller waits, and the caller may be inside such an initializer;
+it loads the Vulkan loader on the caller's thread first, and the
+instance's thread now finds it with RTLD_NOLOAD and dlsym, which do
+not wait.
+
+Where drivers are given, the loader's instance extension list is not
+asked for: the Khronos loader builds it by reading its manifests and
+loading the drivers they name (lavapipe and its LLVM), which the
+exclusive mode then leaves unused. Only the two extensions the loader
+implements itself are read from that list there, and it offers both.
+---
+ crates/metal2vulkan-runtime/src/instance.rs | 53 +++++++++++++++++++--
+ 1 file changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 6ec90fdc0..72725b974 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -91,8 +91,20 @@ impl Instance {
+     ) -> Result<Instance, Error> {
+         // SAFETY: the loader at the caller's path is one, by the caller.
+         let entry = unsafe { load(loader) }.map_err(Error::Loader)?;
+-        // SAFETY: the loader is loaded.
+-        let loader = names(unsafe { entry.enumerate_instance_extension_properties(None) })?;
++        // With drivers given, the loader's list is not asked for: the Khronos loader builds it by
++        // reading its manifests and loading the drivers they name (lavapipe and its LLVM, say),
++        // which the exclusive mode below then leaves unused. Where drivers are given only the two
++        // extensions the loader implements itself are read from its list (`enabled`), and the
++        // Khronos loader offers both.
++        let loader = if drivers.is_empty() {
++            // SAFETY: the loader is loaded.
++            names(unsafe { entry.enumerate_instance_extension_properties(None) })?
++        } else {
++            vec![
++                ash::lunarg::direct_driver_loading::NAME.to_owned(),
++                ash::khr::portability_enumeration::NAME.to_owned(),
++            ]
++        };
+         let mut offered = Vec::new();
+         for &driver in drivers {
+             // SAFETY: by the caller, a driver's `vkGetInstanceProcAddr`, which answers the global
+@@ -226,7 +238,10 @@ unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
+     // loading a loader runs its initialisation and nothing else.
+     let from = |name: &std::ffi::OsStr| unsafe { ash::Entry::load_from(name) };
+     match path {
+-        Some(path) => from(path.as_os_str()),
++        Some(path) => match loaded(path) {
++            Some(entry) => Ok(entry),
++            None => from(path.as_os_str()),
++        },
+         None => from(LOADER_NAMES[0].as_ref()).or_else(|first| {
+             (LOADER_NAMES[1..].iter())
+                 .find_map(|name| from(name.as_ref()).ok())
+@@ -235,6 +250,38 @@ unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
+     }
+ }
+ 
++/// The loader at `path` where the process has it loaded already, without loading it again.
++///
++/// dyld lets one thread load images at a time, and a thread inside an image's initializer under
++/// `dlopen` is that thread until the initializer returns: `dlopen` on another thread waits for
++/// it, also for an image that is loaded. A consumer that makes an instance on one thread while
++/// another may be inside an initializer loads the loader first, on that other thread, and the
++/// instance's thread finds it here: `RTLD_NOLOAD` and `dlsym` do not wait.
++#[cfg(target_vendor = "apple")]
++fn loaded(path: &Path) -> Option<ash::Entry> {
++    use std::os::unix::ffi::OsStrExt;
++    let name = CString::new(path.as_os_str().as_bytes()).ok()?;
++    // SAFETY: `RTLD_NOLOAD` loads nothing and runs nothing: it answers with the handle of an
++    // image that is loaded, which stays loaded (the handle is kept).
++    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_NOW) };
++    if handle.is_null() {
++        return None;
++    }
++    // SAFETY: `handle` is the loaded image's, and the loader's `vkGetInstanceProcAddr` is the
++    // function ash takes from a loader it opens itself.
++    let table = unsafe {
++        ash::StaticFn::load_checked(|symbol| libc::dlsym(handle, symbol.as_ptr()).cast_const())
++    }
++    .ok()?;
++    // SAFETY: the table's function is the loaded loader's, which stays loaded.
++    Some(unsafe { ash::Entry::from_static_fn(table) })
++}
++
++#[cfg(not(target_vendor = "apple"))]
++fn loaded(_: &Path) -> Option<ash::Entry> {
++    None
++}
++
+ /// The names of the instance extensions `listed` holds.
+ fn names(listed: Result<Vec<vk::ExtensionProperties>, vk::Result>) -> Result<Vec<CString>, Error> {
+     let listed = listed.map_err(Error::vulkan("vkEnumerateInstanceExtensionProperties"))?;
+-- 
+2.56.1
+

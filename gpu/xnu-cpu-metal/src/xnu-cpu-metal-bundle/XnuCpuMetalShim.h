@@ -8,6 +8,7 @@
 #include <IOKit/IOKitLib.h>
 #include <atomic>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -65,6 +66,9 @@ static BOOL resolveStub(id cls, SEL, SEL selector) {
     Method method = ref ? class_getInstanceMethod(ref, selector) : nullptr;
     if (!method) return NO;
     fprintf(stderr, "XnuCpuMetal: %s: stubbed %s %s\n", getprogname(), class_getName((Class)cls), sel_getName(selector));
+    // WindowServer's stderr goes nowhere: a stub it calls would otherwise leave no trace of what returned nil
+    os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: stubbed %{public}s %{public}s", class_getName((Class)cls),
+                 sel_getName(selector));
     return class_addMethod((Class)cls, selector, (IMP)stub, method_getTypeEncoding(method));
 }
 

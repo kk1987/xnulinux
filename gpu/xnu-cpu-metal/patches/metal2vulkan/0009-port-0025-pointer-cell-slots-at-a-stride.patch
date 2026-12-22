@@ -1,8 +1,18 @@
+From f21d0259aa2d6206ad65c551f0a2b82565f9c431 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 11:52:44 -0800
+Subject: [PATCH 09/10] port: 0025-pointer-cell-slots-at-a-stride
+
+---
+ crates/metal2vulkan/src/memory/provenance.rs  |  34 ++++-
+ .../src/memory/provenance/cells.rs            | 132 +++++++++++++++---
+ 2 files changed, 144 insertions(+), 22 deletions(-)
+
 diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
-index a21eeb8..20b8437 100644
+index 77a1af290..d6e2625e8 100644
 --- a/crates/metal2vulkan/src/memory/provenance.rs
 +++ b/crates/metal2vulkan/src/memory/provenance.rs
-@@ -2806,7 +2806,7 @@ impl Walk<'_, '_> {
+@@ -3193,7 +3193,7 @@ impl Walk<'_, '_> {
          }
          m.charge(map_entry_bytes::<InstId, ()>())?;
          self.cx.cells.facts.accesses.insert(id);
@@ -11,7 +21,7 @@ index a21eeb8..20b8437 100644
          let cells: Vec<InstId> = roots
              .iter()
              .filter_map(|r| match r {
-@@ -2822,7 +2822,8 @@ impl Walk<'_, '_> {
+@@ -3209,7 +3209,8 @@ impl Walk<'_, '_> {
      }
  
      /// Join the classes of the pointers stored into and loaded from each cell slot: a load at an
@@ -21,7 +31,7 @@ index a21eeb8..20b8437 100644
      /// every slot of its cell; every access of a pool meets every other pool's access, since data
      /// moves pointers' bytes between pools. A slot copy moves a source slot's pointers to its destination slot,
      /// so they join that slot's too. The stores and loads that meet this way form the cell's slot
-@@ -2851,6 +2852,9 @@ impl Walk<'_, '_> {
+@@ -3238,6 +3239,9 @@ impl Walk<'_, '_> {
              // representative is a value, not a constant (a constant only seeds), and values sort
              // before constants within a slot.
              let key = |s: Slot| if wild { Slot::Any } else { s };
@@ -31,7 +41,7 @@ index a21eeb8..20b8437 100644
              let mut k = i;
              while let Some((_, s, _, first)) = at(self, k).filter(|_| k < j) {
                  m.tick(1)?;
-@@ -2874,6 +2878,10 @@ impl Walk<'_, '_> {
+@@ -3261,6 +3265,10 @@ impl Walk<'_, '_> {
                          }
                      }
                  }
@@ -42,7 +52,7 @@ index a21eeb8..20b8437 100644
                  // Data moves pointers' bytes between pools: every pool's accesses meet.
                  if self.cx.cells.facts.pooled.contains(&cell) {
                      match pools {
-@@ -2890,6 +2898,26 @@ impl Walk<'_, '_> {
+@@ -3277,6 +3285,26 @@ impl Walk<'_, '_> {
                  }
                  k = e.max(k + 1);
              }
@@ -69,7 +79,7 @@ index a21eeb8..20b8437 100644
              i = j.max(i + 1).min(len);
          }
          self.cx.cells.facts.groups = groups.finish(m)?;
-@@ -2930,7 +2958,7 @@ impl Walk<'_, '_> {
+@@ -3317,7 +3345,7 @@ impl Walk<'_, '_> {
                              continue;
                          }
                          let to = match slot {
@@ -79,7 +89,7 @@ index a21eeb8..20b8437 100644
                                  Some(t) => Slot::At(t),
                                  None => continue,
 diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
-index 6248375..c740bb0 100644
+index 756dd92e7..980f28a3a 100644
 --- a/crates/metal2vulkan/src/memory/provenance/cells.rs
 +++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
 @@ -7,9 +7,12 @@
@@ -98,7 +108,7 @@ index 6248375..c740bb0 100644
  //!
  //! **Closure.** The analysis first assumes every alloca forwards, runs the fixpoint, and then
  //! verifies each alloca against the final facts ([`verify`]). An alloca is **open** (its pointer
-@@ -97,20 +100,65 @@ use crate::air::ir::{
+@@ -105,20 +108,65 @@ use crate::air::ir::{
  use crate::budget::{tree_bytes, Meter};
  use crate::error::Error;
  
@@ -167,7 +177,7 @@ index 6248375..c740bb0 100644
      }
  }
  
-@@ -369,7 +417,7 @@ impl Cells {
+@@ -377,7 +425,7 @@ impl Cells {
          {
              m.tick(1)?;
              let meets = match slot {
@@ -176,7 +186,7 @@ index 6248375..c740bb0 100644
                  Slot::At(o) => lo < o.saturating_add(POINTER_BYTES) && o < hi,
              };
              if meets {
-@@ -407,7 +455,7 @@ impl Cx<'_> {
+@@ -415,7 +463,7 @@ impl Cx<'_> {
                  _ => None,
              })
              .collect();
@@ -185,7 +195,7 @@ index 6248375..c740bb0 100644
          let mut out = PtrFact::BOTTOM;
          let mut zeroed = false;
          for a in cells {
-@@ -420,7 +468,7 @@ impl Cx<'_> {
+@@ -428,7 +476,7 @@ impl Cx<'_> {
              let all = (a, Slot::At(i64::MIN))..=(a, Slot::Any);
              for (&(_, s), x) in self.cells.contents.range(all) {
                  m.tick(1)?;
@@ -194,7 +204,7 @@ index 6248375..c740bb0 100644
                      out = PtrFact {
                          roots: self.sets.join(out.roots, x.roots, m)?,
                          range: out.range.join(x.range),
-@@ -474,7 +522,7 @@ impl Cx<'_> {
+@@ -482,7 +530,7 @@ impl Cx<'_> {
                      _ => None,
                  })
                  .collect();
@@ -203,7 +213,7 @@ index 6248375..c740bb0 100644
              for a in cells {
                  // A pool keeps its pointers whatever their slots.
                  let slot = if self.cells.facts.pooled.contains(&a) {
-@@ -526,7 +574,7 @@ impl Cx<'_> {
+@@ -534,7 +582,7 @@ impl Cx<'_> {
      /// in them, when the pointer addresses only forwarding cells at a translation-time constant
      /// offset; `None` otherwise (the fill is then a data access of its bytes, [`verify`]).
      fn zero_bytes(&self, pf: PtrFact, len: u64) -> Option<(Vec<InstId>, i64, i64)> {
@@ -212,7 +222,7 @@ index 6248375..c740bb0 100644
              return None;
          };
          let hi = lo.checked_add(i64::try_from(len).ok()?)?;
-@@ -549,7 +597,7 @@ impl Cx<'_> {
+@@ -557,7 +605,7 @@ impl Cx<'_> {
          if df == PtrFact::BOTTOM || sf == PtrFact::BOTTOM {
              return Ok(None);
          }
@@ -221,7 +231,7 @@ index 6248375..c740bb0 100644
              return Ok(None);
          };
          let (droots, sroots) = (self.sets.get(df.roots), self.sets.get(sf.roots));
-@@ -719,7 +767,7 @@ impl Cx<'_> {
+@@ -727,7 +775,7 @@ impl Cx<'_> {
              for (&(_, slot), x) in self.cells.contents.range(all) {
                  m.tick(1)?;
                  let to = match slot {
@@ -230,17 +240,17 @@ index 6248375..c740bb0 100644
                      Slot::At(o) => match ends.image(o, len) {
                          Some(t) => Slot::At(t),
                          None => continue,
-@@ -787,6 +835,9 @@ struct Use {
-     slots: BTreeMap<i64, TypeId>,
-     /// The pointer type of a pointer access at an unknown offset.
-     wild: Option<TypeId>,
+@@ -798,6 +846,9 @@ struct Use {
+     /// Some pointer access at an unknown offset is not proven to lie at a multiple of the
+     /// pointer's size.
+     wild_unaligned: bool,
 +    /// The residues of the pointer accesses at a run-time multiple of a stride (`(rem, step)` of
 +    /// [`Slot::Step`]), with the pointer type accessed there.
 +    steps: BTreeMap<(i64, i64), TypeId>,
      /// The bytes of each data access, `[lo, hi)`, ordered, each once.
      data: BTreeSet<(i64, i64)>,
      /// Some data access has bytes that are not translation-time constants.
-@@ -991,6 +1042,11 @@ impl Round {
+@@ -1094,6 +1145,11 @@ impl Round {
                  u.slots
                      .len()
                      .saturating_mul(map_entry_bytes::<i64, TypeId>())
@@ -252,7 +262,7 @@ index 6248375..c740bb0 100644
                      .saturating_add(u.data.len().saturating_mul(range))
                      .saturating_add(u.zero.len().saturating_mul(range))
              })
-@@ -1217,7 +1273,12 @@ impl Verdict {
+@@ -1323,7 +1379,12 @@ impl Verdict {
  
  /// Whether every pointer access of `u` is of a thread-space pointer: one work unit per slot.
  fn thread_only(cx: &Cx<'_>, u: &Use, m: &mut Meter) -> Result<bool, Error> {
@@ -266,7 +276,7 @@ index 6248375..c740bb0 100644
          m.tick(1)?;
          if cx.space_of(*t) != Some(AddrSpace::Thread) {
              return Ok(false);
-@@ -1658,7 +1719,7 @@ impl Kept {
+@@ -1764,7 +1825,7 @@ impl Kept {
                          // keeps clear of every pointer slot, and of a wild access, which no data
                          // may meet ([`disciplined`]).
                          if let Some(k) = self.cells.get_mut(c) {
@@ -275,7 +285,7 @@ index 6248375..c740bb0 100644
                                  *k = false;
                                  changed = true;
                              }
-@@ -1683,7 +1744,7 @@ fn copy_disciplined(
+@@ -1789,7 +1850,7 @@ fn copy_disciplined(
  ) -> Result<bool, Error> {
      for c in ends.src.iter().chain(&ends.dst) {
          m.tick(1)?;
@@ -284,7 +294,7 @@ index 6248375..c740bb0 100644
              return Ok(false);
          }
      }
-@@ -1729,7 +1790,12 @@ fn copy_disciplined(
+@@ -1835,7 +1896,12 @@ fn copy_disciplined(
  impl Use {
      /// Some pointer is stored into or loaded from the alloca: only then does forwarding matter.
      fn pointers(&self) -> bool {
@@ -298,25 +308,28 @@ index 6248375..c740bb0 100644
      }
  }
  
-@@ -1739,11 +1805,11 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+@@ -1845,6 +1911,9 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
      if u.open {
          return Ok(false);
      }
-+    if u.unknown() && (!u.data.is_empty() || u.data_unknown || !u.zero.is_empty()) {
++    if !u.steps.is_empty() && (!u.data.is_empty() || u.data_unknown || !u.zero.is_empty()) {
 +        return Ok(false);
 +    }
      if let Some(w) = u.wild {
--        if !u.data.is_empty() || u.data_unknown || !u.zero.is_empty() {
--            return Ok(false);
--        }
+         if !u.data.is_empty() || u.data_unknown {
+             return Ok(false);
+@@ -1857,7 +1926,7 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+         if !u.zero.is_empty() && (u.wild_unaligned || !u.zero.iter().all(whole)) {
+             return Ok(false);
+         }
 -        for t in u.slots.values() {
 +        for t in u.slots.values().chain(u.steps.values()) {
              m.tick(1)?;
              if *t != w {
                  return Ok(false);
-@@ -1751,6 +1817,23 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+@@ -1865,6 +1934,23 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
          }
-         return Ok(true);
+         return fills_cover_slots(u, m);
      }
 +    // The accesses at a residue: each is of the pointer type of every access it meets, another
 +    // residue's or an exact slot's.
@@ -338,7 +351,7 @@ index 6248375..c740bb0 100644
      if u.data_unknown {
          return Ok(false);
      }
-@@ -1845,7 +1928,7 @@ fn note_access(
+@@ -1963,7 +2049,7 @@ fn note_access(
                  u.open = true;
                  continue;
              }
@@ -347,7 +360,7 @@ index 6248375..c740bb0 100644
                  Slot::At(o) => {
                      if !u.slots.contains_key(&o) {
                          m.charge(map_entry_bytes::<i64, TypeId>())?;
-@@ -1854,6 +1937,14 @@ fn note_access(
+@@ -1972,6 +2058,14 @@ fn note_access(
                          u.open = true;
                      }
                  }

@@ -55,6 +55,15 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).
 - A texture's swizzle (its descriptor's, or a view's) reaches metal2vulkan: ANGLE reads a depth texture as
   `(d, 0, 0, 1)` through a view swizzled `(red, zero, zero, one)`, where the unswizzled read is Metal's `(d, d, d, 1)`.
+- `newTextureViewWithDescriptor:` (macOS 26) ignores the descriptor's `minLOD` (macOS 27) and says so in the system log.
+  `test/test_views_samplers.mm` checks views, samplers' border colours and `allocatedSize`; it passes on a Mac too.
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
-  addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
+  addresses read at a run-time index. `patches/metal2vulkan/0009` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- Engines that compile their MSL at run time (3DMark's Steel Nomad) ask for a pipeline's reflection and bind each
+  buffer and texture at the index it names; a nil reflection leaves every one at `0xFFFFFFFF`, and every draw empty.
+  The plugin answers metal2vulkan's reflection (`xm2v_*_new_reflected`, JSON over the bridge) as `MTLBinding`
+  objects. SPIRV-Cross pads argument buffers with `constant void*`, whose reflection metal2vulkan refuses:
+  `patches/metal2vulkan/0004` answers its pointee as `MTLDataTypeNone`, and a reflection still refused makes the
+  pipeline without one. On this guest arm64 processes load the arm64e slice of `libxnu_m2v.dylib`, so both slices
+  must carry the bridge's symbols.

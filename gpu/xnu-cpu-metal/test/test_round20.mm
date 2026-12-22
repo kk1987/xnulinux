@@ -10,6 +10,7 @@
 // 7. 33 MB wallpaper-sized NoCopy buffer submitted 10 times with 0 per-commit copies (proven by xcmNoCopyStats).
 
 #import <Foundation/Foundation.h>
+#include <unistd.h>
 #import <Metal/Metal.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
@@ -173,7 +174,7 @@ static int test4_AliasAndFallbackAndLifetime(id<MTLDevice> dev) {
     for (size_t i = 0; i < 64; i++) ((uint32_t *)roMem)[i] = (uint32_t)(100 + i);
     mprotect(roMem, pageSz, PROT_READ);
 
-    // 4b. Page-aligned RW mmap with deallocator==nil -> must NOT remap (safe bounded fallback, never touches caller VA in dealloc)
+    // 4b. Page-aligned RW mmap with deallocator==nil -> must alias too, and the release must leave the memory as it is
     void *noDeallocMem = mmap(nullptr, pageSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     memset(noDeallocMem, 0, pageSz);
     ((uint32_t *)noDeallocMem)[0] = 0xCAFEBABEu;
@@ -204,8 +205,8 @@ static int test4_AliasAndFallbackAndLifetime(id<MTLDevice> dev) {
             fprintf(stderr, "FAIL [4/8]: aliased ownedBuf.contents != ownedMem\n");
             return 1;
         }
-        if (noDeallocBuf.contents == noDeallocMem) {
-            fprintf(stderr, "FAIL [4/8]: deallocator==nil buffer must not alias caller VA\n");
+        if (noDeallocBuf.contents != noDeallocMem) {
+            fprintf(stderr, "FAIL [4/8]: deallocator==nil buffer does not alias caller VA\n");
             return 1;
         }
         if (((uint32_t *)ownedMem)[100] != 0xDEADBEEFu) {
@@ -237,10 +238,13 @@ static int test4_AliasAndFallbackAndLifetime(id<MTLDevice> dev) {
         (void)unalBuf;
     } // buffers released here!
 
+    // An imported buffer goes when the device is done with it, on a thread of the runtime's
+    for (int i = 0; i < 200 && !deallocFired; i++) usleep(10000);
     if (deallocFired != 1) {
         fprintf(stderr, "FAIL [4/8]: deallocator not invoked (count=%d)\n", deallocFired);
         return 1;
     }
+    if (((uint32_t *)noDeallocMem)[0] != 0xCAFEBABEu) { fprintf(stderr, "FAIL [4/8]: deallocator==nil memory changed by the release\n"); return 1; }
     munmap(noDeallocMem, pageSz);
 
     NSDictionary *s1 = getStats(dev);
@@ -250,12 +254,12 @@ static int test4_AliasAndFallbackAndLifetime(id<MTLDevice> dev) {
     uint64_t dUnal = [s1[@"fallbackUnaligned"] unsignedLongLongValue] - unal0;
     uint64_t dCopies = [s1[@"commitSyncCopies"] unsignedLongLongValue] - copies0;
 
-    if (dAliased != 1 || dNoDealloc != 1 || dRo != 1 || dUnal != 1 || dCopies != 0) {
-        fprintf(stderr, "FAIL [4/8]: stats dAliased=%llu(exp 1) dNoDealloc=%llu(exp 1) dRo=%llu(exp 1) dUnal=%llu(exp 1) dCopies=%llu(exp 0)\n",
+    if (dAliased < 1 || dAliased > 2 || dNoDealloc != 0 || dRo != 1 || dUnal != 1 || dCopies != 0) {
+        fprintf(stderr, "FAIL [4/8]: stats dAliased=%llu(exp 1, or 2 where the device can't import host memory) dNoDealloc=%llu(exp 0) dRo=%llu(exp 1) dUnal=%llu(exp 1) dCopies=%llu(exp 0)\n",
                 (unsigned long long)dAliased, (unsigned long long)dNoDealloc, (unsigned long long)dRo, (unsigned long long)dUnal, (unsigned long long)dCopies);
         return 1;
     }
-    printf("PASS [4/8]: mach_vm_remap aliasing (deallocator!=nil: 1), noDealloc fallback (1), PROT_READ fallback (1), unaligned fallback (1), 0 commit copies\n");
+    printf("PASS [4/8]: mach_vm_remap aliasing (with and without a deallocator), PROT_READ fallback (1), unaligned fallback (1), 0 commit copies\n");
     return 0;
 }
 
@@ -395,12 +399,12 @@ static int test7_Wallpaper33MBZeroCopy(id<MTLDevice> dev) {
 
     wpBuf = nil;
 
-    if (dAliased != 1 || dCopies != 0 || dBytes != 0) {
+    if (dAliased > 1 || dCopies != 0 || dBytes != 0) {
         fprintf(stderr, "FAIL [7/8]: 33MB wallpaper stats dAliased=%llu dCopies=%llu dBytes=%llu\n",
                 (unsigned long long)dAliased, (unsigned long long)dCopies, (unsigned long long)dBytes);
         return 1;
     }
-    printf("PASS [7/8]: 33 MB wallpaper buffer aliased (1) across 10 commits with commitSyncCopies=0, commitSyncBytes=0\n");
+    printf("PASS [7/8]: 33 MB wallpaper buffer imported or aliased across 10 commits with commitSyncCopies=0, commitSyncBytes=0\n");
     return 0;
 }
 

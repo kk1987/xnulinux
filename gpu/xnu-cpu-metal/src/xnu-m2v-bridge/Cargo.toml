@@ -9,6 +9,7 @@ name = "xnu_m2v"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+ash = { version = "0.38", default-features = false }
 metal2vulkan = { path = "../metal2vulkan/crates/metal2vulkan", features = ["ash"] }
 metal2vulkan-runtime = { path = "../metal2vulkan/crates/metal2vulkan-runtime" }
 libc = "0.2"

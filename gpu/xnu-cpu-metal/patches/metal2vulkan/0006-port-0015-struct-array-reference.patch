@@ -1,0 +1,293 @@
+From cbd46ad502f9c3eae032ba1c034d360636b37360 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 11:51:48 -0800
+Subject: [PATCH 06/10] port: 0015-struct-array-reference
+
+---
+ crates/metal2vulkan-air/src/abi/args.rs       |   2 +-
+ crates/metal2vulkan-air/src/abi/check.rs      |  19 +++-
+ crates/metal2vulkan-air/src/abi/mod.rs        |   3 +-
+ crates/metal2vulkan-air/src/abi/tests.rs      |  74 ++++++++++++
+ .../tests/engine_struct_array_reference.rs    | 107 ++++++++++++++++++
+ crates/metal2vulkan/src/tests/mod.rs          |   1 +
+ 6 files changed, 203 insertions(+), 3 deletions(-)
+ create mode 100644 crates/metal2vulkan/src/tests/engine_struct_array_reference.rs
+
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+index 8dff2202d..0dc4481f9 100644
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -93,7 +93,7 @@ pub(super) fn field_holder(
+ }
+ 
+ /// `ty` with every enclosing array removed, so an array of members is the member it holds.
+-fn strip_arrays(m: &Module, ty: TypeId) -> TypeId {
++pub(super) fn strip_arrays(m: &Module, ty: TypeId) -> TypeId {
+     let mut ty = ty;
+     // Each step reaches a type interned before the one it came from, so this terminates.
+     while let Some(Type::Array { elem, .. }) = m.types().get(ty) {
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+index be5b85e16..db10c824a 100644
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -3,6 +3,7 @@
+ 
+ use std::collections::BTreeSet;
+ 
++use super::args::strip_arrays;
+ use super::md::{abi_error, Site};
+ use super::{
+     Access, AirAbi, CoreImageKernel, CoreImageParam, CoreImageRole, EntryPoint, ParamBinding,
+@@ -173,7 +174,7 @@ fn entry(
+         }
+         if let (Some(layouts), Some(pointee)) = (layouts, pointees.param(e.func, p.param as usize))
+         {
+-            pointee_check(abi, layouts, p, pointee, &arg_site, meter)?;
++            pointee_check(abi, layouts, p, described(m, p, pointee), &arg_site, meter)?;
+         }
+     }
+     outputs(m, e, *ret, site)?;
+@@ -452,6 +453,22 @@ fn read_through_constant(role: &ParamRole, space: Option<AddrSpace>) -> bool {
+         && space == Some(AddrSpace::Constant)
+ }
+ 
++/// The type a pointer parameter's metadata describes, from its pointee. A struct layout
++/// (`air.struct_type_info`) describes a struct, and a reference to an array of it (`T (&)[n]`, or
++/// `T (&)[]`, whose pointee is `[0 x T]`) points at the array: its `air.arg_type_size` is the
++/// element's, as its `air.buffer_size` is the array's (a multiple of it). The decode reads the
++/// layout's members through the same arrays (`args::field_holder`).
++fn described(m: &Module, p: &ParamBinding, pointee: TypeId) -> TypeId {
++    match &p.role {
++        ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) | ParamRole::Threadgroup(b)
++            if b.layout.is_some() =>
++        {
++            strip_arrays(m, pointee)
++        }
++        _ => pointee,
++    }
++}
++
+ /// `air.arg_type_size`, `air.arg_type_align_size`, `air.buffer_size`, and `air.struct_type_info` of
+ /// a pointer parameter against the DataLayout of its pointee.
+ pub(super) fn pointee_check(
+diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
+index ff56dfe0f..0a2c11206 100644
+--- a/crates/metal2vulkan-air/src/abi/mod.rs
++++ b/crates/metal2vulkan-air/src/abi/mod.rs
+@@ -28,7 +28,8 @@
+ //! parameter once, with a role that agrees with the parameter's type, and has a scalar or vector
+ //! output exactly when it returns a value. For typed-pointer bitcode, the `air.arg_type_size` of an
+ //! argument buffer, a threadgroup argument, a buffer with a struct layout or a Core Image pointer
+-//! equals the allocation size of its pointee under the DataLayout; a plain buffer's states its
++//! equals the allocation size of its pointee under the DataLayout (with a struct layout, of the
++//! element of a reference to an array); a plain buffer's states its
+ //! declared type, which may differ from the pointee (Apple's OpenGL front end declares byte buffers
+ //! behind typed pointers). A buffer's `air.buffer_size` is a multiple of its declared type's size
+ //! (a reference to an array), and every `air.struct_type_info` member starts inside its container,
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index d763b8c1b..9959c463f 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -5746,3 +5746,77 @@ fn an_entry_takes_a_writable_texture_through_its_arguments_at_any_depth() {
+         );
+     }
+ }
++
++/// A storage buffer bound as a reference to an array of structs, as an engine's generated MSL
++/// declares one (`device S (&name [[buffer(0)]])[]`; Blender's `ObjectBounds (&bounds_buf)[]`):
++/// the typed pointer's pointee is the array, `[0 x S]` (`[n x S]` for `S (&)[n]`), while the
++/// metadata states the struct's size and layout and, for a sized array, the array's size. A
++/// stated size that is not the struct's, or an array size that is not a multiple of it, stays
++/// refused.
++#[test]
++fn a_reference_to_an_array_of_structs_states_its_element() {
++    // `struct S { float4 corners[4]; float4 sphere; }`, 80 bytes, as a `[len x S]` pointee.
++    let decoded = |len: u64, size: u64, buffer_size: Option<u64>| {
++        let mut b = ModuleBuilder::new();
++        let params = kernel_params(&mut b);
++        let void = b.void();
++        let f = entry_fn(&mut b, "k", void, &params);
++        let f32t = b.float();
++        let v4 = b.vector(f32t, 4);
++        let corners = b.array(v4, 4);
++        let s = b.struct_ty(&[corners, v4]);
++        let pointee = b.array(s, len);
++        let layout = node(
++            &mut b,
++            &[
++                I(0),
++                I(16),
++                I(4),
++                S("float4"),
++                S("corners"),
++                I(64),
++                I(16),
++                I(0),
++                S("float4"),
++                S("sphere"),
++            ],
++        );
++        let mut buf = vec![I(0), S("air.buffer")];
++        if let Some(n) = buffer_size {
++            buf.extend([S("air.buffer_size"), I(n)]);
++        }
++        buf.extend([
++            S("air.location_index"),
++            I(0),
++            I(1),
++            S("air.read_write"),
++            S("air.address_space"),
++            I(1),
++            S("air.struct_type_info"),
++            N(layout),
++            S("air.arg_type_size"),
++            I(size),
++            S("air.arg_type_align_size"),
++            I(16),
++            S("air.arg_type_name"),
++            S("S"),
++            S("air.arg_name"),
++            S("bounds_buf"),
++        ]);
++        let args = [buf, texture_arg(1), sampler_arg(2), gid_arg(3)];
++        let arg_nodes: Vec<_> = args.iter().map(|a| N(node(&mut b, a))).collect();
++        let inputs = node(&mut b, &arg_nodes);
++        let outputs = node(&mut b, &[]);
++        let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
++        b.named_md("air.kernel", &[e]);
++        let m = b.finish().unwrap();
++        let pointees = PointeeTable::from_params(&[&[Some(pointee), None, None, None]]);
++        decode(&m, &pointees, &mut meter())
++            .map(|_| ())
++            .map_err(abi_kind)
++    };
++    assert_eq!(decoded(0, 80, None), Ok(()));
++    assert_eq!(decoded(3, 80, Some(240)), Ok(()));
++    assert_eq!(decoded(0, 84, None), Err(AbiError::TypeSizeMismatch));
++    assert_eq!(decoded(3, 80, Some(200)), Err(AbiError::TypeSizeMismatch));
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs b/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs
+new file mode 100644
+index 000000000..06989d2a0
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs
+@@ -0,0 +1,107 @@
++//! A storage buffer bound as a reference to an array of structs, end to end.
++//!
++//! Generated MSL binds a storage buffer as a reference to an array of unknown bound
++//! (`device S (&bounds [[buffer(0)]])[]`; Blender's draw manager binds its object bounds, infos and
++//! matrices so). Apple's compiler points the parameter at `[0 x S]` and states the struct's size
++//! and layout (`air.arg_type_size`, `air.struct_type_info`), and the kernel indexes the array.
++//! The kernel below is that shape, written for this test: each thread doubles its element's
++//! `sphere` into its `corners[2]`. It translates on the tested profiles and runs on the CPU
++//! interpreter. `llvm-as` assembles it; without it the test skips visibly.
++
++use crate::device::DevicePolicy;
++use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
++use crate::pipeline::testing::{compile_kept, llvm_assemble, profile, AssembleError, Scratch};
++use crate::spirv::interp::{run, Buffer, Config, Resources};
++
++/// `struct S { float4 corners[4]; float4 sphere; }`, `kernel k(device S (&bounds)[] [[buffer(0)]],
++/// uint id [[thread_position_in_grid]])`: `bounds[id].corners[2] = bounds[id].sphere * 2`.
++const KERNEL: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v29-apple-macosx27.0.0"
++
++%struct.S = type { [4 x <4 x float>], <4 x float> }
++
++define void @k(ptr addrspace(1) noundef "air-buffer-no-alias" %bounds, i32 noundef %id) local_unnamed_addr #0 {
++  %i = zext i32 %id to i64
++  %sp = getelementptr inbounds [0 x %struct.S], ptr addrspace(1) %bounds, i64 0, i64 %i, i32 1
++  %s = load <4 x float>, ptr addrspace(1) %sp, align 16
++  %d = fadd fast <4 x float> %s, %s
++  %cp = getelementptr inbounds [0 x %struct.S], ptr addrspace(1) %bounds, i64 0, i64 %i, i32 0, i64 2
++  store <4 x float> %d, ptr addrspace(1) %cp, align 16
++  ret void
++}
++
++attributes #0 = { nounwind }
++
++!air.kernel = !{!0}
++!air.compile_options = !{!5, !6}
++!air.version = !{!7}
++!air.language_version = !{!8}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !9, !"air.arg_type_size", i32 80, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"S", !"air.arg_name", !"bounds"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!5 = !{!"air.compile.denorms_disable"}
++!6 = !{!"air.compile.fast_math_enable"}
++!7 = !{i32 2, i32 9, i32 0}
++!8 = !{!"Metal", i32 4, i32 1, i32 0}
++!9 = !{i32 0, i32 16, i32 4, !"float4", !"corners", i32 64, i32 16, i32 0, !"float4", !"sphere"}
++"#;
++
++/// Element `e`'s 20 floats: its corners hold `e * 100 + lane`, its sphere `e + 1` in every lane.
++fn element(e: usize) -> Vec<f32> {
++    let mut v: Vec<f32> = (0..16).map(|l| (e * 100 + l) as f32).collect();
++    v.extend([(e + 1) as f32; 4]);
++    v
++}
++
++/// Three threads each write their own element; the fourth element is left as it was.
++#[test]
++fn each_thread_reaches_its_own_element() {
++    let scratch = Scratch::new("m2v-struct-array-reference");
++    let path = scratch.path().join("k.ll");
++    std::fs::write(&path, KERNEL).expect("write");
++    let bitcode = match llvm_assemble(&path) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the kernel: {why}"),
++    };
++    let input: Vec<f32> = (0..4).flat_map(element).collect();
++    let mut want = input.clone();
++    for e in 0..3 {
++        want[e * 20 + 8..e * 20 + 12].fill(2.0 * (e + 1) as f32);
++    }
++    for stem in ["moltenvk-m3", "lavapipe", "vk12-floor"] {
++        let profile = profile(stem, DevicePolicy::default()).expect("profile");
++        let (_, _, module) =
++            compile_kept(&bitcode, "k", &profile).unwrap_or_else(|e| panic!("{stem}: {e}"));
++        let res = Resources {
++            buffers: vec![Buffer {
++                slot: Some(ResourceSlot {
++                    stage: Stage::Kernel,
++                    kind: ResourceKind::Buffer,
++                    index: 0,
++                }),
++                address: None,
++                bytes: input.iter().flat_map(|x| x.to_le_bytes()).collect(),
++            }],
++            push: vec![0; 128],
++            spec: Default::default(),
++        };
++        let cfg = Config {
++            workgroups: [3, 1, 1],
++            ..Config::default()
++        };
++        let out = run(&module, &cfg, res).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
++        let got: Vec<f32> = out.buffers[0]
++            .as_chunks::<4>()
++            .0
++            .iter()
++            .map(|c| f32::from_le_bytes(*c))
++            .collect();
++        assert_eq!(got, want, "{stem}");
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index cfe59d12b..6e7103cec 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -180,6 +180,7 @@ mod engine_simd_past_n;
+ mod engine_simd_products;
+ mod engine_skeleton;
+ mod engine_specialized_folds;
++mod engine_struct_array_reference;
+ mod engine_specialized_name;
+ mod engine_spirv_cross_forms;
+ mod engine_srgb_decode;
