@@ -139,6 +139,7 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 	return (long)len;
 }
 long fki_file_sync(void *file) { host_syncs++; return host_sync; }
+long fki_file_sync_behind(void *file) { (void)file; return 0; }
 static unsigned char *host_out; static unsigned long host_out_len;	/* what was written to a host file, when a case keeps it */
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
@@ -296,9 +297,14 @@ long fki_input_read(void *buf, unsigned long len) { (void)buf; (void)len; return
 long fki_net_recv_batch(void *buf, unsigned long len) { (void)buf; (void)len; return 0; }
 long fki_net_send_batch(const void *buf, unsigned long len) { (void)buf; (void)len; return -95; }
 long fki_file_discard(void *file, fki_u64 off, unsigned long len) { (void)file; (void)off; (void)len; return -95; }
-long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+static int host_op = -1; static fki_u64 host_op_off, host_op_tag; static unsigned long host_op_len; static unsigned int host_op_nsegs;
+long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
 		     const struct fki_disk_seg *segs, unsigned int nsegs)
-{ (void)file; (void)write; (void)off; (void)tag; (void)segs; (void)nsegs; return -95; }
+{
+	(void)file;
+	host_op = op; host_op_off = off; host_op_tag = tag; host_op_nsegs = nsegs; host_op_len = nsegs ? segs[0].len : 0;
+	return 0;
+}
 unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max) { (void)out; (void)max; return 0; }
 void fki_disk_drain(void) {}
 void fki_disk_reset(void) {}
@@ -1167,6 +1173,23 @@ static int not_synced(void)
 	CK(r == -6 && host_syncs == 0, "a flush without a disk: %lld after %d fsyncs, not -6 after 0", r, host_syncs);
 	return bad;
 }
+/* a queued flush reaches the host without segments, a queued discard as its range, neither checked as memory of XNU's */
+static int queued(void)
+{
+	struct linux64_disk_seg seg = { 0, 3 << 20 };
+	struct linux64_disk_submit_req q = { .tag = 33, .write = LINUX64_DISK_OP_SYNC, .result = 1 };
+	int bad = 0;
+
+	xnu_hook_body(0, LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == 0 && host_op == FKI_DISK_SYNC && host_op_nsegs == 0 && host_op_tag == 33 && host_syncs == 0,
+	   "a queued flush: %lld, op %d, %u segments, %d fsyncs waited for", (long long)q.result, host_op, host_op_nsegs, host_syncs);
+	q = (struct linux64_disk_submit_req){ .tag = 34, .write = LINUX64_DISK_OP_DISCARD, .off = 1 << 20, .nsegs = 1, .segs = &seg, .result = 1 };
+	xnu_hook_body(0, LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == 0 && host_op == FKI_DISK_DISCARD && host_op_off == 1 << 20 && host_op_len == 3 << 20 && host_op_tag == 34,
+	   "a queued discard: %lld, op %d, %lu bytes at %llu", (long long)q.result, host_op, host_op_len, (unsigned long long)host_op_off);
+	return bad;
+}
+static int c_disk_queued(void) { small(); host_files = 1; disk = "/var/tmp/disk.img"; return insmod(0, queued); }
 static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
 
 /* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
@@ -2035,6 +2058,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a trust cache that ends on a page, no framebuffer", c_tc_only },
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
+	{ "disk=: a queued flush and a queued discard", c_disk_queued },
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
 	{ "no input_in: 0, events may still come through fki's /dev/xnu-input", c_input_none },

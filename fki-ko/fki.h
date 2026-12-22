@@ -217,7 +217,15 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
  * (workqueue-backed, raises FKI_EVENT_DISK on completion). fki_disk_drain() waits for queued I/O and keeps
  * its completions (host suspend); fki_disk_reset() also drops them: call it before freeing guest DRAM or
  * closing the backing file.
+ *
+ * FKI_DISK_SYNC (vfs_fsync; no segments) and FKI_DISK_DISCARD (punch a hole; one segment, only its len is read) go the
+ * same way, result 0 or a negative errno: either can take seconds, and a CPU that waited for it inside a host call would
+ * take no IPI meanwhile. A sync covers the writes that had completed when it was submitted, as a disk's flush does.
  */
+#define FKI_DISK_READ    0
+#define FKI_DISK_WRITE   1
+#define FKI_DISK_SYNC    2
+#define FKI_DISK_DISCARD 3
 #define FKI_DISK_MAX_SEGS 32
 struct fki_disk_seg {
 	void *host_va;
@@ -227,7 +235,7 @@ struct fki_disk_cqe {
 	fki_u64 tag;
 	long result;
 };
-long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
 		     const struct fki_disk_seg *segs, unsigned int nsegs);
 unsigned int fki_disk_poll(struct fki_disk_cqe *out, unsigned int max);
 void fki_disk_drain(void);
@@ -237,6 +245,11 @@ void fki_disk_reset(void);
  * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
  */
 long fki_file_sync(void *file);
+/*
+ * The same without waiting: 0 once it is queued, a failure goes to the host's log. For one file (the NVRAM image), whose
+ * writer has no use for the result. fki_disk_reset() waits for it.
+ */
+long fki_file_sync_behind(void *file);
 long fki_file_discard(void *file, fki_u64 off, unsigned long len);
 void fki_file_close(void *file);
 /* Read/write a host file from ordinary Linux context (not inside fki_enter()); bytes moved or -errno. */

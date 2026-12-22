@@ -709,6 +709,29 @@ long fki_file_sync(void *file)
 }
 EXPORT_SYMBOL(fki_file_sync);
 
+static struct file *fki_sync_behind_file;
+
+static void fki_sync_behind_fn(struct work_struct *w)
+{
+	int ret = vfs_fsync(READ_ONCE(fki_sync_behind_file), 0);
+
+	if (ret)
+		pr_err_ratelimited("fki: a queued fsync failed (%d)\n", ret);
+}
+static DECLARE_WORK(fki_sync_behind_work, fki_sync_behind_fn);
+
+long fki_file_sync_behind(void *file)
+{
+	if (!file)
+		return -EBADF;
+	if (!fki_disk_wq)
+		return fki_file_sync(file);
+	WRITE_ONCE(fki_sync_behind_file, file);
+	queue_work(fki_disk_wq, &fki_sync_behind_work);	/* one still queued has not started: it covers this one too */
+	return 0;
+}
+EXPORT_SYMBOL(fki_file_sync_behind);
+
 static void fki_file_discard_thunk(void *p)
 {
 	struct fki_file_args *a = p;
@@ -750,7 +773,7 @@ EXPORT_SYMBOL(fki_file_discard);
 struct fki_disk_req {
 	struct work_struct work;
 	struct file *file;
-	int write;
+	int op;		/* FKI_DISK_* */
 	int slot;
 	fki_u64 off;
 	fki_u64 tag;
@@ -794,15 +817,26 @@ static void fki_disk_work_fn(struct work_struct *w)
 	fki_u64 tag = req->tag;
 	int slot = req->slot;
 
-	if (req->write) {
+	switch (req->op) {
+	case FKI_DISK_SYNC:
+		res = vfs_fsync(req->file, 0);
+		break;
+	case FKI_DISK_DISCARD:
+		res = vfs_fallocate(req->file, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, pos, (loff_t)req->total);
+		if (res == -ENOSYS || res == -EROFS)
+			res = -EOPNOTSUPP;
+		break;
+	case FKI_DISK_WRITE:
 		iov_iter_kvec(&iter, ITER_SOURCE, req->kvec, req->nsegs, req->total);
 		file_start_write(req->file);
 		res = vfs_iter_write(req->file, &iter, &pos, 0);
 		file_end_write(req->file);
 		atomic_dec(&fki_disk_writes_inflight);
-	} else {
+		break;
+	default:
 		iov_iter_kvec(&iter, ITER_DEST, req->kvec, req->nsegs, req->total);
 		res = vfs_iter_read(req->file, &iter, &pos, 0);
+		break;
 	}
 
 	raw_spin_lock_irqsave(&fki_disk_cq_lock, flags);
@@ -823,7 +857,7 @@ static void fki_disk_work_fn(struct work_struct *w)
 		fki_event_raise(FKI_EVENT_DISK);
 }
 
-long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
+long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
 		     const struct fki_disk_seg *segs, unsigned int nsegs)
 {
 	struct file *f = file;
@@ -835,9 +869,13 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
 
 	if (!fki_disk_wq)
 		return -EOPNOTSUPP;
-	if (!f || (write && !(f->f_mode & FMODE_WRITE)))
+	if (op < FKI_DISK_READ || op > FKI_DISK_DISCARD)
+		return -EINVAL;
+	if (!f || (op != FKI_DISK_READ && !(f->f_mode & FMODE_WRITE)))
 		return -EBADF;
-	if (!segs || !nsegs || nsegs > FKI_DISK_MAX_SEGS)
+	if (op == FKI_DISK_SYNC ? nsegs != 0 : (!segs || !nsegs || nsegs > FKI_DISK_MAX_SEGS))
+		return -EINVAL;
+	if (op == FKI_DISK_DISCARD && nsegs != 1)
 		return -EINVAL;
 
 	raw_spin_lock_irqsave(&fki_disk_pool_lock, flags);
@@ -851,7 +889,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
 
 	req = &fki_disk_pool[slot];
 	req->file = f;
-	req->write = write;
+	req->op = op;
 	req->slot = slot;
 	req->off = off;
 	req->tag = tag;
@@ -865,9 +903,9 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
 	/*
 	 * Fast path: try an inline zero-copy RWF_NOWAIT read directly from the Linux page cache
 	 * when no async writes are in flight. Page-cache hits complete in ~1 us without kworker/IPI
-	 * hops (returns 1); cold NVMe misses (-EAGAIN) and all writes fall through to fki_disk_wq.
+	 * hops (returns 1); cold NVMe misses (-EAGAIN) and everything else fall through to fki_disk_wq.
 	 */
-	if (!write && atomic_read(&fki_disk_writes_inflight) == 0) {
+	if (op == FKI_DISK_READ && atomic_read(&fki_disk_writes_inflight) == 0) {
 		req->nowait_res = -EAGAIN;
 		fki_linux_runs(fki_disk_nowait_thunk, req);
 		if (req->nowait_res == (ssize_t)total) {
@@ -877,7 +915,7 @@ long fki_disk_submit(void *file, int write, fki_u64 off, fki_u64 tag,
 			return 1;
 		}
 	}
-	if (write)
+	if (op == FKI_DISK_WRITE)
 		atomic_inc(&fki_disk_writes_inflight);
 	INIT_WORK(&req->work, fki_disk_work_fn);
 	queue_work(fki_disk_wq, &req->work);

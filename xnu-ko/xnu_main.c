@@ -871,6 +871,63 @@ static void xnu_chans_close(void)
 		}
 }
 
+static char *put_dec(char *p, unsigned long v)
+{
+	char t[24]; int n = 0;
+	do { t[n++] = '0' + v % 10; v /= 10; } while (v);
+	while (n) *p++ = t[--n];
+	return p;
+}
+static void put_str(char **p, const char *s) { while (*s) *(*p)++ = *s++; }
+
+/* The frames of XNU's CPU c at its last host call; that stack may be gone since, and an unmapped frame ends the walk */
+static void log_call_frames(int c)
+{
+	struct xnu_world *w = xnu_worlds[LINUX64_CPU_SLOT(cpu_mpidr[c])];
+	unsigned long fp = w->xnu_regs[10];
+
+	logkv("xnu:   lr at that call", w->xnu_regs[11]);
+	for (int f = 0; f < 16 && fp >= XNU_VA_LO && fp < XNU_VA_HI && !(fp & 7); f++) {
+		fki_u64 w0, w1;
+		if (fki_high_read_u64x2(fp, &w0, &w1) != 0)
+			break;
+		unsigned long next = (unsigned long)w0;
+		logkv("xnu:   frame", w1);
+		if (next <= fp || next - fp > 0x100000UL) break;
+		fp = next;
+	}
+}
+
+/*
+ * What each of XNU's other CPUs was doing when CPU me panicked, taken before anything is logged: a panic over a CPU that
+ * did not answer (DebuggerXCallEnter) names the CPU, and only the host knows which call holds it. The numbers are enum
+ * linux64_call's. The CPUs that did answer spin in LINUX64_CALL_PREEMPTED; any other call a CPU is inside gets its frames.
+ */
+static struct { unsigned long call; int inside; } at_panic[XNU_MAX_CPUS];
+static void panic_cpus_take(void)
+{
+	for (int c = 0; c < cpus; c++) {
+		at_panic[c].call = READ_ONCE(cpu_hot[c].last_call);
+		at_panic[c].inside = READ_ONCE(cpu_hot[c].in_call);
+	}
+}
+static void panic_cpus_log(int me)
+{
+	for (int c = 0; c < cpus; c++) {
+		char b[120]; char *q = b;
+
+		if (c == me || (c && !cpu_running[c]))
+			continue;
+		put_str(&q, "xnu: at the panic, XNU CPU "); q = put_dec(q, (unsigned long)c);
+		put_str(&q, at_panic[c].inside ? ": inside host call " : ": in XNU, last host call ");
+		q = put_dec(q, at_panic[c].call);
+		*q = 0;
+		logs_alert(b);
+		if (at_panic[c].inside && at_panic[c].call != LINUX64_CALL_PREEMPTED && at_panic[c].call != LINUX64_CALL_IDLE)
+			log_call_frames(c);
+	}
+}
+
 /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
 static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsigned long a2);
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
@@ -999,7 +1056,17 @@ static __attribute__((__noinline__)) void xnu_handle_disk_submit(struct linux64_
 	if (!q) return;
 	f = (q->unit < LINUX64_DISK_MAX_UNITS) ? dk_file[q->unit] : 0;
 	if (!f || el0_mode || !img.region.va) { q->result = -95; return; }
+	if (q->write == LINUX64_DISK_OP_SYNC) {
+		q->result = fki_disk_submit(f, FKI_DISK_SYNC, 0, q->tag, 0, 0);
+		return;
+	}
 	if (!q->segs || q->nsegs == 0 || q->nsegs > FKI_DISK_MAX_SEGS) { q->result = -22; return; }
+	if (q->write == LINUX64_DISK_OP_DISCARD) {	/* a range of the file, no memory */
+		host_segs[0].host_va = 0;
+		host_segs[0].len = (unsigned long)q->segs[0].len;
+		q->result = fki_disk_submit(f, FKI_DISK_DISCARD, q->off, q->tag, host_segs, q->nsegs);
+		return;
+	}
 	for (i = 0; i < q->nsegs; i++) {
 		u64_t pa = q->segs[i].pa, slen = q->segs[i].len;
 		if (!slen || pa < img.region.pa || pa >= img.region.pa + img.region.size ||
@@ -1322,7 +1389,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (!q) return 0;
 		if (!nv_file) { q->result = -6; return 0; }
-		if (q->write == 2) q->result = fki_file_sync(nv_file);
+		if (q->write == 2) q->result = fki_file_sync_behind(nv_file);	/* every few seconds, from a CPU that must stay reachable */
 		else q->result = fki_file_rw(nv_file, (int)(q->write != 0), q->buf, (unsigned long)q->len, q->off);
 		return 0;
 	}
@@ -1516,6 +1583,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	}
 	if (call == LINUX64_CALL_PANIC) {
 		char m[500]; const char *f = (const char *)a1; unsigned i = 0;
+		panic_cpus_take();
 		while (f && f[i] && i < sizeof(m) - 1) { m[i] = f[i]; i++; }
 		m[i] = 0;
 		logs_alert("xnu: XNU panic:");
@@ -1542,6 +1610,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 				fp = next;
 			}
 		}
+		panic_cpus_log(in_c);
 		return 1;
 	}
 	if (call == LINUX64_CALL_CPU_START) {	/* start XNU's CPU of MPIDR a1 at linux64_cpu_entry(a2), asynchronously */
@@ -2008,15 +2077,7 @@ static void *monitor;
 static int monitor_cpu = -2;	/* -2: the first Linux CPU XNU does not run on; -1: no monitor */
 module_param(monitor_cpu, int, 0444);
 
-static char *put_dec(char *p, unsigned long v)
-{
-	char t[24]; int n = 0;
-	do { t[n++] = '0' + v % 10; v /= 10; } while (v);
-	while (n) *p++ = t[--n];
-	return p;
-}
 
-static void put_str(char **p, const char *s) { while (*s) *(*p)++ = *s++; }
 static void put_hex(char **p, unsigned long v) { for (int i = 44; i >= 0; i -= 4) *(*p)++ = "0123456789abcdef"[(v >> i) & 15]; }
 
 /* XNU's counters (enum linux64_counter) every 2 s for the first 3 minutes, then every 20 s */
@@ -2095,8 +2156,6 @@ static int monitor_fn(void *arg)
 			for (int c = 0; c < cpus && xnu_dbg; c++) {
 				if (s2idle_reset || (c && !cpu_running[c]) || cpu_hot[c].upcalls != seen[c]) { seen[c] = cpu_hot[c].upcalls; still[c] = 0; continue; }
 				if (++still[c] == 1) {
-					struct xnu_world *w = xnu_worlds[LINUX64_CPU_SLOT(cpu_mpidr[c])];
-					unsigned long fp = w->xnu_regs[10];
 					{
 						char ab[160]; char *q = ab;
 						put_str(&q, "xnu: XNU CPU "); q = put_dec(q, (unsigned long)c);
@@ -2108,17 +2167,7 @@ static int monitor_fn(void *arg)
 					logkv("xnu: XNU CPU silent for 2 s (no host call), cpu", (u64_t)c);
 					logkv("xnu:   its last host call", cpu_hot[c].last_call);
 					logkv("xnu:   still inside it (1) or back in XNU (0)", cpu_hot[c].in_call);
-					logkv("xnu:   lr at that call", w->xnu_regs[11]);
-					for (int f = 0; f < 16 && fp >= XNU_VA_LO && fp < XNU_VA_HI && !(fp & 7); f++) {
-						fki_u64 w0, w1;
-						/* the frame pointer is from the CPU's last host call: that stack may be gone since */
-						if (fki_high_read_u64x2(fp, &w0, &w1) != 0)
-							break;
-						unsigned long next = (unsigned long)w0;
-						logkv("xnu:   frame", w1);
-						if (next <= fp || next - fp > 0x100000UL) break;
-						fp = next;
-					}
+					log_call_frames(c);
 				}
 			}
 		}

@@ -11,7 +11,10 @@
 // synchronously through a bounce buffer (the host reads and writes the file in Linux context), or zero-copy through
 // LINUX64_CALL_DISK_SUBMIT, whose completions one dispatcher thread hands back to each unit. A write returns once it is in
 // Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file systems' barriers come
-// down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
+// down to) has the host fsync the file, and a discard punches a hole in it. Both are queued like the zero-copy I/O and
+// the thread sleeps until they complete: an fsync can take seconds, and a CPU waiting for it inside the host takes no
+// IPI, so a stackshot meanwhile (1 s for every CPU to stop) panics. LINUX64_CALL_DISK_SYNC and _DISCARD, which wait in
+// the host, are for a host without the queue.
 // Unit 0's interconnect is Virtual Interface, but PCI-Express when /chosen has a root-snapshot-name (xnu.ko
 // root_snapshot=, an A/B slot boot: docs/ab-upgrade.md): apfs.kext roots from the named snapshot, with the read-only
 // System volume and firmlinks of a Mac, only for a disk on such an interconnect.
@@ -55,6 +58,8 @@ constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as
 constexpr unsigned kSlots = 8;              // concurrent sync fallback bounce slots
 constexpr IOByteCount kBounce = 512 * 1024; // the largest piece one sync upcall moves
 constexpr unsigned kAsyncSlots = 32;        // concurrent zero-copy async I/O slots (QD32) per unit
+constexpr unsigned kWaitSlots = 8;          // concurrent flushes and discards per unit; their tags follow kAsyncSlots
+constexpr int kOpSync = 2, kOpDiscard = 3;  // LINUX64_DISK_OP_* (linux64_abi.h)
 constexpr unsigned kMaxSegs = 32;           // max physical scatter-gather segments per async I/O
 constexpr unsigned kEventDiskMask = (1U << 10); // LINUX64_EVENT_DISK
 constexpr unsigned kDiskFallbackMs = 50;
@@ -70,6 +75,10 @@ class XnuDisk : public IOBlockStorageDevice {
         UInt64 block;
         bool inUse;
     };
+    struct WaitSlot {
+        bool done;
+        int64_t result;
+    };
     static IOLock *sCqLock;
     static bool sCqWakePending;
     static bool sDispatcherStarted;
@@ -84,6 +93,8 @@ class XnuDisk : public IOBlockStorageDevice {
     IOLock *fAsyncLock = nullptr;
     AsyncSlot fAsync[kAsyncSlots] = {};
     uint32_t fAsyncFreeMask = 0;
+    WaitSlot fWait[kWaitSlots] = {};        // under fAsyncLock, as fAsync
+    uint32_t fWaitFreeMask = (1u << kWaitSlots) - 1;
     bool fUnmapSupported = true;
     volatile bool fStopping = false;
     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
@@ -92,6 +103,8 @@ class XnuDisk : public IOBlockStorageDevice {
     static void completeThread(void *, wait_result_t);
     static void drainCompletions();
     static bool ensureAsyncDispatcher();
+    bool queueAndWait(int op, UInt64 offset, UInt64 length, long *result);
+    long discard(UInt64 offset, UInt64 length);
 
 public:
     bool start(IOService *provider) override;
@@ -298,7 +311,7 @@ void XnuDisk::drainCompletions()
         for (long i = 0; i < n; i++) {
             uint32_t unit = (uint32_t)(cqes[i].tag >> 32);
             uint32_t idx = (uint32_t)(cqes[i].tag & 0xffffffffU);
-            if (unit >= kMaxUnits || idx >= kAsyncSlots)
+            if (unit >= kMaxUnits || idx >= kAsyncSlots + kWaitSlots)
                 continue;
             XnuDisk *target = nullptr;
             IOLockLock(sCqLock);
@@ -308,6 +321,16 @@ void XnuDisk::drainCompletions()
             IOLockUnlock(sCqLock);
             if (!target)
                 continue;
+            if (idx >= kAsyncSlots) {
+                WaitSlot *w = &target->fWait[idx - kAsyncSlots];
+                IOLockLock(target->fAsyncLock);
+                w->result = cqes[i].result;
+                w->done = true;
+                IOLockWakeup(target->fAsyncLock, w, true);
+                IOLockUnlock(target->fAsyncLock);
+                target->release();
+                continue;
+            }
             AsyncSlot slot = {};
             IOLockLock(target->fAsyncLock);
             if (target->fAsync[idx].inUse) {
@@ -486,6 +509,48 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
     return kIOReturnSuccess;
 }
 
+// A flush or a discard through the host's queue, this thread asleep until it is done. False when the host has no queue.
+bool XnuDisk::queueAndWait(int op, UInt64 offset, UInt64 length, long *result)
+{
+    if (!sAsyncReady || fStopping)
+        return false;
+    linux64_disk_seg seg = { 0, length };
+    IOLockLock(fAsyncLock);
+    while (fWaitFreeMask == 0)
+        IOLockSleep(fAsyncLock, &fWaitFreeMask, THREAD_UNINT);
+    unsigned idx = (unsigned)__builtin_ctz(fWaitFreeMask);
+    fWaitFreeMask &= ~(1u << idx);
+    WaitSlot *w = &fWait[idx];
+    w->done = false;
+    IOLockUnlock(fAsyncLock);
+
+    uint64_t tag = ((uint64_t)fUnit << 32) | (kAsyncSlots + idx);
+    long r;
+    while ((r = linux64_disk_submit(fUnit, tag, op, offset, &seg, op == kOpDiscard ? 1 : 0)) == -11)
+        IOSleep(1); // -EAGAIN: the host's queue is full
+    if (r == -95)   // -EOPNOTSUPP: as in doAsyncReadWrite
+        sAsyncReady = false;
+
+    IOLockLock(fAsyncLock);
+    if (r == 0) {
+        while (!w->done)
+            IOLockSleep(fAsyncLock, w, THREAD_UNINT);
+        *result = (long)w->result;
+    } else {
+        *result = r;
+    }
+    fWaitFreeMask |= (1u << idx);
+    IOLockWakeup(fAsyncLock, &fWaitFreeMask, true);
+    IOLockUnlock(fAsyncLock);
+    return r != -95;
+}
+
+long XnuDisk::discard(UInt64 offset, UInt64 length)
+{
+    long r;
+    return queueAndWait(kOpDiscard, offset, length, &r) ? r : linux64_disk_discard(fUnit, offset, length);
+}
+
 IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
 {
     if (!fUnmapSupported)
@@ -494,7 +559,7 @@ IOReturn XnuDisk::doDiscard(UInt64 block, UInt64 nblks)
         return kIOReturnBadArgument;
     if (nblks == 0)
         return kIOReturnSuccess;
-    long r = linux64_disk_discard(fUnit, block * fBlockSize, nblks * fBlockSize);
+    long r = discard(block * fBlockSize, nblks * fBlockSize);
     if (r == -95) { // -EOPNOTSUPP
         fUnmapSupported = false;
         return kIOReturnUnsupported;
@@ -515,7 +580,7 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
             return kIOReturnBadArgument;
         if (count == 0)
             continue;
-        long r = linux64_disk_discard(fUnit, start * fBlockSize, count * fBlockSize);
+        long r = discard(start * fBlockSize, count * fBlockSize);
         if (r == -95) { // -EOPNOTSUPP
             fUnmapSupported = false;
             return kIOReturnUnsupported;
@@ -526,11 +591,13 @@ IOReturn XnuDisk::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCou
     return kIOReturnSuccess;
 }
 
-// The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). No lock: the bounce buffer is
-// not used, and reads and writes may go on meanwhile.
+// The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). Reads and writes may go on
+// meanwhile; the flush covers the writes that had completed before it, all a disk promises.
 IOReturn XnuDisk::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
-    long status = linux64_disk_sync(fUnit);
+    long status;
+    if (!queueAndWait(kOpSync, 0, 0, &status))
+        status = linux64_disk_sync(fUnit);
     if (status == 0)
         return kIOReturnSuccess;
     IOLog("XnuDisk[%u]: the host could not flush the disk (%ld)\n", fUnit, status);

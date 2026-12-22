@@ -193,9 +193,17 @@ struct linux64_disk_seg {
 	__UINT64_TYPE__ len;
 };
 
+/*
+ * What a submitted request does. SYNC (no segments) and DISCARD (one segment, only its len counts) complete through
+ * LINUX64_CALL_DISK_POLL as reads and writes do, result 0 or -errno: the CPU does not wait in the host for them.
+ */
+#define LINUX64_DISK_OP_READ    0
+#define LINUX64_DISK_OP_WRITE   1
+#define LINUX64_DISK_OP_SYNC    2
+#define LINUX64_DISK_OP_DISCARD 3
 struct linux64_disk_submit_req {
 	__UINT64_TYPE__ tag;
-	__UINT64_TYPE__ write;
+	__UINT64_TYPE__ write;		/* LINUX64_DISK_OP_* */
 	__UINT64_TYPE__ off;
 	__UINT32_TYPE__ nsegs;
 	__UINT32_TYPE__ unit;		/* 0: primary disk=, 1: secondary disk2= */
