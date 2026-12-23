@@ -4,6 +4,11 @@
 The hosted system has one display, `kexts/XnuDisplay`. Its framebuffer is memory `xnu.ko` reserves in XNU's boot data;
 WindowServer's frames reach the host in one of two ways, and the display's mode can be changed while the system runs.
 
+XnuDisplay is an `IOMobileFramebufferLegacy` of the collection's IOMobileGraphicsFamily and uses fields of it and of its
+swap requests that no header has. Their offsets change between macOS builds: XnuDisplay knows those of macOS 27.2 and
+27.2.1 and those of 27.3, tells them apart by the family's instance size, and does not start on another build (its log
+line gives the size).
+
 ## Modes
 
 `xnu.ko` starts the display at `fb_width` x `fb_height` (1280 x 800) and reserves room for modes up to `fb_max_width` x
@@ -18,6 +23,12 @@ points (1920 x 1200). A mode is at least 640 x 480 and no larger than the room; 
 To WindowServer a new mode is a new display: XnuDisplay unplugs the display, publishes the new timing and plugs it in a
 second later. Windows keep their place in points. The display has no scaler, so
 System Settings offers the current mode only.
+
+On xnulinux's own branch a mode of 2000 x 1200 or more also publishes larger timings of its aspect that fit the room
+(16:10: 2560, 2880, 3072, 3200, 3360 and 3840 wide), and System Settings switches between them in place, without a
+replug: more 2x modes ("More Space"). Start with `fb_max_width`/`fb_max_height` of the largest one wanted (3840 x 2400:
+37 MB of room). A boot framebuffer 2560 or more wide is taken as a Retina panel (density 2; boot-arg
+`xnudisplay-density=1` says otherwise).
 
 ## The frames on the host
 
