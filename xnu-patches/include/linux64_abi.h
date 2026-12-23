@@ -236,7 +236,7 @@ struct linux64_hostcall_req {
  * until XNU's end closes and opens again. The device's next opener has no room to write until then, and XNU's end has
  * none (`out` 0) while a device that was left in a stream by XNU's close has not closed and opened again itself.
  */
-#define LINUX64_CHANNELS 3
+#define LINUX64_CHANNELS 4
 
 enum {
 	LINUX64_CHAN_OP_OPEN  = 0,	/* XNU's end: 0, -EBUSY when it is open, -ENODEV when the host has no such channel */

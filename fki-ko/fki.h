@@ -314,7 +314,7 @@ long fki_fb_surface_unregister(unsigned int slot);
 long fki_fb_surface_present(unsigned int slot);
 /* In-memory input queue (/dev/xnu-input): evdev 8-byte records from host viewers, event-driven. */
 long fki_input_read(void *buf, unsigned long len);
-#define FKI_CHANNELS 3
+#define FKI_CHANNELS 4
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
 #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
 /* The foreign kernel's end: 0, -EBUSY when it is open already, -ENODEV when there is no such channel. */

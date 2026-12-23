@@ -1,0 +1,58 @@
+From: xnulinux
+Subject: [PATCH] linux64: answer kern.hv_vmm_present=1 for Sandbox's rebound _sysctlbyname
+
+Sandbox.kext queries kern.hv_vmm_present once through _sysctlbyname during
+policy initialization and caches the result for Seatbelt's
+(system-attribute virtual-device) predicate, which WebKit.GPU and Chromium
+GPU sandbox profiles require before allowing IOServiceOpen on
+AppleVideoToolboxParavirtualizationUserClient.
+
+Setting vmm-present globally would expose a VM environment to AMFI, sharingd
+(AirDrop), IOCryptoAcceleratorFamily, and WindowServer. Provide
+k27_sandbox_sysctlbyname() in bsd/kern/k27_compat.c for kclink to bind solely
+into com.apple.security.sandbox's _sysctlbyname GOT slot via rebind.txt.
+
+--- a/bsd/kern/k27_compat.c
++++ b/bsd/kern/k27_compat.c
+@@ -19,6 +19,7 @@
+ #include <kern/debug.h>
+ #include <mach/vm_param.h>
+ #include <libkern/section_keywords.h>
++#include <string.h>
+ 
+ /* 27 passes a code directory hash as a 64-byte buffer and its length (match/set_compilation_service_cdhash_with_length) */
+ struct k27_cdhash {
+@@ -202,3 +203,33 @@
+ {
+ 	return (int)0xe00002c7;   /* kIOReturnUnsupported */
+ }
++
++extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++int k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++
++/*
++ * Rebound solely into com.apple.security.sandbox's _sysctlbyname GOT slot at
++ * kernel collection link time so Seatbelt evaluates (system-attribute
++ * virtual-device) as true without exposing kern.hv_vmm_present=1 globally.
++ */
++__attribute__((used)) int
++k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++{
++	if (name != NULL && strcmp(name, "kern.hv_vmm_present") == 0 && newp == NULL && newlen == 0) {
++		const int one = 1;
++		if (oldp != NULL) {
++			if (oldlenp == NULL || *oldlenp < sizeof(one)) {
++				if (oldlenp != NULL) {
++					*oldlenp = sizeof(one);
++				}
++				return ENOMEM;
++			}
++			memcpy(oldp, &one, sizeof(one));
++		}
++		if (oldlenp != NULL) {
++			*oldlenp = sizeof(one);
++		}
++		return 0;
++	}
++	return kernel_sysctlbyname(name, oldp, oldlenp, newp, newlen);
++}

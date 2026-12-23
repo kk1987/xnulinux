@@ -8,3 +8,8 @@
 # entitlement dictionary copy failed ("failed to create OSDictionary copy: 14" panic). The kernel's
 # k27_amfi_page_shift (31) stands in for it; AMFI's bytes stay as shipped.
 com.apple.driver.AppleMobileFileIntegrity:_PAGE_SHIFT_CONST=_k27_amfi_page_shift
+
+# Sandbox.kext reads kern.hv_vmm_present once at init to cache Seatbelt's (system-attribute virtual-device),
+# which WebKit.GPU and Chromium GPU sandbox profiles require for AppleVideoToolboxParavirtualizationUserClient.
+# Rebinding only Sandbox's GOT slot leaves global kern.hv_vmm_present=0 (preserving AirDrop/AMFI/WindowServer).
+com.apple.security.sandbox:_sysctlbyname=_k27_sandbox_sysctlbyname

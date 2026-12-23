@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=xnulinux: hardware VideoToolbox paravirtualization daemon (NVDEC/NVENC on /dev/xnu-chan3)
+After=xnulinux.service
+BindsTo=xnulinux.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/xnu-videod -v -d /dev/xnu-chan3
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=xnulinux.service
