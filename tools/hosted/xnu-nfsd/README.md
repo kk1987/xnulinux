@@ -5,6 +5,9 @@ A user-space NFSv3 server (Go, [go-nfs](https://github.com/willscott/go-nfs)) th
 user with the hosted macOS. It runs as that user, needs neither root nor the kernel's NFS server, and listens on the
 host's end of the guest network only (`xnu0`, `192.168.77.1`, `scripts/vm-net-up.sh`).
 
+`scripts/xnulinux-upgrade` and `scripts/xnulinux-mkimage` start a private one of their own on another port to serve an
+IPSW's disk images to the guest read-only (`docs/ab-upgrade.md`); they find `xnu-nfsd` in `PATH`.
+
 ## Build and install
 
 Go as `go.mod` names it, on the host:

@@ -214,8 +214,18 @@ os.chown(p, 0, 0); os.chmod(p, 0o644)
 # contents) and now upgrades the initial read-only APFS role mount to read-write in bsd_init. Keep this launchd job
 # as a compatibility fallback for older kernels (where apfs_boot_util leaves a read-only Preboot alone and cryptexd
 # aborts on a read-only volume).
-preboot = {"Label": "xnulinux.preboot", "RunAtLoad": True,
-           "ProgramArguments": ["/sbin/mount", "-u", "-o", "rw,nobrowse", "/System/Volumes/Preboot"]}
+# It also gives Preboot the running system's version: an A/B upgrade brings new cryptexes and leaves Preboot's record of
+# them (cryptex1/current) at the old macOS, for which softwareupdated then finds a Background Security Improvement.
+preboot = {"Label": "xnulinux.preboot", "RunAtLoad": True, "ProgramArguments": ["/bin/sh", "-c", """\
+/sbin/mount -u -o rw,nobrowse /System/Volumes/Preboot
+c=/System/Cryptexes/OS/System/Library/CoreServices
+for d in /System/Volumes/Preboot/*/cryptex1/current; do
+  for f in SystemVersion.plist RestoreVersion.plist; do
+    [ -f "$d/$f" ] && [ -s "$c/$f" ] && ! cmp -s "$c/$f" "$d/$f" && cp -f "$c/$f" "$d/$f"
+  done
+done
+exit 0
+"""]}
 p = D + "/Library/LaunchDaemons/xnulinux.preboot.plist"
 with open(p, "wb") as f:
     plistlib.dump(preboot, f)
@@ -269,6 +279,20 @@ p = D + "/Library/Preferences/com.apple.keyboardtype.plist"
 os.makedirs(os.path.dirname(p), exist_ok=True)
 with open(p, "wb") as f:
     plistlib.dump({"keyboardtype": {"22529-4617-0": 40}}, f)
+os.chown(p, 0, 0); os.chmod(p, 0o644)
+# No macOS updates by themselves: an update (a Security Response too, which Software Update offers like one) needs Apple's
+# personalised boot, which this system cannot take; xnulinux-upgrade moves the disk to a new build instead. The update check
+# stays on, and so do the data files (XProtect, fonts, ...), which install without a boot.
+p = D + "/Library/Preferences/com.apple.SoftwareUpdate.plist"
+os.makedirs(os.path.dirname(p), exist_ok=True)
+su = {}
+if os.path.exists(p):
+    with open(p, "rb") as f:
+        su = plistlib.load(f)
+su.update({"AutomaticDownload": False, "AutomaticallyInstallMacOSUpdates": False,
+           "CriticalUpdateInstall": False, "ConfigDataInstall": True})
+with open(p, "wb") as f:
+    plistlib.dump(su, f, fmt=plistlib.FMT_BINARY)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
 # Per-process memory limits (jetsam high-water marks) off: the CPU Metal device does a GPU's work in the process that asks
 # for it (WebKit's GPU process, WindowServer), over the limits set for a real GPU's clients. launchd applies sysctl.conf.

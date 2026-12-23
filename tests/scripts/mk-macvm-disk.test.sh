@@ -233,6 +233,9 @@ for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'
                  ('Library/LaunchAgents/xnulinux.nosaver.plist', 'xnulinux.nosaver'),
                  ('Library/LaunchDaemons/xnulinux.nomobileactivation.plist', 'xnulinux.nomobileactivation')):
     assert load(p)['Label'] == label, p
+preboot = load('Library/LaunchDaemons/xnulinux.preboot.plist')['ProgramArguments']
+assert preboot[:2] == ['/bin/sh', '-c'] and preboot[2].startswith('/sbin/mount -u -o rw,nobrowse /System/Volumes/Preboot\n') and \
+    '[ -f "$d/$f" ] && [ -s "$c/$f" ]' in preboot[2], preboot
 assert load('Library/LaunchDaemons/xnulinux.nomobileactivation.plist')['ProgramArguments'] == \
     ['/bin/launchctl', 'bootout', 'system/com.apple.mobileactivationd']
 assert load('Library/Preferences/.GlobalPreferences.plist')['AKDisablePiggy'] is True

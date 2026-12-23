@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host A/B slot manager for xnulinux (/var/lib/xnulinux/slots.conf).
+"""Host A/B slot manager for xnulinux (the slots.conf that SLOTS_CONF in /etc/xnulinux.conf names).
 
 Manages dual macOS system slots (A and B), each with its own kernel collection,
 static trustcache, APFS root snapshot name, and dedicated APFS Cryptex volume UUID.
 Supports trial boots (--try N) with automatic panic/failure rollback driven by
 scripts/xnulinux-boot.sh.
+
+The slot file is --conf, else $SLOTS_CONF, else SLOTS_CONF of /etc/xnulinux.conf. Run as the user xnulinux.service runs
+as, who owns it; only _boot-failed, which xnulinux-boot.sh calls as that user whoever it is, also runs as root.
 """
 
 from __future__ import annotations
@@ -13,11 +16,13 @@ from __future__ import annotations
 import argparse
 import os
 import shlex
+import struct
 import sys
 import tempfile
 from pathlib import Path
 
-DEFAULT_CONF = "/var/lib/xnulinux/slots.conf"
+from xnulinux_host import CONF, FIRMWARE, conf, guest_ssh, kernel_mismatch, kernel_uuid, refuse_root
+
 VALID_SLOTS = ("A", "B")
 SLOT_FIELDS = ("VERSION", "BUILD", "IMAGE", "TRUSTCACHE", "SNAPSHOT", "CRYPTEX_UUID")
 TOP_FIELDS = ("ACTIVE_SLOT", "GOOD_SLOT", "PENDING_SLOT", "TRIES_LEFT")
@@ -159,6 +164,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"  snapshot:   {snap}")
         print(f"  cryptex:    {cx}")
         print(f"  image:      /lib/firmware/{img}")
+        if ok:
+            try:
+                print(f"  kernel:     {kernel_uuid(FIRMWARE / img)}")
+            except (OSError, ValueError, struct.error) as e:
+                print(f"  kernel:     unreadable ({e})")
         print(f"  trustcache: /lib/firmware/{tc}")
     return 0
 
@@ -241,6 +251,11 @@ def cmd_mark_good(args: argparse.Namespace) -> int:
     data = load_conf(conf_path)
     slot = require_slot(args.slot) if args.slot else (data.get("PENDING_SLOT") or data.get("ACTIVE_SLOT"))
     slot = require_slot(slot)
+    if not args.force:
+        # A rebuild of the same macOS that failed and rolled back still answers with the right build number
+        why = kernel_mismatch(FIRMWARE / data[f"SLOT_{slot}_IMAGE"], args.guest or guest_ssh())
+        if why:
+            sys.exit(f"xnulinux-slot: Slot {slot} is not known to be the one that runs: {why} (--force skips this check)")
     data["ACTIVE_SLOT"] = slot
     data["GOOD_SLOT"] = slot
     data["PENDING_SLOT"] = ""
@@ -326,7 +341,7 @@ def cmd_get(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Manage xnulinux A/B macOS slots")
-    p.add_argument("--conf", default=os.environ.get("SLOTS_CONF", DEFAULT_CONF), help="Path to slots.conf")
+    p.add_argument("--conf", help="Path to slots.conf (default: $SLOTS_CONF, else SLOTS_CONF of /etc/xnulinux.conf)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Show A/B slot status")
@@ -361,6 +376,8 @@ def main() -> int:
 
     pm = sub.add_parser("mark-good", help="Confirm current/pending slot as GOOD")
     pm.add_argument("slot", nargs="?", help="Optional explicit slot (defaults to PENDING_SLOT or ACTIVE_SLOT)")
+    pm.add_argument("--guest", help="Guest SSH target (default: GUEST_SSH of /etc/xnulinux.conf)")
+    pm.add_argument("--force", action="store_true", help="Do not compare the running kernel's UUID with the slot's")
 
     sub.add_parser("rollback", help="Roll back pending slot to GOOD_SLOT (or flip to the other slot)")
 
@@ -369,6 +386,11 @@ def main() -> int:
     pf.add_argument("rc")
 
     args = p.parse_args()
+    if args.cmd != "_boot-failed":
+        refuse_root()
+    args.conf = args.conf or os.environ.get("SLOTS_CONF") or conf("SLOTS_CONF")["SLOTS_CONF"]
+    if not args.conf:
+        sys.exit(f"xnulinux-slot: {CONF} sets no SLOTS_CONF, and neither --conf nor $SLOTS_CONF names the slot file")
     handlers = {
         "status": cmd_status,
         "inactive": cmd_inactive,

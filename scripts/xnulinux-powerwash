@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""xnulinux Powerwash: put a clean macOS install in place of the current one, keeping the macOS version.
+
+Subcommands:
+  save-factory --from <DIR> [--name <LABEL>]  Keep a clean image directory (xnulinux-mkimage's output) as a factory image
+  list                                        List saved factory images
+  restore --factory <LABEL> --yes             Reset the install to a saved factory image (btrfs: an instant CoW snapshot)
+  rebuild --yes [--version <VER>]             Build a clean image (xnulinux-mkimage; default: the running slot's build)
+                                              and put it in place
+
+The install is the directory of DISK in /etc/xnulinux.conf, which must also hold its MAC_CONF, SLOTS_CONF, KEYSTORE and
+NVRAM. Before the swap the old install is kept in --backup-dir as a read-only btrfs snapshot (or moved there), with a
+copy of the slot firmware it booted (/lib/firmware/xnu/slots/{A,B}) in its firmware-slots/. The new install starts
+with a fresh key store and NVRAM; its slot A firmware is copied to /lib/firmware/xnu/slots/A. Factory images and the
+install are best on one btrfs filesystem: saving and restoring are then reflinks, not copies.
+
+Run as the user xnulinux.service runs as; the install, the factory images and /lib/firmware are written through sudo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from xnulinux_host import FIRMWARE, REPO_ROOT, conf, disk_in_use, parse_kv, refuse_root
+
+DEFAULT_FACTORY_DIR = Path("/var/lib/xnulinux-factory")
+DEFAULT_BACKUP_DIR = Path("/var/lib/xnulinux-snapshots")
+IMAGE_FILES = ("mac.img", "mac.conf", "slots.conf", "build-info.json")
+
+
+def run(cmd: list[str]) -> None:
+    subprocess.run(cmd, check=True)
+
+
+def is_btrfs_fs(path: Path) -> bool:
+    p = path
+    while not p.exists():
+        p = p.parent
+    return subprocess.run(["stat", "-f", "-c", "%T", str(p)], check=True, capture_output=True,
+                          text=True).stdout.strip() == "btrfs"
+
+
+def is_btrfs_subvolume(path: Path) -> bool:
+    # a subvolume's root directory has inode 256
+    return path.is_dir() and is_btrfs_fs(path) and path.stat().st_ino == 256
+
+
+def remove_tree(path: Path) -> None:
+    run(["sudo", "btrfs", "subvolume", "delete", str(path)] if is_btrfs_subvolume(path) else ["sudo", "rm", "-rf", str(path)])
+
+
+def live_install() -> tuple[Path, dict[str, str]]:
+    """The directory of the configured install, and its files, checked to be all in it."""
+    c = conf("DISK", "MAC_CONF", "SLOTS_CONF", "KEYSTORE", "NVRAM")
+    if not c["DISK"]:
+        sys.exit("xnulinux-powerwash: /etc/xnulinux.conf sets no DISK")
+    target = Path(c["DISK"]).resolve().parent
+    want = {"DISK": "mac.img", "MAC_CONF": "mac.conf", "SLOTS_CONF": "slots.conf",
+            "KEYSTORE": "xnu-keystore.bin", "NVRAM": "xnu-nvram.bin"}
+    wrong = [f"{k}={c[k] or '(unset)'}" for k, name in want.items() if Path(c[k] or "/").resolve() != target / name]
+    if wrong:
+        sys.exit(f"xnulinux-powerwash: /etc/xnulinux.conf must keep the install's files in {target} under their "
+                 f"usual names ({', '.join(f'{k}={target / n}' for k, n in want.items())}); it has {', '.join(wrong)}")
+    return target, c
+
+
+def image_label(src: Path) -> str:
+    bi = src / "build-info.json"
+    if bi.is_file():
+        info = json.loads(bi.read_text())
+        return f"macos-{info['version']}-{info['build']}"
+    sc = parse_kv(src / "slots.conf")
+    slot = sc["ACTIVE_SLOT"]
+    return f"macos-{sc[f'SLOT_{slot}_VERSION']}-{sc[f'SLOT_{slot}_BUILD']}"
+
+
+def cmd_save_factory(args: argparse.Namespace) -> int:
+    src = Path(args.source).resolve()
+    for f in ("mac.img", "mac.conf", "slots.conf", "slots/A/kc.bin"):
+        if not (src / f).is_file():
+            sys.exit(f"xnulinux-powerwash: {src} has no {f} (an xnulinux-mkimage output directory has)")
+    if disk_in_use(src / "mac.img"):
+        sys.exit(f"xnulinux-powerwash: the running guest has {src / 'mac.img'} open")
+
+    factory_root = Path(args.factory_dir).resolve()
+    run(["sudo", "mkdir", "-p", str(factory_root)])
+    dst = factory_root / (args.name or image_label(src))
+    if dst.exists():
+        if not args.force:
+            sys.exit(f"xnulinux-powerwash: factory image {dst} already exists (--force replaces it)")
+        remove_tree(dst)
+
+    use_btrfs = is_btrfs_fs(factory_root)
+    print(f"Saving factory image {src} -> {dst} ({'btrfs subvolume' if use_btrfs else 'directory'})...", flush=True)
+    run(["sudo", "btrfs", "subvolume", "create", str(dst)] if use_btrfs else ["sudo", "mkdir", str(dst)])
+    for fname in IMAGE_FILES:
+        if (src / fname).is_file():
+            run(["sudo", "cp", "-a", "--reflink=auto", "--sparse=always", str(src / fname), str(dst / fname)])
+    run(["sudo", "cp", "-a", "--reflink=auto", str(src / "slots"), str(dst / "slots")])
+    if use_btrfs:
+        run(["sudo", "btrfs", "property", "set", "-ts", str(dst), "ro", "true"])
+    print(f"Saved factory image {dst}", flush=True)
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    factory_root = Path(args.factory_dir)
+    entries = sorted(p for p in factory_root.iterdir() if p.is_dir()) if factory_root.is_dir() else []
+    if not entries:
+        print(f"No factory images in {factory_root}.")
+        return 0
+    for d in entries:
+        info = json.loads((d / "build-info.json").read_text()) if (d / "build-info.json").is_file() else {}
+        desc = f"macOS {info['version']} ({info['build']}), user {info['user']}" if info else image_label(d)
+        sz = (d / "mac.img").stat().st_size / (1024 ** 3)
+        print(f"  {d.name:30s}  {sz:6.1f} GiB  {desc}{'  [btrfs]' if is_btrfs_subvolume(d) else ''}")
+    return 0
+
+
+def swap_install(new_src: Path, *, backup_dir: Path | None, restart: bool) -> None:
+    """Put the image directory new_src in place of the configured install. The install's directory stays (it can be a
+    mount point, e.g. a subvolume of its own): its files are replaced, by reflinks where the filesystem has them."""
+    target, _ = live_install()
+    was_active = subprocess.run(["systemctl", "is-active", "--quiet", "xnulinux.service"]).returncode == 0
+    if was_active:
+        print("Stopping xnulinux.service...", flush=True)
+        run(["sudo", "systemctl", "stop", "xnulinux.service"])
+
+    run(["sudo", "mkdir", "-p", str(target)])
+    owner = f"{target.stat().st_uid}:{target.stat().st_gid}"
+    old = sorted(target.iterdir())
+    if old and backup_dir:
+        run(["sudo", "mkdir", "-p", str(backup_dir)])
+        bak = backup_dir / f"pre-powerwash-{datetime.datetime.now():%Y%m%d-%H%M%S}"
+        snapshot = is_btrfs_subvolume(target) and is_btrfs_fs(backup_dir)
+        if snapshot:
+            print(f"Keeping the old install as snapshot {bak}", flush=True)
+            run(["sudo", "btrfs", "subvolume", "snapshot", str(target), str(bak)])
+        else:
+            print(f"Moving the old install to {bak}", flush=True)
+            run(["sudo", "mkdir", str(bak)])
+            run(["sudo", "mv", *map(str, old), str(bak)])
+            old = []
+        # the firmware the old install booted, which the new one's slot A replaces; not in slots/, which an install
+        # made from a mkimage output has of its own
+        fw_slots = FIRMWARE / "xnu/slots"
+        if fw_slots.is_dir():
+            run(["sudo", "cp", "-a", "--reflink=auto", str(fw_slots), str(bak / "firmware-slots")])
+        if snapshot:
+            run(["sudo", "btrfs", "property", "set", "-ts", str(bak), "ro", "true"])
+    if old:
+        run(["sudo", "rm", "-rf", *map(str, old)])
+
+    print(f"Copying {new_src} -> {target}...", flush=True)
+    for fname in IMAGE_FILES:
+        if (new_src / fname).is_file():
+            run(["sudo", "cp", "--reflink=auto", "--sparse=always", str(new_src / fname), str(target / fname)])
+    run(["sudo", "chown", "-R", owner, str(target)])
+
+    fw_slot = FIRMWARE / "xnu/slots/A"
+    run(["sudo", "mkdir", "-p", str(fw_slot)])
+    for f in ("kc.bin", "kernel.macho", "trustcache.bin"):
+        run(["sudo", "cp", str(new_src / "slots/A" / f), str(fw_slot / f)])
+    run(["sudo", "chown", "-R", f"{fw_slot.parent.stat().st_uid}:{fw_slot.parent.stat().st_gid}", str(fw_slot)])
+    print(f"  [firmware] installed {new_src / 'slots/A'} -> {fw_slot}", flush=True)
+
+    if restart:
+        print("Starting xnulinux.service...", flush=True)
+        run(["sudo", "systemctl", "reset-failed", "xnulinux.service"])
+        run(["sudo", "systemctl", "start", "xnulinux.service"])
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    src = Path(args.factory_dir).resolve() / args.factory
+    if not (src / "mac.img").is_file():
+        sys.exit(f"xnulinux-powerwash: factory image not found: {src}")
+    if not args.yes:
+        sys.exit(f"xnulinux-powerwash: pass --yes to replace the install with factory image {src}")
+    swap_install(src, backup_dir=None if args.no_backup else Path(args.backup_dir), restart=not args.no_restart)
+    print(f"Powerwash complete: reset to factory image {args.factory}.", flush=True)
+    return 0
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    target, c = live_install()
+    if not args.yes:
+        sys.exit(f"xnulinux-powerwash: pass --yes to rebuild and replace the install in {target}")
+    sc = parse_kv(Path(c["SLOTS_CONF"]))
+    slot = sc["ACTIVE_SLOT"]
+    version = args.version or sc[f"SLOT_{slot}_BUILD"]
+    if args.save_factory:
+        # a factory image of the default name is known only once the image is built: save-factory refuses it then
+        named = Path(args.factory_dir).resolve() / args.save_factory
+        if named.exists():
+            sys.exit(f"xnulinux-powerwash: factory image {named} already exists")
+    mk_cmd = [sys.executable, str(REPO_ROOT / "scripts/xnulinux-mkimage"), "--version", version,
+              "--size", args.size, "--user", args.user, "--password", args.password, "--no-restore-service"]
+    if not args.version and (FIRMWARE / "xnu/slots" / slot / "kc.bin").is_file():
+        # the running slot's kernel collection is the one this build needs
+        mk_cmd += ["--kc-prebuilt", str(FIRMWARE / "xnu/slots" / slot)]
+    if args.ssh_pubkey:
+        mk_cmd += ["--ssh-pubkey", args.ssh_pubkey]
+
+    # next to the install, on its filesystem (reflinks), the caller's to write in
+    work = target.parent / f".xnulinux-powerwash-{os.getpid()}"
+    run(["sudo", "mkdir", str(work)])
+    try:
+        run(["sudo", "chown", f"{os.getuid()}:{os.getgid()}", str(work)])
+        fresh = work / "fresh"
+        run([*mk_cmd, "--out", str(fresh)])
+        if args.save_factory is not None:
+            cmd_save_factory(argparse.Namespace(source=str(fresh), name=args.save_factory,
+                                                factory_dir=args.factory_dir, force=False))
+        swap_install(fresh, backup_dir=None if args.no_backup else Path(args.backup_dir), restart=not args.no_restart)
+    finally:
+        run(["sudo", "rm", "-rf", str(work)])
+    print(f"Powerwash complete: {target} holds a freshly built macOS {version}.", flush=True)
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="xnulinux Powerwash (factory reset of the macOS install)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_save = sub.add_parser("save-factory", help="Keep a clean image directory as a factory image")
+    p_save.add_argument("--from", dest="source", required=True, help="xnulinux-mkimage output directory")
+    p_save.add_argument("--name", default="", help="Factory image name (default: macos-<ver>-<build>)")
+    p_save.add_argument("--factory-dir", default=str(DEFAULT_FACTORY_DIR))
+    p_save.add_argument("--force", action="store_true", help="Replace an existing factory image of the same name")
+    p_save.set_defaults(func=cmd_save_factory)
+
+    p_list = sub.add_parser("list", help="List saved factory images")
+    p_list.add_argument("--factory-dir", default=str(DEFAULT_FACTORY_DIR))
+    p_list.set_defaults(func=cmd_list)
+
+    for name, func, hlp in (("restore", cmd_restore, "Reset the install to a saved factory image"),
+                            ("rebuild", cmd_rebuild, "Build a clean image and put it in place")):
+        sp = sub.add_parser(name, help=hlp)
+        if name == "restore":
+            sp.add_argument("--factory", required=True, help="Factory image name (see `list`)")
+        else:
+            sp.add_argument("--version", default="", help="macOS version or build (default: the running slot's build)")
+            sp.add_argument("--size", default="64G", help="Disk size (default: 64G)")
+            sp.add_argument("--user", default="xnu")
+            sp.add_argument("--password", default="xnulinux")
+            sp.add_argument("--ssh-pubkey", default="", help="SSH public key file to authorize (root and the user)")
+            sp.add_argument("--save-factory", nargs="?", const="", default=None, metavar="NAME",
+                            help="Also keep the new image as a factory image (default name: macos-<ver>-<build>)")
+        sp.add_argument("--factory-dir", default=str(DEFAULT_FACTORY_DIR))
+        sp.add_argument("--backup-dir", default=str(DEFAULT_BACKUP_DIR))
+        sp.add_argument("--no-backup", action="store_true", help="Delete the old install instead of keeping it")
+        sp.add_argument("--no-restart", action="store_true", help="Leave xnulinux.service stopped afterwards")
+        sp.add_argument("--yes", action="store_true", help="Confirm replacing the install")
+        sp.set_defaults(func=func)
+
+    args = p.parse_args()
+    refuse_root()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
