@@ -53,8 +53,16 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - `supportsFamily:` answers by who asks. A program is told Apple7: llama.cpp asks for it before it puts matrix products on
   the GPU, and without it runs them on the CPU. The frameworks of the shared cache are told Apple2: with Apple7 SkyLight
   asks a shared event for its `eventPort`, which there is not, and WindowServer aborts, and QuartzCore's `uber_vertex` is
-  refused a pipeline. A program that takes Apple4 and later at its word gets no tile render pipeline, and no sparse
-  textures. A test of the whole device needs a program's own calls (`test/llama_compare.sh`, `test/mlx_compare.py`).
+  refused a pipeline. A program that takes Apple4 and later at its word gets no sparse textures, and tile render
+  pipelines with the limits below. A test of the whole device needs a program's own calls (`test/llama_compare.sh`,
+  `test/mlx_compare.py`).
+- A tile render pipeline is a compute pipeline that runs between two parts of the render pass, over copies of the
+  attachments its function reaches (`dispatchThreadsPerTile:`; `test/test_tile.mm`). A pipeline is refused, by name in
+  its `NSError` and in the system log, for more than one sample, for a fragment function as `tileFunction`, for an
+  attachment format with no integer form of its texel to store (R8, RG11B10Float, RGB9E5), and for an explicit
+  imageblock that is not the attachments', whose data would have to stay in tile memory between draws and dispatches.
+  Fragment functions with `[[imageblock_data]]` or `[[threadgroup(n)]]` are refused likewise. A dispatch that cannot
+  run (a side of 0 or past the tile, an odd side other than 1x1, a layered pass) says so on stderr, and the pass goes on.
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
   `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).

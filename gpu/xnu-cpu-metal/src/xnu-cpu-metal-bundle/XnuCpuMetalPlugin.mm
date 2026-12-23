@@ -2152,6 +2152,49 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 - (void)dealloc { if (_handle) { xm2v_render_pipeline_release(_handle); _handle = nullptr; } }
 - (id<MTLDevice>)device { return _device; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
+// What Metal answers for a state that draws: these are a tile function's
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
+- (BOOL)threadgroupSizeMatchesTileSize { return NO; }
+- (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
+@end
+
+// The state of a tile function: an MTLRenderPipelineState which no draw uses, and a compute pipeline underneath
+@interface XcmTilePipeline : XcmObject {
+@public
+    Xm2vTilePipeline *_handle;
+    id _device;
+}
+- (instancetype)initWithHandle:(Xm2vTilePipeline *)h device:(id)dev;
+@end
+
+@implementation XcmTilePipeline
+- (instancetype)initWithHandle:(Xm2vTilePipeline *)h device:(id)dev {
+    if ((self = [super init])) { _handle = h; _device = dev; }
+    return self;
+}
+- (void)dealloc { if (_handle) { xm2v_tile_pipeline_release(_handle); _handle = nullptr; } }
+- (id<MTLDevice>)device { return _device; }
+- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return (NSUInteger)xm2v_tile_pipeline_max_threads(_handle); }
+- (BOOL)threadgroupSizeMatchesTileSize { return xm2v_tile_pipeline_matches_tile_size(_handle); }
+- (MTLSize)requiredThreadsPerTileThreadgroup {
+    uint64_t t[3] = {};
+    xm2v_tile_pipeline_required_threads(_handle, t);
+    return MTLSizeMake(t[0], t[1], t[2]);
+}
+// It has no such stages. (The shim's stub for a missing method returns a word, which is no MTLSize.)
+- (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
+- (NSUInteger)imageblockSampleLength {
+    uint64_t n = xm2v_tile_pipeline_imageblock_sample_length(_handle);
+    if (!n) fprintf(stderr, "XCM imageblockSampleLength FAILED: %s\n", xm2v_last_error());
+    return (NSUInteger)n;
+}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d {
+    uint64_t n = xm2v_tile_pipeline_imageblock_memory_length(_handle, d.width, d.height, d.depth);
+    if (!n && d.width && d.height) fprintf(stderr, "XCM imageblockMemoryLengthForDimensions FAILED: %s\n", xm2v_last_error());
+    return (NSUInteger)n;
+}
 @end
 
 @interface XcmSampler : XcmObject {
@@ -2784,7 +2827,7 @@ static NSMutableArray<XcmCommandBuffer *> *gCopiesPending;   // committed, with 
     id _device;
     XcmCommandBuffer *_cmdBuf;
     NSMutableArray *_retained;
-    NSMutableDictionary *_vbufs, *_fbufs;   // slot -> bound buffer (for set*BufferOffset:atIndex:)
+    NSMutableDictionary *_vbufs, *_fbufs, *_tbufs;   // slot -> bound buffer (for set*BufferOffset:atIndex:)
     BOOL _hasPipeline;
     XcmRenderPipeline *_curPso;
     NSUInteger _visibilityBase;             // where the visibility result buffer starts in its heap's
@@ -2808,6 +2851,12 @@ static NSMutableArray<XcmCommandBuffer *> *gCopiesPending;   // committed, with 
 - (id<MTLDevice>)device { return _device; }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     if (!_handle) return;
+    if ([(id)pipelineState isKindOfClass:[XcmTilePipeline class]]) {
+        [_cmdBuf retainResource:pipelineState];
+        if (!xm2v_render_encoder_set_tile_pipeline(_handle, ((XcmTilePipeline *)pipelineState)->_handle))
+            fprintf(stderr, "XCM setRenderPipelineState(tile) FAILED: %s\n", xm2v_last_error());
+        return;
+    }
     if (!pipelineState || ![pipelineState isKindOfClass:[XcmRenderPipeline class]] || !((XcmRenderPipeline *)pipelineState)->_handle) {
         _hasPipeline = NO;
         _curPso = nil;
@@ -3006,6 +3055,97 @@ static NSMutableArray<XcmCommandBuffer *> *gCopiesPending;   // committed, with 
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setVertexSamplerState:samplers[i] atIndex:range.location + i];
+}
+// The tile stage. Its function reads and writes as a kernel does, so what is bound to it is taken for written, as in the
+// compute encoder; its state stands beside the drawing one, which a draw after the dispatch still uses.
+- (NSUInteger)tileWidth { return _handle ? (NSUInteger)xm2v_render_encoder_tile_width(_handle) : 0; }
+- (NSUInteger)tileHeight { return _handle ? (NSUInteger)xm2v_render_encoder_tile_height(_handle) : 0; }
+- (void)setTileBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    if (!_tbufs) _tbufs = [NSMutableDictionary dictionary];
+    if (buffer) _tbufs[@(index)] = buffer; else [_tbufs removeObjectForKey:@(index)];
+    Xm2vBuffer *bh = nullptr;
+    NSUInteger heapOff = 0;
+    if (buffer && [(id)buffer isKindOfClass:[XcmBuffer class]]) {
+        XcmBuffer *xb = (XcmBuffer *)buffer;
+        [_cmdBuf retainResource:xb];
+        [_cmdBuf markDirtyFallbackBuffer:xb];
+        bh = xb->_handle;
+        heapOff = xb->_heapOffset;
+    }
+    if (!xm2v_render_encoder_set_tile_buffer(_handle, bh, heapOff + offset, (uint32_t)index))
+        fprintf(stderr, "XCM setTileBuffer(%lu) FAILED: %s\n", (unsigned long)index, xm2v_last_error());
+}
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    id b = _tbufs[@(index)];
+    if (b) [self setTileBuffer:b offset:offset atIndex:index];
+    else fprintf(stderr, "XCM setTileBufferOffset(%lu) FAILED: no buffer is bound there\n", (unsigned long)index);
+}
+- (void)setTileBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setTileBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+}
+- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    [_tbufs removeObjectForKey:@(index)];
+    if (!xm2v_render_encoder_set_tile_bytes(_handle, bytes, length, (uint32_t)index))
+        fprintf(stderr, "XCM setTileBytes(%lu) FAILED: %s\n", (unsigned long)index, xm2v_last_error());
+}
+- (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    Xm2vTexture *th = nullptr;
+    if (texture && [texture isKindOfClass:[XcmTexture class]]) {
+        XcmTexture *xt = (XcmTexture *)texture;
+        [_cmdBuf retainResource:xt];
+        [xt syncFromIOSurfaceIfNeeded];
+        if (xt->_usage & MTLTextureUsageShaderWrite) {
+            if (xt->_iosurface) [_cmdBuf markDirtyIOSurfaceTexture:xt];
+            [_cmdBuf markDirtyFallbackBuffer:xt->_buffer];
+        }
+        th = xt->_handle;
+    }
+    if (!xm2v_render_encoder_set_tile_texture(_handle, th, (uint32_t)index))
+        fprintf(stderr, "XCM setTileTexture(%lu) FAILED: %s\n", (unsigned long)index, xm2v_last_error());
+}
+- (void)setTileTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setTileTexture:textures[i] atIndex:range.location + i];
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    Xm2vSampler *sh = nullptr;
+    if (sampler && [(id)sampler isKindOfClass:[XcmSampler class]]) {
+        [_cmdBuf retainResource:sampler];
+        sh = ((XcmSampler *)sampler)->_handle;
+    }
+    if (!xm2v_render_encoder_set_tile_sampler(_handle, sh, (uint32_t)index))
+        fprintf(stderr, "XCM setTileSamplerState(%lu) FAILED: %s\n", (unsigned long)index, xm2v_last_error());
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setTileSamplerState:samplers[i] atIndex:range.location + i];
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    Xm2vSampler *sh = nullptr;
+    if (sampler && [(id)sampler isKindOfClass:[XcmSampler class]]) {
+        [_cmdBuf retainResource:sampler];
+        sh = ((XcmSampler *)sampler)->_handle;
+    }
+    if (!xm2v_render_encoder_set_tile_sampler_lod(_handle, sh, lodMin, lodMax, (uint32_t)index))
+        fprintf(stderr, "XCM setTileSamplerState(%lu, lod) FAILED: %s\n", (unsigned long)index, xm2v_last_error());
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins
+                lodMaxClamps:(const float *)lodMaxs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setTileSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_handle && !xm2v_render_encoder_set_threadgroup_memory_length(_handle, length, offset, (uint32_t)index))
+        fprintf(stderr, "XCM setThreadgroupMemoryLength(%lu, %lu, %lu) FAILED: %s\n", (unsigned long)length,
+                (unsigned long)offset, (unsigned long)index, xm2v_last_error());
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    if (_handle && !xm2v_render_encoder_dispatch_threads_per_tile(_handle, threadsPerTile.width, threadsPerTile.height, threadsPerTile.depth))
+        fprintf(stderr, "XCM dispatchThreadsPerTile(%lu, %lu, %lu) FAILED: %s\n", (unsigned long)threadsPerTile.width,
+                (unsigned long)threadsPerTile.height, (unsigned long)threadsPerTile.depth, xm2v_last_error());
 }
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
     if (count == 1) { [self setViewport:viewports[0]]; return; }
@@ -4024,6 +4164,11 @@ static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { re
     rd.render_target_width = desc.renderTargetWidth;
     rd.render_target_height = desc.renderTargetHeight;
     rd.default_raster_sample_count = desc.defaultRasterSampleCount;
+    // imageblockSampleLength sizes only explicit imageblock data kept between draws and dispatches, which no pipeline
+    // here is made with; programs set it all the same
+    rd.tile_width = desc.tileWidth;
+    rd.tile_height = desc.tileHeight;
+    rd.threadgroup_memory_length = desc.threadgroupMemoryLength;
     Xm2vRenderEncoder *eh = xm2v_render_encoder_new(_handle, &rd);
     if (!eh) fprintf(stderr, "XCM renderCommandEncoderWithDescriptor FAILED: %s\n", xm2v_last_error());
     if (xcmTraceOn()) {
@@ -4538,18 +4683,18 @@ static NSArray<id<MTLBinding>> *xcmReflBindings(id list) {
 
 @interface XcmRenderPipelineReflection : MTLRenderPipelineReflection {
 @public
-    NSArray<id<MTLBinding>> *_xVertex, *_xFragment;
+    NSArray<id<MTLBinding>> *_xVertex, *_xFragment, *_xTile;
 }
 @end
 @implementation XcmRenderPipelineReflection
 - (NSArray<id<MTLBinding>> *)vertexBindings { return _xVertex; }
 - (NSArray<id<MTLBinding>> *)fragmentBindings { return _xFragment; }
-- (NSArray<id<MTLBinding>> *)tileBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)tileBindings { return _xTile; }
 - (NSArray<id<MTLBinding>> *)objectBindings { return @[]; }
 - (NSArray<id<MTLBinding>> *)meshBindings { return @[]; }
 - (NSArray<MTLArgument *> *)vertexArguments { return (NSArray<MTLArgument *> *)_xVertex; }
 - (NSArray<MTLArgument *> *)fragmentArguments { return (NSArray<MTLArgument *> *)_xFragment; }
-- (NSArray<MTLArgument *> *)tileArguments { return @[]; }
+- (NSArray<MTLArgument *> *)tileArguments { return (NSArray<MTLArgument *> *)_xTile; }
 @end
 
 @interface XcmComputePipelineReflection : MTLComputePipelineReflection {
@@ -5653,6 +5798,7 @@ static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelin
         XcmRenderPipelineReflection *x = [XcmRenderPipelineReflection new];
         x->_xVertex = xcmReflBindings(r[@"vertex"]);
         x->_xFragment = xcmReflBindings(r[@"fragment"]);
+        x->_xTile = @[];
         if (xcmTraceOn())
             fprintf(stderr, "XCM newRenderPSO reflection(v=%s,f=%s): %s\n",
                     desc.vertexFunction.name.UTF8String ?: "?", desc.fragmentFunction.name.UTF8String ?: "-", reflJson);
@@ -5811,23 +5957,92 @@ static id xcmDev_nilResGrp(id, SEL, const id *, NSUInteger) { return nil; }
 static id xcmDev_nilICB(id, SEL, id, NSUInteger, MTLResourceOptions) { return nil; }
 static id xcmDev_nilTexNoCopy(id, SEL, void *, NSUInteger, id, id) { return nil; }
 static BOOL xcmDev_noMapSample(id, SEL, void *, NSUInteger, NSUInteger) { return NO; }
-static id xcmDev_newTilePSO(id, SEL, id, NSError **error) {
-    if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, "Tile render pipelines not supported on CPU device");
-    return nil;
+// The four forms of newRenderPipelineStateWithTileDescriptor: come here.
+static id xcmNewTilePSO(id self, MTLTileRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                        MTLRenderPipelineReflection **refl, NSError **error) NS_RETURNS_RETAINED;
+static id xcmNewTilePSO(id self, MTLTileRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                        MTLRenderPipelineReflection **refl, NSError **error) {
+    if (refl) *refl = nil;
+    id<MTLFunction> fn = desc.tileFunction;
+    if (!gXm2vDevice || ![(id)fn isKindOfClass:[XcmFunction class]] || !((XcmFunction *)fn)->_handle) {
+        // Not xcmError, which prefers the thread's last bridge error: the bridge has not been asked
+        NSString *why = !desc ? @"Tile render PSO failed: no descriptor"
+                      : !fn   ? @"Tile render PSO failed: the descriptor has no tileFunction"
+                              : @"Tile render PSO failed: tileFunction is not a function of this device";
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: %{public}@", why);
+        fprintf(stderr, "XCM newTilePSO: %s\n", why.UTF8String);
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+                                            userInfo:@{NSLocalizedDescriptionKey: why}];
+        return nil;
+    }
+    std::vector<Xm2vFunction *> pub, priv;
+    xcmCollectLinkedFunctions(desc.linkedFunctions, pub, priv);
+    Xm2vTilePipelineDesc td = {};
+    td.tile_function = ((XcmFunction *)fn)->_handle;
+    td.linked_functions = pub.data();
+    td.linked_function_count = (uint32_t)pub.size();
+    td.private_linked_functions = priv.data();
+    td.private_linked_function_count = (uint32_t)priv.size();
+    for (int i = 0; i < 8; i++) td.color_pixel_formats[i] = (uint64_t)desc.colorAttachments[i].pixelFormat;
+    td.sample_count = desc.rasterSampleCount;
+    td.threadgroup_size_matches_tile_size = desc.threadgroupSizeMatchesTileSize;
+    td.max_total_threads_per_threadgroup = desc.maxTotalThreadsPerThreadgroup;
+    td.max_call_stack_depth = desc.maxCallStackDepth;
+    const MTLSize required = desc.requiredThreadsPerThreadgroup;
+    td.required_threads_per_threadgroup[0] = required.width;
+    td.required_threads_per_threadgroup[1] = required.height;
+    td.required_threads_per_threadgroup[2] = required.depth;
+    char *reflJson = nullptr;
+    Xm2vTilePipeline *pso = xm2v_tile_pipeline_new_reflected(gXm2vDevice, &td, (uint64_t)opts,
+                                                             xcmWantsReflection(opts, refl) ? &reflJson : nullptr);
+    if (xcmTraceOn() || !pso)
+        fprintf(stderr, "XCM newTilePSO(%s, fmt0=%llu samples=%llu tileSized=%d) -> %p err=%s\n", fn.name.UTF8String ?: "?",
+                (unsigned long long)td.color_pixel_formats[0], (unsigned long long)td.sample_count,
+                (int)td.threadgroup_size_matches_tile_size, (void *)pso, pso ? "ok" : xm2v_last_error());
+    if (!pso) {
+        static int sTpsoFailLogs = 0;
+        if (sTpsoFailLogs < 20) {
+            sTpsoFailLogs++;
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newTilePSO failed (t=%{public}s fmt0=%llu samples=%llu): %{public}s",
+                         fn.name.UTF8String ?: "?", (unsigned long long)td.color_pixel_formats[0],
+                         (unsigned long long)td.sample_count, xm2v_last_error() ?: "?");
+        }
+        if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "Tile render PSO failed");
+        return nil;
+    }
+    XcmTilePipeline *tp = [[XcmTilePipeline alloc] initWithHandle:pso device:self];
+    tp.label = desc.label;
+    if (NSDictionary *r = xcmReflParse(reflJson)) {
+        XcmRenderPipelineReflection *x = [XcmRenderPipelineReflection new];
+        x->_xVertex = x->_xFragment = @[];
+        x->_xTile = xcmReflBindings(r[@"tile"]);
+        if (xcmTraceOn()) fprintf(stderr, "XCM newTilePSO reflection(%s): %s\n", fn.name.UTF8String ?: "?", reflJson);
+        *refl = x;
+    }
+    xcmReflFree(reflJson);
+    return tp;
 }
-static void xcmDev_newTilePSOAsync(id self, SEL, id desc, void (^handler)(id, NSError *)) {
+static id xcmDev_newTilePSO(id self, SEL, MTLTileRenderPipelineDescriptor *desc, NSError **error) NS_RETURNS_RETAINED;
+static id xcmDev_newTilePSO(id self, SEL, MTLTileRenderPipelineDescriptor *desc, NSError **error) {
+    return xcmNewTilePSO(self, desc, MTLPipelineOptionNone, nullptr, error);
+}
+static void xcmDev_newTilePSOAsync(id self, SEL, MTLTileRenderPipelineDescriptor *desc, void (^handler)(id<MTLRenderPipelineState>, NSError *)) {
     NSError *err = nil;
-    id pso = xcmDev_newTilePSO(self, nullptr, desc, &err);
+    id pso = xcmNewTilePSO(self, desc, MTLPipelineOptionNone, nullptr, &err);
     if (handler) handler(pso, err);
 }
-static id xcmDev_newTilePSOOpts(id self, SEL, id desc, MTLPipelineOption, id *refl, NSError **error) {
-    if (refl) *refl = nil;
-    return xcmDev_newTilePSO(self, nullptr, desc, error);
+static id xcmDev_newTilePSOOpts(id self, SEL, MTLTileRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                                MTLRenderPipelineReflection **refl, NSError **error) NS_RETURNS_RETAINED;
+static id xcmDev_newTilePSOOpts(id self, SEL, MTLTileRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                                MTLRenderPipelineReflection **refl, NSError **error) {
+    return xcmNewTilePSO(self, desc, opts, refl, error);
 }
-static void xcmDev_newTilePSOOptsAsync(id self, SEL, id desc, MTLPipelineOption, void (^handler)(id, id, NSError *)) {
+static void xcmDev_newTilePSOOptsAsync(id self, SEL, MTLTileRenderPipelineDescriptor *desc, MTLPipelineOption opts,
+                                       void (^handler)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *)) {
     NSError *err = nil;
-    id pso = xcmDev_newTilePSO(self, nullptr, desc, &err);
-    if (handler) handler(pso, nil, err);
+    MTLRenderPipelineReflection *refl = nil;
+    id pso = xcmNewTilePSO(self, desc, opts, &refl, &err);
+    if (handler) handler(pso, refl, err);
 }
 static id xcmDev_newBufferWithDescriptor(id self, SEL, id desc) NS_RETURNS_RETAINED;
 static id xcmDev_newBufferWithDescriptor(id self, SEL, id desc) {

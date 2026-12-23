@@ -10,6 +10,7 @@ use crate::state::{
     supports_family, texture_needs_index, ycbcr_range_matrix, CompletionLatch, DeviceInner, Sha256,
     Xm2vBuffer, Xm2vCommandBuffer, Xm2vComputePipeline, Xm2vDevice, Xm2vFunction, Xm2vLibrary,
     Xm2vQueue, Xm2vRenderPipeline, Xm2vSampler, Xm2vSharedEventHandle, Xm2vTexture,
+    Xm2vTilePipeline,
 };
 use ash::vk;
 use metal2vulkan::bind::SamplerDescriptor;
@@ -24,8 +25,8 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunctions,
-    RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
-    VertexBufferLayoutDescriptor, VertexDescriptor,
+    RenderPipelineDescriptor, StageSource, TileRenderPipelineDescriptor,
+    VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan::Budget;
 use metal2vulkan_runtime::{
@@ -158,6 +159,10 @@ where
         .ok()
         .and_then(|x| T::try_from(x).ok())
         .ok_or_else(|| format!("invalid {what}: {v}"))
+}
+
+fn narrow(v: u64, what: &str) -> Result<u32, String> {
+    u32::try_from(v).map_err(|_| format!("{what} {v} does not fit 32 bits"))
 }
 
 fn storage_mode_from_opts(resource_options: u64) -> Result<StorageMode, String> {
@@ -317,6 +322,21 @@ pub struct Xm2vRenderPipelineDesc {
 }
 
 #[repr(C)]
+pub struct Xm2vTilePipelineDesc {
+    pub tile_function: *mut Xm2vFunction,
+    pub linked_functions: *const *mut Xm2vFunction,
+    pub linked_function_count: u32,
+    pub private_linked_functions: *const *mut Xm2vFunction,
+    pub private_linked_function_count: u32,
+    pub color_pixel_formats: [u64; 8],
+    pub sample_count: u64,
+    pub threadgroup_size_matches_tile_size: bool,
+    pub max_total_threads_per_threadgroup: u64,
+    pub max_call_stack_depth: u64,
+    pub required_threads_per_threadgroup: [u64; 3],
+}
+
+#[repr(C)]
 pub struct Xm2vRenderPassAttachment {
     pub texture: *mut Xm2vTexture,
     pub level: u64,
@@ -355,6 +375,9 @@ pub struct Xm2vRenderPassDesc {
     pub render_target_width: u64,
     pub render_target_height: u64,
     pub default_raster_sample_count: u64,
+    pub tile_width: u64,
+    pub tile_height: u64,
+    pub threadgroup_memory_length: u64,
 }
 
 #[repr(C)]
@@ -2203,6 +2226,160 @@ pub extern "C" fn xm2v_render_pipeline_release(pso: *mut Xm2vRenderPipeline) {
     release(pso);
 }
 
+fn tile_descriptor(d: &Xm2vTilePipelineDesc) -> Result<TileRenderPipelineDescriptor, String> {
+    let f = get(d.tile_function)?;
+    let linked = build_linked(
+        d.linked_functions,
+        d.linked_function_count,
+        d.private_linked_functions,
+        d.private_linked_function_count,
+    )?;
+    let fd = if linked.is_empty() {
+        f.function_descriptor()
+    } else {
+        f.function_descriptor().with_linked(linked)
+    };
+    let mut tpd = TileRenderPipelineDescriptor::new(StageSource::Function(fd));
+    for (format, &raw) in tpd.color_attachment_formats.iter_mut().zip(&d.color_pixel_formats) {
+        if raw != 0 {
+            *format = Some(raw_enum::<PixelFormat>(raw, "PixelFormat")?);
+        }
+    }
+    tpd.raster_sample_count = narrow(d.sample_count, "rasterSampleCount")?;
+    tpd.threadgroup_size_matches_tile_size = d.threadgroup_size_matches_tile_size;
+    if d.max_total_threads_per_threadgroup != 0 {
+        tpd.max_total_threads_per_threadgroup = Some(narrow(
+            d.max_total_threads_per_threadgroup,
+            "maxTotalThreadsPerThreadgroup",
+        )?);
+    }
+    tpd.max_call_stack_depth = narrow(d.max_call_stack_depth, "maxCallStackDepth")?;
+    let required = d.required_threads_per_threadgroup;
+    if required != [0; 3] {
+        let what = "requiredThreadsPerThreadgroup";
+        tpd.required_threads_per_threadgroup = Some([
+            narrow(required[0], what)?,
+            narrow(required[1], what)?,
+            narrow(required[2], what)?,
+        ]);
+    }
+    Ok(tpd)
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_new_reflected(
+    dev: *mut Xm2vDevice,
+    desc: *const Xm2vTilePipelineDesc,
+    options: u64,
+    reflection: *mut *mut c_char,
+) -> *mut Xm2vTilePipeline {
+    if !reflection.is_null() {
+        unsafe { *reflection = std::ptr::null_mut() };
+    }
+    guard(std::ptr::null_mut(), || {
+        let dev = &get(dev)?.inner;
+        let d = get(desc)?;
+        let tpd = tile_descriptor(d).map_err(|e| format!("tile pipeline: {e}"))?;
+        let pso = Arc::new(
+            dev.device
+                .new_tile_render_pipeline_state(&tpd, |samplers| {
+                    dev.number_pipeline_samplers(samplers)
+                })
+                .map_err(|e| format!("tile pipeline: {e:?}"))?,
+        );
+        dev.finish_pool.submit_tile(&pso);
+        if options != 0 && !reflection.is_null() {
+            let mut sha = Sha256::new();
+            sha.update(b"xm2v-refl-t1\0");
+            hash_xm2v_function(&mut sha, get(d.tile_function)?);
+            hash_fn_list(&mut sha, d.linked_functions, d.linked_function_count);
+            hash_fn_list(
+                &mut sha,
+                d.private_linked_functions,
+                d.private_linked_function_count,
+            );
+            sha.update_u64(d.max_call_stack_depth);
+            let key = sha.finalize();
+            if let Some(j) = dev.refl_cache.get_or_compute(key, || {
+                match tpd.reflection(&Budget::standard()) {
+                    Ok(r) => {
+                        let mut j = String::from("{\"tile\":");
+                        refl::json_bindings(&mut j, r.tile_bindings());
+                        j.push('}');
+                        Some(j)
+                    }
+                    // The pipeline runs without one, so only the reflection is missing: say which.
+                    Err(e) => {
+                        stderr_line(&format!("xm2v: tile pipeline reflection refused: {e:?}"));
+                        None
+                    }
+                }
+            }) {
+                unsafe { *reflection = malloc_str(&j) };
+            }
+        }
+        Ok(boxed(Xm2vTilePipeline { pso }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_release(pso: *mut Xm2vTilePipeline) {
+    release(pso);
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_max_threads(pso: *const Xm2vTilePipeline) -> u64 {
+    guard(0, || {
+        Ok(u64::from(get(pso)?.pso.max_total_threads_per_threadgroup()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_matches_tile_size(pso: *const Xm2vTilePipeline) -> bool {
+    guard(false, || Ok(get(pso)?.pso.threadgroup_size_matches_tile_size()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_required_threads(
+    pso: *const Xm2vTilePipeline,
+    out: *mut [u64; 3],
+) {
+    guard((), || {
+        *get_mut(out)? = get(pso)?.pso.required_threads_per_threadgroup().map(u64::from);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_imageblock_sample_length(
+    pso: *const Xm2vTilePipeline,
+) -> u64 {
+    guard(0, || {
+        get(pso)?
+            .pso
+            .imageblock_sample_length()
+            .map(u64::from)
+            .map_err(|e| format!("imageblock_sample_length: {e:?}"))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_tile_pipeline_imageblock_memory_length(
+    pso: *const Xm2vTilePipeline,
+    width: u64,
+    height: u64,
+    depth: u64,
+) -> u64 {
+    guard(0, || {
+        let what = "imageblockMemoryLengthForDimensions: side";
+        let dimensions = [narrow(width, what)?, narrow(height, what)?, narrow(depth, what)?];
+        get(pso)?
+            .pso
+            .imageblock_memory_length_for_dimensions(dimensions)
+            .map_err(|e| format!("imageblock_memory_length_for_dimensions: {e:?}"))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_sampler_new(
     dev: *mut Xm2vDevice,
@@ -2883,6 +3060,10 @@ pub extern "C" fn xm2v_render_encoder_new(
         rpd.render_target_width = d.render_target_width as u32;
         rpd.render_target_height = d.render_target_height as u32;
         rpd.default_raster_sample_count = d.default_raster_sample_count as u32;
+        rpd.tile_width = narrow(d.tile_width, "tileWidth")?;
+        rpd.tile_height = narrow(d.tile_height, "tileHeight")?;
+        rpd.threadgroup_memory_length =
+            narrow(d.threadgroup_memory_length, "threadgroupMemoryLength")?;
 
         let enc = cb
             .cb
@@ -3365,6 +3546,162 @@ pub extern "C" fn xm2v_render_encoder_set_fragment_sampler_lod(
         get_mut(enc)?
             .set_fragment_sampler_state_with_lod_clamps(s, lod_min, lod_max, index)
             .map_err(|e| format!("set_fragment_sampler_lod: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_tile_width(enc: *const RenderCommandEncoder) -> u64 {
+    guard(0, || Ok(u64::from(get(enc)?.tile_width())))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_tile_height(enc: *const RenderCommandEncoder) -> u64 {
+    guard(0, || Ok(u64::from(get(enc)?.tile_height())))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_pipeline(
+    enc: *mut RenderCommandEncoder,
+    pso: *mut Xm2vTilePipeline,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_tile_render_pipeline_state(&get(pso)?.pso)
+            .map_err(|e| format!("set_tile_render_pipeline_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_buffer(
+    enc: *mut RenderCommandEncoder,
+    buf: *mut Xm2vBuffer,
+    offset: u64,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let b = if buf.is_null() {
+            None
+        } else {
+            Some(&get(buf)?.buffer)
+        };
+        get_mut(enc)?
+            .set_tile_buffer(b, offset, index)
+            .map_err(|e| format!("set_tile_buffer: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_bytes(
+    enc: *mut RenderCommandEncoder,
+    bytes: *const c_void,
+    len: usize,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let slice = if bytes.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) }
+        };
+        get_mut(enc)?
+            .set_tile_bytes(slice, index)
+            .map_err(|e| format!("set_tile_bytes: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_texture(
+    enc: *mut RenderCommandEncoder,
+    tex: *mut Xm2vTexture,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let t = if tex.is_null() {
+            None
+        } else {
+            Some(&get(tex)?.texture)
+        };
+        get_mut(enc)?
+            .set_tile_texture(t, index)
+            .map_err(|e| format!("set_tile_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_sampler(
+    enc: *mut RenderCommandEncoder,
+    samp: *mut Xm2vSampler,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let s = if samp.is_null() {
+            None
+        } else {
+            Some(&get(samp)?.sampler)
+        };
+        get_mut(enc)?
+            .set_tile_sampler_state(s, index)
+            .map_err(|e| format!("set_tile_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_tile_sampler_lod(
+    enc: *mut RenderCommandEncoder,
+    samp: *mut Xm2vSampler,
+    lod_min: f32,
+    lod_max: f32,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let s = if samp.is_null() {
+            None
+        } else {
+            Some(&get(samp)?.sampler)
+        };
+        get_mut(enc)?
+            .set_tile_sampler_state_with_lod_clamps(s, lod_min, lod_max, index)
+            .map_err(|e| format!("set_tile_sampler_state_with_lod_clamps: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_threadgroup_memory_length(
+    enc: *mut RenderCommandEncoder,
+    length: u64,
+    offset: u64,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let length = narrow(length, "threadgroup memory length")?;
+        let offset = narrow(offset, "threadgroup memory offset")?;
+        get_mut(enc)?
+            .set_threadgroup_memory_length(length, offset, index)
+            .map_err(|e| format!("set_threadgroup_memory_length: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_dispatch_threads_per_tile(
+    enc: *mut RenderCommandEncoder,
+    width: u64,
+    height: u64,
+    depth: u64,
+) -> bool {
+    guard(false, || {
+        let what = "threads per tile";
+        let threads = [narrow(width, what)?, narrow(height, what)?, narrow(depth, what)?];
+        get_mut(enc)?
+            .dispatch_threads_per_tile(threads)
+            .map_err(|e| format!("dispatch_threads_per_tile: {e:?}"))?;
         Ok(true)
     })
 }

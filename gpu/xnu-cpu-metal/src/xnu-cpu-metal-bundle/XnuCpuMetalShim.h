@@ -52,6 +52,7 @@ static Class referenceClass(Class cls) {
         {"XcmArgumentEncoder", "_MTLArgumentEncoder"},
         {"XcmComputePipeline", "_MTLComputePipelineState"},
         {"XcmRenderPipeline", "_MTLRenderPipelineState"},
+        {"XcmTilePipeline", "_MTLRenderPipelineState"},
         {"XcmObject", nullptr},
     };
     for (Class c = cls; c; c = class_getSuperclass(c))
@@ -77,7 +78,8 @@ static const char *publicMethodTypes(Class cls, SEL selector) {
         {"XcmCommandBuffer", "MTLCommandBuffer"}, {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
         {"XcmComputeEncoder", "MTLComputeCommandEncoder"}, {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
         {"XcmArgumentEncoder", "MTLArgumentEncoder"}, {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
-        {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmComputePipeline", "MTLComputePipelineState"},
+        {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmTilePipeline", "MTLRenderPipelineState"},
+        {"XcmComputePipeline", "MTLComputePipelineState"},
         {"XcmDepthStencil", "MTLDepthStencilState"}, {"XcmSampler", "MTLSamplerState"}, {"XcmEvent", "MTLEvent"},
         {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"}, {"XcmResidencySet", "MTLResidencySet"},
     };
@@ -234,7 +236,7 @@ static void install(id device, io_service_t port) {
         {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
         {"XcmArgumentEncoder", "MTLArgumentEncoder"},
         {"XcmComputePipeline", "MTLComputePipelineState"},
-        {"XcmRenderPipeline", "MTLRenderPipelineState"},
+        {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmTilePipeline", "MTLRenderPipelineState"},
         {"XcmSampler", "MTLSamplerState"}, {"XcmDepthStencil", "MTLDepthStencilState"},
         {"XcmEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"},
         {"XcmHeap", "MTLHeap"}, {"XcmResidencySet", "MTLResidencySet"},

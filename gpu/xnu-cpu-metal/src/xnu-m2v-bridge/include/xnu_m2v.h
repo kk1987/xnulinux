@@ -17,6 +17,7 @@ typedef struct Xm2vLibrary Xm2vLibrary;
 typedef struct Xm2vFunction Xm2vFunction;
 typedef struct Xm2vComputePipeline Xm2vComputePipeline;
 typedef struct Xm2vRenderPipeline Xm2vRenderPipeline;
+typedef struct Xm2vTilePipeline Xm2vTilePipeline;
 typedef struct Xm2vSampler Xm2vSampler;
 typedef struct Xm2vDepthStencil Xm2vDepthStencil;
 typedef struct Xm2vQueue Xm2vQueue;
@@ -102,6 +103,21 @@ typedef struct Xm2vRenderPipelineDesc {
     uint32_t vertex_layout_count;
 } Xm2vRenderPipelineDesc;
 
+/* MTLTileRenderPipelineDescriptor */
+typedef struct Xm2vTilePipelineDesc {
+    Xm2vFunction *tile_function;
+    Xm2vFunction *const *linked_functions;
+    uint32_t linked_function_count;
+    Xm2vFunction *const *private_linked_functions;
+    uint32_t private_linked_function_count;
+    uint64_t color_pixel_formats[8];              /* MTLPixelFormat by index; 0 for none */
+    uint64_t sample_count;                        /* rasterSampleCount */
+    bool threadgroup_size_matches_tile_size;
+    uint64_t max_total_threads_per_threadgroup;   /* 0: the pipeline's own */
+    uint64_t max_call_stack_depth;
+    uint64_t required_threads_per_threadgroup[3]; /* zeros: none */
+} Xm2vTilePipelineDesc;
+
 /* One attachment of a render pass: its texture, what it resolves into, and its actions */
 typedef struct Xm2vRenderPassAttachment {
     Xm2vTexture *texture;
@@ -136,6 +152,9 @@ typedef struct Xm2vRenderPassDesc {
     uint64_t render_target_width;
     uint64_t render_target_height;
     uint64_t default_raster_sample_count;
+    uint64_t tile_width;                  /* 0: the runtime chooses */
+    uint64_t tile_height;                 /* 0: the runtime chooses */
+    uint64_t threadgroup_memory_length;   /* bytes a tile */
 } Xm2vRenderPassDesc;
 
 /* MTLViewport and MTLScissorRect, as Metal lays them out */
@@ -310,6 +329,18 @@ Xm2vRenderPipeline *xm2v_render_pipeline_new_reflected(Xm2vDevice *dev, const Xm
 void xm2v_string_free(char *s);
 void xm2v_render_pipeline_release(Xm2vRenderPipeline *pso);
 
+/* The state of a tile function. reflection may be NULL; with `options` nonzero *reflection gets {"tile":[...]} (free it
+ * with xm2v_string_free), else NULL. */
+Xm2vTilePipeline *xm2v_tile_pipeline_new_reflected(Xm2vDevice *dev, const Xm2vTilePipelineDesc *desc,
+                                                   uint64_t options, char **reflection);
+void xm2v_tile_pipeline_release(Xm2vTilePipeline *pso);
+uint64_t xm2v_tile_pipeline_max_threads(const Xm2vTilePipeline *pso);
+bool xm2v_tile_pipeline_matches_tile_size(const Xm2vTilePipeline *pso);
+void xm2v_tile_pipeline_required_threads(const Xm2vTilePipeline *pso, uint64_t out[3]);
+/* 0 with the error set on failure */
+uint64_t xm2v_tile_pipeline_imageblock_sample_length(const Xm2vTilePipeline *pso);
+uint64_t xm2v_tile_pipeline_imageblock_memory_length(const Xm2vTilePipeline *pso, uint64_t width, uint64_t height, uint64_t depth);
+
 bool xm2v_heap_texture_size_and_align(Xm2vDevice *dev, const Xm2vTextureDesc *desc, uint64_t *size, uint64_t *align);
 Xm2vSampler *xm2v_sampler_new(Xm2vDevice *dev, const Xm2vSamplerDesc *desc);
 void xm2v_sampler_release(Xm2vSampler *s);
@@ -381,6 +412,17 @@ bool xm2v_render_encoder_set_fragment_bytes(Xm2vRenderEncoder *enc, const void *
 bool xm2v_render_encoder_set_fragment_texture(Xm2vRenderEncoder *enc, Xm2vTexture *tex, uint32_t index);
 bool xm2v_render_encoder_set_fragment_sampler(Xm2vRenderEncoder *enc, Xm2vSampler *samp, uint32_t index);
 bool xm2v_render_encoder_set_fragment_sampler_lod(Xm2vRenderEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);
+uint64_t xm2v_render_encoder_tile_width(const Xm2vRenderEncoder *enc);
+uint64_t xm2v_render_encoder_tile_height(const Xm2vRenderEncoder *enc);
+/* Beside the drawing pipeline, which a draw after the dispatch still uses */
+bool xm2v_render_encoder_set_tile_pipeline(Xm2vRenderEncoder *enc, Xm2vTilePipeline *pso);
+bool xm2v_render_encoder_set_tile_buffer(Xm2vRenderEncoder *enc, Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_render_encoder_set_tile_bytes(Xm2vRenderEncoder *enc, const void *bytes, size_t len, uint32_t index);
+bool xm2v_render_encoder_set_tile_texture(Xm2vRenderEncoder *enc, Xm2vTexture *tex, uint32_t index);
+bool xm2v_render_encoder_set_tile_sampler(Xm2vRenderEncoder *enc, Xm2vSampler *samp, uint32_t index);
+bool xm2v_render_encoder_set_tile_sampler_lod(Xm2vRenderEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);
+bool xm2v_render_encoder_set_threadgroup_memory_length(Xm2vRenderEncoder *enc, uint64_t length, uint64_t offset, uint32_t index);
+bool xm2v_render_encoder_dispatch_threads_per_tile(Xm2vRenderEncoder *enc, uint64_t width, uint64_t height, uint64_t depth);
 bool xm2v_render_encoder_use_buffer(Xm2vRenderEncoder *enc, Xm2vBuffer *buf, uint64_t usage, uint64_t stages);
 bool xm2v_render_encoder_use_texture(Xm2vRenderEncoder *enc, Xm2vTexture *tex, uint64_t usage, uint64_t stages);
 bool xm2v_render_encoder_draw_primitives(Xm2vRenderEncoder *enc, uint64_t prim, uint64_t vertex_start, uint64_t vertex_count,
