@@ -789,6 +789,7 @@ static std::shared_ptr<XcmAlias> xcmAddAlias(void *ptr, size_t len, Xm2vBuffer *
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)((_options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return (MTLHazardTrackingMode)((_options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift); }
 - (NSUInteger)allocatedSize { return (NSUInteger)_length; }
+- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     MTLPurgeableState prev = _purgeable;
     if (state != MTLPurgeableStateKeepCurrent) _purgeable = state;
@@ -821,6 +822,7 @@ static std::shared_ptr<XcmAlias> xcmAddAlias(void *ptr, size_t len, Xm2vBuffer *
     XcmBuffer *_buffer;
     NSUInteger _bufferOffset;
     NSUInteger _bufferBytesPerRow;
+    XcmHeap *_sparseHeap;     // the sparse heap whose tiles it maps, nil for any other texture
     XcmTexture *_parent;      // of a view: the texture it was made from, itself perhaps a view
     NSUInteger _parentLevel, _parentSlice;   // the view's first level and slice, counted in _parent
 }
@@ -1283,6 +1285,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
         view->_bufferOffset = _bufferOffset;
         view->_bufferBytesPerRow = _bufferBytesPerRow;
     }
+    if (view) view->_sparseHeap = _sparseHeap;
     return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
@@ -1309,9 +1312,14 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     return [self xcmViewWithPixelFormat:desc.pixelFormat textureType:desc.textureType levels:desc.levelRange slices:desc.sliceRange
                                 swizzle:&swizzle];
 }
-- (id<MTLHeap>)heap { return nil; }
+- (id<MTLHeap>)heap { return (id<MTLHeap>)_sparseHeap; }
 - (NSUInteger)heapOffset { return 0; }
 - (BOOL)isAliasable { return NO; }
+- (BOOL)isSparse { return _handle && xm2v_texture_is_sparse(_handle); }
+- (NSUInteger)firstMipmapInTail { return _handle ? xm2v_texture_first_mipmap_in_tail(_handle) : 0; }
+- (NSUInteger)tailSizeInBytes { return _handle ? xm2v_texture_tail_size_in_bytes(_handle) : 0; }
+// The tiers are of placement sparse resources, which the device has not (-supportsPlacementSparse)
+- (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid = { _handle ? xm2v_texture_gpu_resource_id(_handle) : 0 };
@@ -2479,9 +2487,24 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     MTLHeapType _type;
     MTLPurgeableState _purgeable;
     XcmBuffer *_backing;
+    Xm2vSparseHeap *_sparse;   // of a MTLHeapTypeSparse heap: its memory, whose tiles its textures map
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc;
+- (instancetype)initWithSparse:(Xm2vSparseHeap *)sparse device:(id)dev descriptor:(MTLHeapDescriptor *)desc;
 @end
+
+static void xcmLogNoTexture(const char *what, MTLTextureDescriptor *desc, const char *why) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 20) return;
+    os_log_error(OS_LOG_DEFAULT,
+                 "XnuCpuMetal: %{public}s failed (fmt=%lu type=%lu %lux%lux%lu mip=%lu samp=%lu arr=%lu usage=0x%lx): %{public}s",
+                 what, (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth,
+                 (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.sampleCount,
+                 (unsigned long)desc.arrayLength, (unsigned long)desc.usage, why);
+}
+
+static id xcmNewSparseTexture(XcmHeap *heap, MTLTextureDescriptor *desc) NS_RETURNS_RETAINED;   // with the device, below
 
 @implementation XcmHeap
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLHeapDescriptor *)desc {
@@ -2496,9 +2519,21 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     }
     return self;
 }
+// A sparse heap's memory is the GPU's alone, whatever the descriptor asks, and untracked unless it asks for tracking
+- (instancetype)initWithSparse:(Xm2vSparseHeap *)sparse device:(id)dev descriptor:(MTLHeapDescriptor *)desc {
+    if ((self = [self initWithDevice:dev descriptor:desc])) {
+        _sparse = sparse;
+        _size = xm2v_sparse_heap_size(sparse);
+        _storageMode = MTLStorageModePrivate;
+        if (_hazardTrackingMode == MTLHazardTrackingModeDefault) _hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    }
+    return self;
+}
+- (void)dealloc { if (_sparse) { xm2v_sparse_heap_release(_sparse); _sparse = nullptr; } }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)size { return _size; }
-- (NSUInteger)usedSize { return 0; }
+- (NSUInteger)allocatedSize { return _size; }
+- (NSUInteger)usedSize { return _sparse ? xm2v_sparse_heap_used_size(_sparse) : 0; }
 - (NSUInteger)currentAllocatedSize { return _size; }
 - (MTLStorageMode)storageMode { return _storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
@@ -2510,16 +2545,23 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 - (MTLHeapType)type { return _type; }
 - (NSUInteger)protectionOptions { return 0; }
-- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment { (void)alignment; return _size; }
+// Any free tile will do for any other, so a sparse heap has no fragments
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment { (void)alignment; return _size - self.usedSize; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     MTLPurgeableState prev = _purgeable;
     if (state != MTLPurgeableStateKeepCurrent) _purgeable = state;
     return prev;
 }
+- (BOOL)refusesBuffer:(NSUInteger)length {
+    if (_sparse) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newBufferWithLength:%lu: a sparse heap makes no buffers", (unsigned long)length);
+    return _sparse != nullptr;
+}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    if ([self refusesBuffer:length]) return nil;
     return [_device newBufferWithLength:length options:options];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset {
+    if ([self refusesBuffer:length]) return nil;
     if (offset + length > _size || offset + length < offset) {
         return nil;
     }
@@ -2535,10 +2577,13 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     return (id<MTLBuffer>)[[XcmBuffer alloc] initWithHeap:self backing:_backing offset:offset length:length options:options];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
-    return [_device newTextureWithDescriptor:desc];
+    return _sparse ? xcmNewSparseTexture(self, desc) : [_device newTextureWithDescriptor:desc];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
-    (void)offset;
+    if (_sparse) {
+        if (desc) xcmLogNoTexture("newTextureWithDescriptor:offset:", desc, "a sparse heap places no textures");
+        return nil;
+    }
     return [_device newTextureWithDescriptor:desc];
 }
 @end
@@ -2624,6 +2669,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     BOOL _drewSurfaces;  // it draws IOSurfaces (set at the commit)
     std::atomic<bool> _refused;   // the runtime took the commit back: it ends with an error, not submitted
     NSString *_refusal;           // its text, set before _refused
+    NSString *_encodeError;       // the first call encoded in it that the device cannot do: it is not submitted
     NSMutableArray *_signals;     // the shared events it signals as it ends, each with its value
     NSUInteger _signalsBeforeWait;   // how many of them come before a wait for an event in it
     XcmOrderSlot *_slot;          // under gOrderLock
@@ -2639,6 +2685,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)markDirtyFallbackBuffer:(XcmBuffer *)buf;
 - (void)finishFallbackCopies;
 - (void)retainResource:(id)obj;
+- (void)failEncoding:(const char *)what because:(const char *)why;
 - (void)_commitNow;
 - (void)_deliver;
 @end
@@ -3498,10 +3545,94 @@ static NSMutableArray<XcmCommandBuffer *> *gCopiesPending;   // committed, with 
     [_cmdBuf retainResource:fence];
     xm2v_blit_encoder_wait_fence(_handle, ((XcmFence *)fence)->_handle);
 }
+// Vulkan counts no accesses to a sparse texture's tiles
+- (void)getTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level
+                           slice:(NSUInteger)slice resetCounters:(BOOL)reset
+                  countersBuffer:(id<MTLBuffer>)buffer countersBufferOffset:(NSUInteger)offset {
+    (void)texture; (void)region; (void)level; (void)slice; (void)reset; (void)buffer; (void)offset;
+    [_cmdBuf failEncoding:"getTextureAccessCounters" because:"the device has no texture access counters"];
+}
+- (void)resetTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level
+                             slice:(NSUInteger)slice {
+    (void)texture; (void)region; (void)level; (void)slice;
+    [_cmdBuf failEncoding:"resetTextureAccessCounters" because:"the device has no texture access counters"];
+}
 - (void)endEncoding {
     if (_handle) { xm2v_blit_encoder_end(_handle); _handle = nullptr; }
     [_retained removeAllObjects];
 }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+@end
+
+// Maps and unmaps the tiles of sparse textures, between the GPU work before it and the work after it
+@interface XcmResourceStateEncoder : XcmObject <MTLResourceStateCommandEncoder> {
+@public
+    Xm2vResourceStateEncoder *_handle;
+    id _device;
+    XcmCommandBuffer *_cmdBuf;
+}
+- (instancetype)initWithHandle:(Xm2vResourceStateEncoder *)h device:(id)dev commandBuffer:(XcmCommandBuffer *)cb;
+@end
+
+static_assert(sizeof(Xm2vRegion) == sizeof(MTLRegion) && offsetof(Xm2vRegion, width) == offsetof(MTLRegion, size), "MTLRegion's layout");
+static_assert(sizeof(NSUInteger) == sizeof(uint64_t), "NSUInteger is 64 bits");
+
+@implementation XcmResourceStateEncoder
+@dynamic label;   // XcmObject's
+- (instancetype)initWithHandle:(Xm2vResourceStateEncoder *)h device:(id)dev commandBuffer:(XcmCommandBuffer *)cb {
+    if ((self = [super init])) { _handle = h; _device = dev; _cmdBuf = cb; }
+    return self;
+}
+- (void)dealloc { if (_handle) { xm2v_resource_state_encoder_end(_handle); _handle = nullptr; } }
+- (id<MTLDevice>)device { return _device; }
+- (void)updateTextureMappings:(id<MTLTexture>)texture mode:(const MTLSparseTextureMappingMode)mode
+                      regions:(const MTLRegion *)regions mipLevels:(const NSUInteger *)mipLevels
+                       slices:(const NSUInteger *)slices numRegions:(NSUInteger)numRegions {
+    if (!_handle) return;
+    if (![(id)texture isKindOfClass:[XcmTexture class]]) {
+        [_cmdBuf failEncoding:"updateTextureMappings" because:"no texture of this device"];
+        return;
+    }
+    [_cmdBuf retainResource:texture];
+    if (!xm2v_resource_state_encoder_update_mappings(_handle, ((XcmTexture *)texture)->_handle, mode, (const Xm2vRegion *)regions,
+                                                     (const uint64_t *)mipLevels, (const uint64_t *)slices, numRegions))
+        [_cmdBuf failEncoding:"updateTextureMappings" because:xm2v_last_error() ?: "?"];
+}
+- (void)updateTextureMapping:(id<MTLTexture>)texture mode:(const MTLSparseTextureMappingMode)mode region:(const MTLRegion)region
+                    mipLevel:(const NSUInteger)mipLevel slice:(const NSUInteger)slice {
+    [self updateTextureMappings:texture mode:mode regions:&region mipLevels:&mipLevel slices:&slice numRegions:1];
+}
+// The regions are what the GPU left in the buffer by then, and Vulkan takes a texture's mappings from the CPU
+- (void)updateTextureMapping:(id<MTLTexture>)texture mode:(const MTLSparseTextureMappingMode)mode
+              indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    (void)texture; (void)mode; (void)buffer; (void)offset;
+    [_cmdBuf failEncoding:"updateTextureMapping:mode:indirectBuffer:indirectBufferOffset:" because:"not supported"];
+}
+- (void)moveTextureMappingsFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice
+                           sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize
+                             toTexture:(id<MTLTexture>)destination destinationSlice:(NSUInteger)destinationSlice
+                      destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
+    (void)source; (void)sourceSlice; (void)sourceLevel; (void)sourceOrigin; (void)sourceSize;
+    (void)destination; (void)destinationSlice; (void)destinationLevel; (void)destinationOrigin;
+    [_cmdBuf failEncoding:"moveTextureMappingsFromTexture" because:"not supported"];
+}
+- (void)updateFence:(id<MTLFence>)fence {
+    if (!_handle || ![(id)fence isKindOfClass:[XcmFence class]]) return;
+    [_cmdBuf retainResource:fence];
+    if (!xm2v_resource_state_encoder_update_fence(_handle, ((XcmFence *)fence)->_handle))
+        [_cmdBuf failEncoding:"updateFence" because:xm2v_last_error() ?: "?"];
+}
+- (void)waitForFence:(id<MTLFence>)fence {
+    if (!_handle || ![(id)fence isKindOfClass:[XcmFence class]]) return;
+    [_cmdBuf retainResource:fence];
+    if (!xm2v_resource_state_encoder_wait_fence(_handle, ((XcmFence *)fence)->_handle))
+        [_cmdBuf failEncoding:"waitForFence" because:xm2v_last_error() ?: "?"];
+}
+// The updates come after all the queue's earlier work already
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before { (void)after; (void)before; }
+- (void)endEncoding { if (_handle) { xm2v_resource_state_encoder_end(_handle); _handle = nullptr; } }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
@@ -3655,6 +3786,12 @@ static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { re
     @synchronized(self) {
         if (!_retainedReleased) [_retainedResources addObject:obj];
     }
+}
+// A void method has no other way to say that what it encodes will not happen: the command buffer ends with the error
+- (void)failEncoding:(const char *)what because:(const char *)why {
+    NSString *text = [NSString stringWithFormat:@"%s failed: %s", what, why];
+    os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: %{public}@", text);
+    @synchronized(self) { if (!_encodeError) _encodeError = text; }
 }
 // The GPU reads a video frame (a surface of several planes) where the decoder wrote it. Its pool takes a surface back when
 // nobody uses it, and an app may drop its frame right after the commit: the use count says the frame is still read.
@@ -3967,11 +4104,13 @@ static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { re
                               (unsigned long)nComp, (unsigned long)nDirty, (unsigned long)nRet);
     if (_handle) {
         if (_pacingOpen) xcmFramePacing()->committed((__bridge void *)self);
+        NSString *encodeError = nil;
+        @synchronized(self) { encodeError = _encodeError; }
         std::unique_lock<std::mutex> order;
         if (q) order = std::unique_lock<std::mutex>(q->_commitLock);
-        const bool taken = xm2v_command_buffer_commit(_handle);
+        const bool taken = !encodeError && xm2v_command_buffer_commit(_handle);
         if (!taken) {
-            const char *why = xm2v_last_error();
+            const char *why = encodeError ? encodeError.UTF8String : xm2v_last_error();
             fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, why);
             _refusal = [NSString stringWithUTF8String:why ?: ""] ?: @"commit refused";
             _refused.store(true, std::memory_order_release);
@@ -4105,6 +4244,19 @@ static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { re
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
     (void)desc;
     return [self blitCommandEncoder];
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
+    if (!_handle) return nil;
+    Xm2vResourceStateEncoder *eh = xm2v_resource_state_encoder_new(_handle);
+    if (!eh) {
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: resourceStateCommandEncoder failed: %{public}s", xm2v_last_error() ?: "?");
+        return nil;
+    }
+    return [[XcmResourceStateEncoder alloc] initWithHandle:eh device:_device commandBuffer:self];
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)desc {
+    (void)desc;
+    return [self resourceStateCommandEncoder];
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     if (!_handle || !desc) return nil;
@@ -4923,6 +5075,10 @@ static id xcmDev_newBufferNoCopy(id self, SEL, void *pointer, NSUInteger length,
 }
 static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     if (!gXm2vDevice || !desc) return nil;
+    if (desc.placementSparsePageSize) {
+        xcmLogNoTexture("newTextureWithDescriptor:", desc, "the device has no placement sparse textures");
+        return nil;
+    }
     Xm2vTextureDesc td = {};
     td.texture_type = (uint64_t)desc.textureType;
     td.pixel_format = (uint64_t)desc.pixelFormat;
@@ -5890,7 +6046,31 @@ static id xcmDev_newFence(id self, SEL) {
 static id xcmDev_newHeap(id self, SEL, MTLHeapDescriptor *desc) {
     if (xcmTraceOn()) fprintf(stderr, "XCM newHeap(size=%lu storage=%lu)\n", (unsigned long)(desc ? desc.size : 0), (unsigned long)(desc ? desc.storageMode : 0));
     if (!desc) return nil;
-    return [[XcmHeap alloc] initWithDevice:self descriptor:desc];
+    if (desc.type != MTLHeapTypeSparse) return [[XcmHeap alloc] initWithDevice:self descriptor:desc];
+    if (!gXm2vDevice) return nil;
+    Xm2vSparseHeap *sparse = xm2v_sparse_heap_new(gXm2vDevice, desc.size, (uint64_t)desc.sparsePageSize);
+    if (!sparse) {
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newHeap failed (sparse size=%lu page=%ld): %{public}s", (unsigned long)desc.size,
+                     (long)desc.sparsePageSize, xm2v_last_error() ?: "?");
+        return nil;
+    }
+    return [[XcmHeap alloc] initWithSparse:sparse device:self descriptor:desc];
+}
+static id xcmNewSparseTexture(XcmHeap *heap, MTLTextureDescriptor *desc) {
+    if (!gXm2vDevice || !desc) return nil;
+    // The texture has its heap's storage, whatever the app's descriptor says (Managed is the default on a Mac)
+    MTLTextureDescriptor *own = [desc copy];
+    own.resourceOptions = heap.resourceOptions;
+    Xm2vTextureDesc td;
+    xcmFillTextureDesc(own, td);
+    Xm2vTexture *t = xm2v_sparse_heap_new_texture(gXm2vDevice, heap->_sparse, &td);
+    if (!t) {
+        xcmLogNoTexture("newTexture in a sparse heap", own, xm2v_last_error() ?: "?");
+        return nil;
+    }
+    XcmTexture *texture = [[XcmTexture alloc] initWithHandle:t device:heap->_device descriptor:own];
+    texture->_sparseHeap = heap;
+    return texture;
 }
 static id xcmDev_newResidencySet(id self, SEL, MTLResidencySetDescriptor *desc, NSError **error) NS_RETURNS_RETAINED;
 static id xcmDev_newResidencySet(id self, SEL, MTLResidencySetDescriptor *desc, NSError **error) {
@@ -5947,9 +6127,27 @@ static NSUInteger xcmDev_singleFPConfig(id, SEL) { return 0x54; }
 static NSUInteger xcmDev_halfFPConfig(id, SEL) { return 0xe; }
 static NSUInteger xcmDev_maxViewportCount(id, SEL) { return 16; }
 static NSUInteger xcmDev_maxArgBufSamplers(id, SEL) { return 16; }
-static MTLSize xcmDev_sparseTileSize(id, SEL, MTLTextureType, MTLPixelFormat, NSUInteger) { return MTLSizeMake(0, 0, 0); }
-static MTLSize xcmDev_sparseTileSizePage(id, SEL, MTLTextureType, MTLPixelFormat, NSUInteger, NSInteger) { return MTLSizeMake(0, 0, 0); }
-static MTLSize xcmDev_tileSizeSparse(id, SEL, NSInteger, MTLTextureType, MTLPixelFormat, NSUInteger) { return MTLSizeMake(0, 0, 0); }
+// Vulkan binds a sparse image by blocks of 64 KiB, so a tile of the 16 KiB page is one too: every answer about tiles and
+// every region is in the tile the device has, and what an app maps is what it asked for. The conversions between texels
+// and tiles are _MTLDevice's own: they take the tile size from the app.
+static MTLSize xcmDev_sparseTileSizePage(id, SEL, MTLTextureType type, MTLPixelFormat format, NSUInteger samples, MTLSparsePageSize page) {
+    uint64_t tile[3] = {};
+    if (!gXm2vDevice || !xm2v_device_sparse_tile_size(gXm2vDevice, type, format, samples, (uint64_t)page, tile)) return MTLSizeMake(0, 0, 0);
+    return MTLSizeMake(tile[0], tile[1], tile[2]);
+}
+static MTLSize xcmDev_sparseTileSize(id self, SEL, MTLTextureType type, MTLPixelFormat format, NSUInteger samples) {
+    return xcmDev_sparseTileSizePage(self, nullptr, type, format, samples, MTLSparsePageSize16);
+}
+static MTLSize xcmDev_tileSizeSparse(id self, SEL, MTLSparsePageSize page, MTLTextureType type, MTLPixelFormat format, NSUInteger samples) {
+    return xcmDev_sparseTileSizePage(self, nullptr, type, format, samples, page);
+}
+static NSUInteger xcmDev_sparseTileBytesPage(id, SEL, MTLSparsePageSize page) { return xm2v_sparse_tile_size_in_bytes((uint64_t)page); }
+static NSUInteger xcmDev_sparseTileBytes(id, SEL) { return xm2v_sparse_tile_size_in_bytes(MTLSparsePageSize16); }
+static id xcmDev_newBufferPlacementSparse(id, SEL, NSUInteger length, MTLResourceOptions, MTLSparsePageSize) {
+    os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newBufferWithLength:%lu options:placementSparsePageSize: failed: the device has no placement sparse buffers",
+                 (unsigned long)length);
+    return nil;
+}
 static id xcmDev_nil1(id, SEL, id) { return nil; }
 static id xcmDev_nilPtr1(id, SEL, void *) { return nil; }
 static id xcmDev_nil2(id, SEL, id, BOOL) { return nil; }
@@ -6122,6 +6320,11 @@ static Class createBackendDeviceClass(void) {
             {"sparseTileSizeWithTextureType:pixelFormat:sampleCount:", (IMP)xcmDev_sparseTileSize, "{?=QQQ}40@0:8Q16Q24Q32"},
             {"sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize:", (IMP)xcmDev_sparseTileSizePage, "{?=QQQ}48@0:8Q16Q24Q32q40"},
             {"tileSizeWithSparsePageSize:textureType:pixelFormat:sampleCount:", (IMP)xcmDev_tileSizeSparse, "{?=QQQ}48@0:8q16Q24Q32Q40"},
+            {"sparseTileSizeInBytes", (IMP)xcmDev_sparseTileBytes, "Q16@0:8"},
+            {"sparseTileSizeInBytesForSparsePageSize:", (IMP)xcmDev_sparseTileBytesPage, "Q24@0:8q16"},
+            {"supportsPlacementSparse", (IMP)xcmDev_no, "B16@0:8"},
+            {"supportsMTL4PlacementSparse", (IMP)xcmDev_no, "B16@0:8"},
+            {"newBufferWithLength:options:placementSparsePageSize:", (IMP)xcmDev_newBufferPlacementSparse, "@40@0:8Q16Q24q32"},
             {"supportsTextureSampleCount:", (IMP)xcmDev_supportsSampleCount, "B24@0:8Q16"},
             {"supportsSampleCount:", (IMP)xcmDev_supportsSampleCount, "B24@0:8Q16"},
             {"supportsFeatureSet:", (IMP)xcmDev_supportsFeatureSet, "B24@0:8Q16"},

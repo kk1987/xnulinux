@@ -34,8 +34,9 @@ use metal2vulkan_runtime::{
     ComputeCommandEncoder, DepthStencilState, Device, DeviceOptions, DispatchType, Event, Fence,
     HostBytes, IndexBuffer, Instance, LoadAction, MemoryClass, MultisampleDepthResolveFilter,
     MultisampleStencilResolveFilter, Region, RenderCommandEncoder, RenderPassDescriptor, Resource,
-    ResourceUsage, ScissorRect, SharedEvent, StorageMode, StoreAction, TextureDescriptor,
-    TextureLevelQuery, TexturePlace, Viewport, VisibilityResultMode, MAX_BUFFER_LENGTH,
+    ResourceStateCommandEncoder, ResourceUsage, ScissorRect, SharedEvent, SparseHeap,
+    SparsePageSize, SparseTextureMapping, SparseTextureMappingMode, StorageMode, StoreAction,
+    TextureDescriptor, TextureLevelQuery, TexturePlace, Viewport, VisibilityResultMode, MAX_BUFFER_LENGTH,
 };
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -1208,6 +1209,125 @@ pub extern "C" fn xm2v_texture_new_view_with_swizzle(
             }
         }
     })
+}
+
+/* ---- Sparse heaps and textures ---- */
+
+/// A `MTLSparsePageSize`
+fn sparse_page_size(raw: u64) -> Result<SparsePageSize, String> {
+    match raw {
+        101 => Ok(SparsePageSize::Size16),
+        102 => Ok(SparsePageSize::Size64),
+        103 => Ok(SparsePageSize::Size256),
+        _ => Err(format!("no MTLSparsePageSize is {raw}")),
+    }
+}
+
+/// A coordinate, level or slice in 32 bits: one past them names nothing, or is cut to the level, as Metal does
+fn saturated(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// The texels of a tile. `false` where a sparse heap makes no such texture (Metal answers a size of zeros).
+#[no_mangle]
+pub extern "C" fn xm2v_device_sparse_tile_size(
+    dev: *const Xm2vDevice,
+    texture_type: u64,
+    pixel_format: u64,
+    sample_count: u64,
+    page_size: u64,
+    out: *mut [u64; 3],
+) -> bool {
+    guard(false, || {
+        let tile = get(dev)?.inner.device.sparse_tile_size(
+            raw_enum(texture_type, "TextureType")?,
+            raw_enum(pixel_format, "PixelFormat")?,
+            saturated(sample_count),
+            sparse_page_size(page_size)?,
+        );
+        if let Some(tile) = tile {
+            *get_mut(out)? = tile.map(u64::from);
+        }
+        Ok(tile.is_some())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_sparse_tile_size_in_bytes(page_size: u64) -> u64 {
+    guard(0, || Ok(sparse_page_size(page_size)?.tile_bytes()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_sparse_heap_new(
+    dev: *mut Xm2vDevice,
+    size: u64,
+    page_size: u64,
+) -> *mut SparseHeap {
+    guard(std::ptr::null_mut(), || {
+        let heap = get(dev)?
+            .inner
+            .device
+            .new_sparse_heap(size, sparse_page_size(page_size)?)
+            .map_err(|e| format!("new_sparse_heap({size}): {e:?}"))?;
+        Ok(boxed(heap))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_sparse_heap_release(heap: *mut SparseHeap) {
+    release(heap);
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_sparse_heap_size(heap: *const SparseHeap) -> u64 {
+    guard(0, || Ok(get(heap)?.size()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_sparse_heap_used_size(heap: *const SparseHeap) -> u64 {
+    guard(0, || Ok(get(heap)?.used_size()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_sparse_heap_new_texture(
+    dev: *mut Xm2vDevice,
+    heap: *mut SparseHeap,
+    desc: *const Xm2vTextureDesc,
+) -> *mut Xm2vTexture {
+    guard(std::ptr::null_mut(), || {
+        let dev = &get(dev)?.inner;
+        let heap = get(heap)?;
+        let td = build_texture_descriptor(get(desc)?)?;
+        let idx = alloc_tex_index_if_needed(dev, td.pixel_format, td.usage)?;
+        match dev.device.new_sparse_texture(&td, idx, heap) {
+            Ok(texture) => Ok(boxed(Xm2vTexture {
+                dev: Arc::clone(dev),
+                texture,
+                index: idx,
+            })),
+            Err(e) => {
+                if let Some(i) = idx {
+                    dev.release_texture_index(i);
+                }
+                Err(format!("new_sparse_texture({:?}): {e:?}", td.pixel_format))
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_is_sparse(tex: *const Xm2vTexture) -> bool {
+    guard(false, || Ok(get(tex)?.texture.is_sparse()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_first_mipmap_in_tail(tex: *const Xm2vTexture) -> u64 {
+    guard(0, || Ok(get(tex)?.texture.first_mipmap_in_tail().into()))
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_tail_size_in_bytes(tex: *const Xm2vTexture) -> u64 {
+    guard(0, || Ok(get(tex)?.texture.tail_size_in_bytes()))
 }
 
 #[no_mangle]
@@ -4255,6 +4375,112 @@ pub extern "C" fn xm2v_blit_encoder_wait_fence(
 
 #[no_mangle]
 pub extern "C" fn xm2v_blit_encoder_end(enc: *mut BlitCommandEncoder) -> bool {
+    guard(false, || {
+        take_box(enc)?.end_encoding();
+        Ok(true)
+    })
+}
+
+/* ---- Resource State Encoder ---- */
+
+/// `MTLRegion`, in tiles
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Xm2vRegion {
+    pub origin: [u64; 3],
+    pub size: [u64; 3],
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_new(
+    cb: *mut Xm2vCommandBuffer,
+) -> *mut ResourceStateCommandEncoder {
+    guard(std::ptr::null_mut(), || {
+        let enc = get(cb)?
+            .cb
+            .resource_state_command_encoder()
+            .map_err(|e| format!("resource_state_command_encoder: {e:?}"))?;
+        Ok(boxed(enc))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_update_mappings(
+    enc: *mut ResourceStateCommandEncoder,
+    tex: *mut Xm2vTexture,
+    mode: u64,
+    regions: *const Xm2vRegion,
+    levels: *const u64,
+    slices: *const u64,
+    count: u64,
+) -> bool {
+    guard(false, || {
+        let mode = match mode {
+            0 => SparseTextureMappingMode::Map,
+            1 => SparseTextureMappingMode::Unmap,
+            _ => return Err(format!("no MTLSparseTextureMappingMode is {mode}")),
+        };
+        if count == 0 {
+            return Ok(true);
+        }
+        if regions.is_null() || levels.is_null() || slices.is_null() {
+            return Err("update_texture_mappings: null array".to_string());
+        }
+        let n = usize::try_from(count).map_err(|_| "update_texture_mappings: count")?;
+        let (regions, levels, slices) = unsafe {
+            (
+                std::slice::from_raw_parts(regions, n),
+                std::slice::from_raw_parts(levels, n),
+                std::slice::from_raw_parts(slices, n),
+            )
+        };
+        let mappings: Vec<_> = regions
+            .iter()
+            .zip(levels.iter().zip(slices))
+            .map(|(region, (&level, &slice))| SparseTextureMapping {
+                region: Region {
+                    origin: region.origin.map(saturated),
+                    size: region.size.map(saturated),
+                },
+                level: saturated(level),
+                slice: saturated(slice),
+            })
+            .collect();
+        get_mut(enc)?
+            .update_texture_mappings(&get(tex)?.texture, mode, &mappings)
+            .map_err(|e| format!("update_texture_mappings: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_update_fence(
+    enc: *mut ResourceStateCommandEncoder,
+    fence: *mut Fence,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .update_fence(get(fence)?)
+            .map_err(|e| format!("resource state update_fence: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_wait_fence(
+    enc: *mut ResourceStateCommandEncoder,
+    fence: *mut Fence,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .wait_for_fence(get(fence)?)
+            .map_err(|e| format!("resource state wait_for_fence: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_resource_state_encoder_end(enc: *mut ResourceStateCommandEncoder) -> bool {
     guard(false, || {
         take_box(enc)?.end_encoding();
         Ok(true)

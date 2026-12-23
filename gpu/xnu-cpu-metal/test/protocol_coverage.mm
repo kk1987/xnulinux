@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
             {"XcmBuffer", "MTLBuffer"}, {"XcmTexture", "MTLTexture"}, {"XcmHeap", "MTLHeap"}, {"XcmQueue", "MTLCommandQueue"},
             {"XcmCommandBuffer", "MTLCommandBuffer"}, {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
             {"XcmComputeEncoder", "MTLComputeCommandEncoder"}, {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
+            {"XcmResourceStateEncoder", "MTLResourceStateCommandEncoder"},
             {"XcmArgumentEncoder", "MTLArgumentEncoder"}, {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
             {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmTilePipeline", "MTLRenderPipelineState"},
             {"XcmComputePipeline", "MTLComputePipelineState"},

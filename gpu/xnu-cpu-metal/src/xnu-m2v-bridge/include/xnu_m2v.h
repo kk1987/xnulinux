@@ -25,11 +25,13 @@ typedef struct Xm2vCommandBuffer Xm2vCommandBuffer;
 typedef struct Xm2vComputeEncoder Xm2vComputeEncoder;
 typedef struct Xm2vRenderEncoder Xm2vRenderEncoder;
 typedef struct Xm2vBlitEncoder Xm2vBlitEncoder;
+typedef struct Xm2vResourceStateEncoder Xm2vResourceStateEncoder;
 typedef struct Xm2vEvent Xm2vEvent;
 typedef struct Xm2vSharedEvent Xm2vSharedEvent;
 typedef struct Xm2vSharedEventHandle Xm2vSharedEventHandle;
 typedef struct Xm2vFence Xm2vFence;
 typedef struct Xm2vArgumentEncoder Xm2vArgumentEncoder;
+typedef struct Xm2vSparseHeap Xm2vSparseHeap;
 
 typedef void (*Xm2vDeallocatorFn)(void *ptr, uint64_t length, void *ctx);
 typedef void (*Xm2vSharedEventNotifyFn)(void *ctx, uint64_t value);
@@ -261,6 +263,21 @@ bool xm2v_texture_get_bytes(const Xm2vTexture *tex,
                             uint64_t w, uint64_t h, uint64_t d,
                             uint64_t mip_level, uint64_t slice);
 
+/* Sparse heaps and textures. sparse_page_size: MTLSparsePageSize (101..103). A tile is at least the 64 KiB block
+   Vulkan binds by, whatever the page, and every answer here says so. */
+/* false: a sparse heap makes no such texture (or a bad raw value) */
+bool xm2v_device_sparse_tile_size(const Xm2vDevice *dev, uint64_t texture_type, uint64_t pixel_format,
+                                  uint64_t sample_count, uint64_t sparse_page_size, uint64_t out[3]);
+uint64_t xm2v_sparse_tile_size_in_bytes(uint64_t sparse_page_size);
+Xm2vSparseHeap *xm2v_sparse_heap_new(Xm2vDevice *dev, uint64_t size, uint64_t sparse_page_size);
+void xm2v_sparse_heap_release(Xm2vSparseHeap *heap);
+uint64_t xm2v_sparse_heap_size(const Xm2vSparseHeap *heap);
+uint64_t xm2v_sparse_heap_used_size(const Xm2vSparseHeap *heap);
+Xm2vTexture *xm2v_sparse_heap_new_texture(Xm2vDevice *dev, Xm2vSparseHeap *heap, const Xm2vTextureDesc *desc);
+bool xm2v_texture_is_sparse(const Xm2vTexture *tex);
+uint64_t xm2v_texture_first_mipmap_in_tail(const Xm2vTexture *tex);
+uint64_t xm2v_texture_tail_size_in_bytes(const Xm2vTexture *tex);
+
 /* Libraries & Functions */
 typedef struct Xm2vConstant {
     uint64_t data_type;
@@ -482,6 +499,18 @@ bool xm2v_blit_encoder_synchronize_texture(Xm2vBlitEncoder *enc, Xm2vTexture *te
 bool xm2v_blit_encoder_update_fence(Xm2vBlitEncoder *enc, Xm2vFence *fence);
 bool xm2v_blit_encoder_wait_fence(Xm2vBlitEncoder *enc, Xm2vFence *fence);
 bool xm2v_blit_encoder_end(Xm2vBlitEncoder *enc);
+
+/* Resource State Encoder */
+/* MTLRegion, in tiles */
+typedef struct Xm2vRegion { uint64_t x, y, z, width, height, depth; } Xm2vRegion;
+Xm2vResourceStateEncoder *xm2v_resource_state_encoder_new(Xm2vCommandBuffer *cb);
+/* mode: MTLSparseTextureMappingMode. regions, levels and slices: count of each */
+bool xm2v_resource_state_encoder_update_mappings(Xm2vResourceStateEncoder *enc, Xm2vTexture *tex, uint64_t mode,
+                                                 const Xm2vRegion *regions, const uint64_t *levels,
+                                                 const uint64_t *slices, uint64_t count);
+bool xm2v_resource_state_encoder_update_fence(Xm2vResourceStateEncoder *enc, Xm2vFence *fence);
+bool xm2v_resource_state_encoder_wait_fence(Xm2vResourceStateEncoder *enc, Xm2vFence *fence);
+bool xm2v_resource_state_encoder_end(Xm2vResourceStateEncoder *enc);
 
 /* Events & Fences */
 Xm2vEvent *xm2v_event_new(Xm2vDevice *dev);

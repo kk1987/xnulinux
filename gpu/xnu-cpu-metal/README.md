@@ -53,8 +53,8 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - `supportsFamily:` answers by who asks. A program is told Apple7: llama.cpp asks for it before it puts matrix products on
   the GPU, and without it runs them on the CPU. The frameworks of the shared cache are told Apple2: with Apple7 SkyLight
   asks a shared event for its `eventPort`, which there is not, and WindowServer aborts, and QuartzCore's `uber_vertex` is
-  refused a pipeline. A program that takes Apple4 and later at its word gets no sparse textures, and tile render
-  pipelines with the limits below. A test of the whole device needs a program's own calls (`test/llama_compare.sh`,
+  refused a pipeline. A program that takes Apple4 and later at its word gets tile render pipelines and sparse textures
+  with the limits below. A test of the whole device needs a program's own calls (`test/llama_compare.sh`,
   `test/mlx_compare.py`).
 - A tile render pipeline is a compute pipeline that runs between two parts of the render pass, over copies of the
   attachments its function reaches (`dispatchThreadsPerTile:`; `test/test_tile.mm`). A pipeline is refused, by name in
@@ -63,6 +63,14 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   imageblock that is not the attachments', whose data would have to stay in tile memory between draws and dispatches.
   Fragment functions with `[[imageblock_data]]` or `[[threadgroup(n)]]` are refused likewise. A dispatch that cannot
   run (a side of 0 or past the tile, an odd side other than 1x1, a layered pass) says so on stderr, and the pass goes on.
+- A sparse texture's tile is Vulkan's block of 64 KiB, for the 16 KiB page too (256 KiB for the 256 KiB page), and
+  `sparseTileSize...`, `usedSize`, `tailSizeInBytes` and the regions of a mapping all count in it. A program that
+  assumes Apple's 16 KiB tile (64x64 for a four-byte format) instead of asking maps the wrong regions. The mappings of an
+  indirect buffer, `moveTextureMappingsFromTexture:` and access counters are not there: the command buffer ends with an
+  error that names the call. `scripts/test-sparse.sh` checks the rest.
+- There is no sparse texture of 4 or 8 samples: its tile size is 0x0x0 and a sparse heap makes none. NVIDIA's driver
+  gives its block half as wide and twice as high as the one it binds (64x64 for RGBA8 at 4 samples, where a bind covers
+  128x32), on the host and through Venus alike, so that the mapping of one tile would land on parts of two.
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
   `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).

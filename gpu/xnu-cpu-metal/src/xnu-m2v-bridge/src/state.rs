@@ -891,9 +891,9 @@ pub fn ycbcr_range_matrix(
 }
 
 /// The `MTLGPUFamily` values the device answers yes to. Apple7 is what programs ask for before they use simdgroup
-/// matrices and reductions (llama.cpp, MPS), which the translator lowers. Of the families from Apple4 on, sparse textures
-/// are not there, and tile render pipelines only in part: a multisampled one, and imageblock data or threadgroup memory
-/// shared with fragment functions, are refused. Metal3 stays no: it promises mesh shaders.
+/// matrices and reductions (llama.cpp, MPS), which the translator lowers. Of the families from Apple4 on, tile render
+/// pipelines are there only in part: a multisampled one, and imageblock data or threadgroup memory shared with fragment
+/// functions, are refused. Metal3 stays no: it promises mesh shaders.
 pub fn supports_family(_dev: &DeviceInner, family: i64) -> bool {
     matches!(
         family,
