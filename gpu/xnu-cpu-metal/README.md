@@ -52,10 +52,12 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
 - `supportsFamily:` answers by who asks. A program is told Apple7: llama.cpp asks for it before it puts matrix products on
   the GPU, and without it runs them on the CPU. The frameworks of the shared cache are told Apple2: with Apple7 SkyLight
-  asks a shared event for its `eventPort`, which there is not, and WindowServer aborts, and QuartzCore's `uber_vertex` is
-  refused a pipeline. A program that takes Apple4 and later at its word gets tile render pipelines and sparse textures
+  asks a shared event for its `eventPort`, which there is not, and WindowServer aborts. A program that takes Apple4 and later at its word gets tile render pipelines and sparse textures
   with the limits below. A test of the whole device needs a program's own calls (`test/llama_compare.sh`,
   `test/mlx_compare.py`).
+- RenderBox's `uber_vertex` pipeline is refused. RenderBox draws with it until the pipelines for the shapes at hand are
+  compiled, and it reads the pixel it writes across overlapping fragments of one draw, which NVIDIA's Vulkan driver does
+  not order. Icons and the lock screen's clock came out filled and in blocks, and the icon cache kept them.
 - A tile render pipeline is a compute pipeline that runs between two parts of the render pass, over copies of the
   attachments its function reaches (`dispatchThreadsPerTile:`; `test/test_tile.mm`). A pipeline is refused, by name in
   its `NSError` and in the system log, for more than one sample, for a fragment function as `tileFunction`, for an

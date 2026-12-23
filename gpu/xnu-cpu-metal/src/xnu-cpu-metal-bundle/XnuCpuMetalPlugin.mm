@@ -5770,6 +5770,16 @@ static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelin
 static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts,
                           MTLRenderPipelineReflection **refl, NSError **error) {
     if (refl) *refl = nil;
+    // RenderBox draws with one pipeline for everything while the ones for the shapes at hand compile. Its fragment function
+    // reads the pixel it writes, for the fragments of one draw that overlap too, in their order. NVIDIA's Vulkan driver has
+    // no such order (VK_EXT_rasterization_order_attachment_access), so glyphs came out filled and in blocks, and an icon
+    // drawn that way stays in the icon cache. Without this pipeline RenderBox waits for the others.
+    if ([desc.vertexFunction.name isEqualToString:@"uber_vertex"]) {
+        // Not xcmError, which logs: every process that draws with RenderBox asks for it
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
+                                            userInfo:@{NSLocalizedDescriptionKey: @"overlapping fragments of a draw are not ordered"}];
+        return nil;
+    }
     id<MTLFunction> statedVertex = desc.vertexFunction, statedFragment = desc.fragmentFunction;
     id<MTLFunction> madeVertex = xcmDeviceFunction(self, statedVertex), madeFragment = xcmDeviceFunction(self, statedFragment);
     if (statedFragment && !madeFragment) {
