@@ -1,0 +1,31 @@
+From: xnulinux
+Subject: [PATCH] linux64: macOS 27.3's nstat_tcp_descriptor
+
+macOS 27.3's kernel (26C62) has 16 more bytes in nstat_tcp_descriptor
+than xnu-12377: nstat_tcp_copy_descriptor asks for 360 bytes, not 344,
+and writes the uid at 344, not 328. Its user space read everything
+from persona_id on 16 bytes off. The UDP descriptor has not changed
+(280 bytes in both).
+
+Found by UniXNU-caihong (opd2404-ntstat-tcp-v26.patch), on 26C5035r;
+checked in 26C62's kernelcache.
+
+--- a/bsd/net/ntstat.h
++++ b/bsd/net/ntstat.h
+@@ -501,6 +501,7 @@
+ 	uuid_t          euuid;
+ 	uuid_t          vuuid;
+ 	uuid_t          fuuid;
++	uuid_t          linux64_reserved_uuid;  /* macOS 27.3 has 16 more bytes here (xnulinux 0048) */
+ 	uid_t           persona_id;
+ 	uid_t           uid;
+ 	union {
+@@ -512,6 +513,8 @@
+ 	uint8_t         fallback_mode;
+ 	uint8_t         reserved[3];
+ } nstat_tcp_descriptor;
++_Static_assert(offsetof(nstat_tcp_descriptor, persona_id) == 340 && sizeof(nstat_tcp_descriptor) == 360,
++    "macOS 27.3's nstat_tcp_descriptor");
+ 
+ typedef struct nstat_tcp_add_param      nstat_udp_add_param;
+ 

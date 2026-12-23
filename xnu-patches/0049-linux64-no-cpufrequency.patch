@@ -1,0 +1,28 @@
+From: xnulinux
+Subject: [PATCH] linux64: no hw.cpufrequency and hw.busfrequency
+
+A development kernel answers them on arm64, with the zeros of a device
+tree that has no such clocks; a Mac's release kernel says ENOENT. Some
+installers take a frequency of 0 for a CPU too slow (UniXNU's OPPO
+port, 39ee07b).
+
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -833,7 +833,7 @@
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, __unused struct sysctl_req *req)
+ {
+ 
+-#if DEBUG || DEVELOPMENT || !defined(__arm64__)
++#if !defined(__arm64__) /* linux64: also on a development kernel, as a Mac's has none (0049) */
+ 	switch (arg2) {
+ 	case HW_LOCAL_FREQUENCY:
+ 		return SYSCTL_RETURN(req, gPEClockFrequencyInfo.bus_frequency_hz);
+@@ -856,7 +856,7 @@
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, __unused struct sysctl_req *req)
+ {
+ 
+-#if DEBUG || DEVELOPMENT || !defined(__arm64__)
++#if !defined(__arm64__) /* linux64: also on a development kernel, as a Mac's has none (0049) */
+ 	switch (arg2) {
+ 	case HW_LOCAL_FREQUENCY:
+ 		return SYSCTL_RETURN(req, gPEClockFrequencyInfo.cpu_frequency_hz);
