@@ -1,0 +1,255 @@
+From d5a62e574ba8be57775c8bbe5884c38c09ac2037 Mon Sep 17 00:00:00 2001
+Date: Tue, 22 Dec 2026 21:35:13 -0800
+Subject: [PATCH 14/14] access: a half2 load at 2 mod 4 reads its address
+
+The AIR of a load of two 16-bit lanes says align 4, and it was read as
+the word at offset / 4, so one at 2 mod 4 gave the lanes 2 bytes below.
+llama.cpp reads the rows of a half mask as half2, and an odd row of an
+odd length starts there: its operator test of that shape passes on an
+Apple M4 in the project's CI and failed here.
+
+Such a load from device or constant memory is now two 16-bit units where
+the offset is not proven a multiple of 4 (joined words without 16-bit
+storage). SEMANTICS_VERSION goes up, so cached shaders are made again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7Sx9HK5QogyiGgJbnu
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../metal2vulkan/src/lower/access/dynamic.rs  |  6 +-
+ crates/metal2vulkan/src/lower/access/mod.rs   |  5 +-
+ crates/metal2vulkan/src/memory/leaf.rs        | 48 ++++++++++++++-
+ .../metal2vulkan/src/tests/engine_access.rs   | 60 +++++++++++++++++++
+ 5 files changed, 114 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6c8a6d8e5..dc1de353a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2477;
++pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2478;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/dynamic.rs b/crates/metal2vulkan/src/lower/access/dynamic.rs
+index b8a269936..92e80ae9c 100644
+--- a/crates/metal2vulkan/src/lower/access/dynamic.rs
++++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
+@@ -679,14 +679,16 @@ pub fn select(
+             atomic: None,
+             ..
+         } if wide(cx, *ptr).is_some() && !is_ptr_ty(cx, inst.ty) => {
++            let proven = cx.memory.proven_align(cx.entry, *ptr);
+             let leaf = leaf::leaf_of(
+                 cx.entry,
+                 cx.profile,
+                 &cx.memory.layouts,
+                 inst.ty,
+                 align_of(*align),
+-                cx.memory.proven_align(cx.entry, *ptr),
+-            )?;
++                proven,
++            )?
++            .placed_load(proven);
+             DynStrategy::Load(WideAccess {
+                 ptr: plan_deref(cx, *ptr)?,
+                 value: None,
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 440757ce9..302677724 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -1840,7 +1840,10 @@ fn select_access(
+     let (targets, null, blob) = blob_roots(cx, ptr, value.is_some(), m)?;
+     let align = align.map_or(1, |a| a.bytes());
+     let proven = cx.memory.proven_align(cx.entry, ptr);
+-    let leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
++    let mut leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
++    if value.is_none() {
++        leaf = leaf.placed_load(proven);
++    }
+     access_with_leaf(cx, (ptr, value), leaf, targets, (null, blob, speculative))
+ }
+ 
+diff --git a/crates/metal2vulkan/src/memory/leaf.rs b/crates/metal2vulkan/src/memory/leaf.rs
+index b0c38389c..2304ed4f7 100644
+--- a/crates/metal2vulkan/src/memory/leaf.rs
++++ b/crates/metal2vulkan/src/memory/leaf.rs
+@@ -30,6 +30,9 @@
+ //!   `off/4 .. off/4 + ceil(n/4)`.
+ //! - [`Path::OneWord`] (`n <= 2` and `a >= n`): the leaf lies inside one word at a dynamic byte
+ //!   shift.
++//! - [`Path::Halves`] (a load of two 16-bit lanes from device or constant memory, `a >= 4`, and the
++//!   offset not proven a multiple of 4, [`Leaf::placed_load`]): the two 2-byte units at `off/2` and
++//!   the next where the memory has them ([`Units::u16`]), else [`Path::Bytes`].
+ //! - [`Path::Bytes`] (anything less aligned): the `ceil(n/4)` words at the offset's word and bit
+ //!   shift, and the word after them only when the leaf reaches into it (decided at translation
+ //!   time for a constant offset, else by a branch on the shift), each value word joined from two
+@@ -114,6 +117,13 @@
+ //! | `half4` store (`align 8`): device (M3 Max) | 2 mod 4 | the multiple of 4 below |
+ //! | `uchar4` store (`align 4`): device (M3 Max) | odd | the multiple of 4 below |
+ //! | `float4 *` buffer bound at offset 4 (M3 Max) | 4 mod 16 | at the address |
++//! | `half2` load (`align 4`): device (M4) | 2 mod 4 | at the address |
++//!
++//! The last row is no run of the probe. llama.cpp's `kernel_flash_attn_ext` reads the rows of a
++//! `half` mask as `half2`, and an odd row of an odd length starts at 2 mod 4; its operator test of
++//! that shape (`FLASH_ATTN_EXT`, 113 columns, 32 rows) agrees with the CPU on an M4 in the
++//! project's CI (build b13641), and does not where the load is the word below. A store of two
++//! 16-bit lanes and any access of three or four are not measured there and keep the word path.
+ //!
+ //! Metal's API validation fails that last bind ("must be a multiple of 16"): a buffer's bind
+ //! offset is a multiple of its argument's `air.arg_type_align_size`. An alignment of at least 4
+@@ -244,6 +254,9 @@ pub enum Path {
+     Aligned,
+     /// A 1- or 2-byte leaf inside one word.
+     OneWord,
++    /// A load of two 16-bit lanes at an offset not proven a multiple of 4: two 2-byte units where
++    /// the memory has them ([`Units::u16`]), else [`Path::Bytes`]'s words.
++    Halves,
+     /// Joined from the words the leaf's bytes touch at a dynamic shift.
+     Bytes,
+ }
+@@ -275,6 +288,21 @@ impl Leaf {
+             && matches!(self.path, Path::Vec4 | Path::Vec2 | Path::Aligned)
+     }
+ 
++    /// This leaf as a load from device or constant memory at an offset proven a multiple of
++    /// `proven` bytes: two 16-bit lanes stated `align 4` are read at their address, which is only
++    /// a multiple of 2 where the program put them so (the module doc's placement).
++    pub fn placed_load(self, proven: u64) -> Leaf {
++        let halves = self.path == Path::Aligned && self.form.lanes == 2 && self.bytes == 4;
++        Leaf {
++            path: if halves && proven < 4 {
++                Path::Halves
++            } else {
++                self.path
++            },
++            ..self
++        }
++    }
++
+     /// Whether the value is a chunked vector.
+     pub fn chunked(&self) -> bool {
+         self.form.lanes > 4
+@@ -312,7 +340,7 @@ impl Leaf {
+         let per = match self.path {
+             Path::Vec4 | Path::Vec2 | Path::Aligned => 48 * self.words(),
+             Path::OneWord => 96,
+-            Path::Bytes => 96 * self.bytes,
++            Path::Halves | Path::Bytes => 96 * self.bytes,
+         };
+         // Conversion between the words and the register form: a few instructions per lane, plus
+         // the exact format-bit sequence of a narrow float held widened.
+@@ -503,6 +531,10 @@ pub fn leaf_units(leaf: &Leaf, store: bool) -> Units {
+             u8: leaf.bytes == 1,
+             ..Units::NONE
+         },
++        Path::Halves => Units {
++            u16: true,
++            ..Units::NONE
++        },
+         Path::Aligned if store => {
+             let tail = leaf.bytes % 4;
+             Units {
+@@ -1419,7 +1451,17 @@ pub fn load(
+             let x = mem.read(fb, w)?;
+             vec![u32_op(fb, BinOp::ShiftRightLogical, x, s)?]
+         }
+-        Path::Bytes => {
++        // The leaf's two lanes, each one 2-byte unit.
++        Path::Halves if mem.units().has(2) => {
++            let index = unit_index(fb, off, 2)?;
++            let low = mem.read_unit(fb, 2, index)?;
++            let next = add(fb, index, 1)?;
++            let high = mem.read_unit(fb, 2, next)?;
++            let sixteen = k32(fb, 16)?;
++            let high = u32_op(fb, BinOp::ShiftLeftLogical, high, sixteen)?;
++            vec![u32_op(fb, BinOp::BitwiseOr, low, high)?]
++        }
++        Path::Halves | Path::Bytes => {
+             // The leaf's words at `off`'s word and bit shift, and the word after them when the
+             // leaf reaches into it; each value word joins two memory words.
+             let (w0, sh) = locate(fb, off)?;
+@@ -1528,7 +1570,7 @@ pub fn store(
+             mem.write_bits(fb, w, mask, bits)?;
+             merged = true;
+         }
+-        Path::Bytes => {
++        Path::Halves | Path::Bytes => {
+             // Memory word `j` takes value word `j`'s low bytes and word `j - 1`'s high bytes at
+             // `off`'s bit shift; the word after the leaf's words only when the leaf reaches into
+             // it.
+diff --git a/crates/metal2vulkan/src/tests/engine_access.rs b/crates/metal2vulkan/src/tests/engine_access.rs
+index 1dcf663ee..79e12fee6 100644
+--- a/crates/metal2vulkan/src/tests/engine_access.rs
++++ b/crates/metal2vulkan/src/tests/engine_access.rs
+@@ -1788,3 +1788,63 @@ fn a_float4_aligned_only_to_its_lanes_is_placed_at_its_address() {
+         }
+     }
+ }
++
++/// Thread `p` copies the `half2` at the `half`s `p` and `p + 1` of buffer 0 to its own `half2` of
++/// buffer 1, as `*(device const half2 *)(in + p)`: half the threads' addresses are 2 mod 4, while
++/// the load's AIR says `align 4`.
++const HALF2_PAIRS: &str = r#"define void @half2_pairs(ptr addrspace(1) noundef "air-buffer-no-alias" %0, ptr addrspace(1) noundef "air-buffer-no-alias" %1, i32 noundef %2) {
++entry:
++  %p = zext i32 %2 to i64
++  %from = getelementptr inbounds half, ptr addrspace(1) %0, i64 %p
++  %v = load <2 x half>, ptr addrspace(1) %from, align 4
++  %to = getelementptr inbounds <2 x half>, ptr addrspace(1) %1, i64 %p
++  store <2 x half> %v, ptr addrspace(1) %to, align 4
++  ret void
++}
++
++!air.kernel = !{!9}
++!air.version = !{!17}
++!air.language_version = !{!18}
++!9 = !{ptr @half2_pairs, !10, !11}
++!10 = !{}
++!11 = !{!12, !13, !14}
++!12 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"in"}
++!13 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"half2", !"air.arg_name", !"out"}
++!14 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
++!17 = !{i32 2, i32 8, i32 0}
++!18 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++
++/// A `half2` load whose address is a multiple of 2 and not of 4 reads the two `half`s at that
++/// address, not those of the word below, on profiles with 16-bit storage and without
++/// (`memory::leaf`'s placement table).
++#[test]
++fn a_half2_load_aligned_only_to_its_lanes_is_placed_at_its_address() {
++    let Some(bc) = assemble_text("half2_pairs", &format!("{HEADER}{HALF2_PAIRS}")) else {
++        return;
++    };
++    let halves: Vec<u16> = (0..9).map(|i| 0x3C00 + i).collect();
++    let data: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
++    let want: Vec<u8> = (0..8)
++        .flat_map(|p| [halves[p], halves[p + 1]])
++        .flat_map(u16::to_le_bytes)
++        .collect();
++    for (what, p) in profiles() {
++        check_l3(&bc, "half2_pairs", &p, &what);
++        let (plan, m) =
++            typed_module(&bc, "half2_pairs", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        for r in [0u32, 2, 4] {
++            let at = [(0, r), (1, 0)];
++            let res = Resources {
++                buffers: vec![bound(0, r, &data, 0xEE), bound(1, 0, &[0xEE; 32], 0xEE)],
++                push: push_bytes(&plan, &at),
++                spec: eight_threads(),
++            };
++            let res = super::identity_harness::bind_plan_at(&plan, res, &BTreeMap::new(), &at);
++            let res = super::identity_harness::with_zero(&plan, res);
++            let out =
++                run(&m, &Config::default(), res).unwrap_or_else(|e| panic!("{what} r={r}: {e:?}"));
++            assert_eq!(out.buffers[1][..32], want[..], "{what} r={r}");
++        }
++    }
++}
+-- 
+2.56.1
+

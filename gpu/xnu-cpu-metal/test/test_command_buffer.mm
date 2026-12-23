@@ -249,6 +249,7 @@ int main() {
             });
             CHECK(bad == 0, "%d of 48000", bad.load());
         }
+        CHECK([dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyMetal3], "a program is told Apple7");
         printf("%d failures\n", failures);
     }
     return failures ? 1 : 0;

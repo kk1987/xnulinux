@@ -50,6 +50,11 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
 - NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
   kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+- `supportsFamily:` answers by who asks. A program is told Apple7: llama.cpp asks for it before it puts matrix products on
+  the GPU, and without it runs them on the CPU. The frameworks of the shared cache are told Apple2: with Apple7 SkyLight
+  asks a shared event for its `eventPort`, which there is not, and WindowServer aborts, and QuartzCore's `uber_vertex` is
+  refused a pipeline. A program that takes Apple4 and later at its word gets no tile render pipeline, and no sparse
+  textures. A test of the whole device needs a program's own calls (`test/llama_compare.sh`, `test/mlx_compare.py`).
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
   `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).

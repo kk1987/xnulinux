@@ -14,6 +14,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <ptrauth.h>
 #include <fcntl.h>
 #include <os/log.h>
 #include <mach-o/dyld.h>
@@ -4219,12 +4220,24 @@ static bool xcmBridgeSupportsFamily(int64_t family) {
     os_unfair_lock_unlock(&lock);
     return yes;
 }
+// Whether code of the system's shared cache called: the frameworks, not the program or a library it brought.
+extern "C" const void *_dyld_get_shared_cache_range(size_t *length);
+static bool xcmIsSystemCode(const void *address) {
+    static size_t length;
+    static const uintptr_t start = (uintptr_t)_dyld_get_shared_cache_range(&length);
+    uintptr_t a = (uintptr_t)ptrauth_strip(address, ptrauth_key_return_address);
+    return start && a >= start && a - start < length;
+}
 static BOOL xcmDev_supportsFamily(id, SEL, MTLGPUFamily family) {
+    // Apple3..Apple7 are for programs, which ask for Apple7 before they use simdgroup matrices. The window system takes
+    // paths there that need more of the device than it has: SkyLight signals IOSurface shared events through it, and
+    // aborts, and QuartzCore's vertex function for these families gets no pipeline. Its frameworks are told Apple2.
+    if (family > MTLGPUFamilyApple2 && family <= MTLGPUFamilyApple7 && xcmIsSystemCode(__builtin_return_address(0))) return NO;
     if (xcmBridgeSupportsFamily((int64_t)family)) return YES;
-    // Report Apple1/Apple2, Mac1/Mac2, Common1..3 so QuartzCore enables framebuffer fetch (programmable blending)
+    // Report Apple1..Apple7, Mac1/Mac2, Common1..3 so QuartzCore enables framebuffer fetch (programmable blending)
     // and standard macOS/Apple GPU paths that lavapipe + metal2vulkan support.
     switch ((int64_t)family) {
-        case 1001: case 1002:             // MTLGPUFamilyApple1..Apple2
+        case 1001 ... 1007:               // MTLGPUFamilyApple1..Apple7 (the bridge's supports_family says what is missing)
         case 2001: case 2002:             // MTLGPUFamilyMac1..Mac2
         case 3001: case 3002: case 3003:  // MTLGPUFamilyCommon1..Common3
             return YES;

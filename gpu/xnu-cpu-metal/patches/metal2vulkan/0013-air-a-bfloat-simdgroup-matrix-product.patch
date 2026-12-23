@@ -1,0 +1,109 @@
+From b906aa725f3c5bc66013f06dcbdffe9fab5a4823 Mon Sep 17 00:00:00 2001
+Date: Tue, 22 Dec 2026 21:35:13 -0800
+Subject: [PATCH 13/14] air: a bfloat simdgroup matrix product
+
+The table listed only half and float results of
+air.simdgroup_matrix_8x8_multiply_accumulate. llama.cpp's attention over
+a bfloat cache asks for bfloat = float * bfloat + bfloat. The lowering
+already sums in f32 and rounds once to the result's format.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7Sx9HK5QogyiGgJbnu
+---
+ .../src/intrinsics/families_tests.rs          |  4 ++
+ .../metal2vulkan-air/src/intrinsics/matrix.rs |  4 +-
+ .../src/tests/engine_simd_matrix.rs           | 44 +++++++++++++++++++
+ 3 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+index 35e1e49b8..bd2e2845e 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+@@ -845,6 +845,10 @@ const OBSERVED: &[(&str, &str)] = &[
+         "air.simdgroup_matrix_8x8_multiply_accumulate.v64f16.v64f32.v64f16.v64f32",
+         "v64f16 (v64f32, v64f16, v64f32)",
+     ),
++    (
++        "air.simdgroup_matrix_8x8_multiply_accumulate.v64bf16.v64f32.v64bf16.v64bf16",
++        "v64bf16 (v64f32, v64bf16, v64bf16)",
++    ),
+     (
+         "air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f8e5m2.v64f8e5m2.v64f32",
+         "v64f32 (v64i8, v64i8, v64f32)",
+diff --git a/crates/metal2vulkan-air/src/intrinsics/matrix.rs b/crates/metal2vulkan-air/src/intrinsics/matrix.rs
+index 62a9f4b9d..0f7fd2abd 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/matrix.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/matrix.rs
+@@ -111,7 +111,7 @@ pub enum SimdMatrix {
+     },
+     /// `<64 x R> (<64 x A>, <64 x B>, <64 x C>)`: `R = A * B + C`.
+     MultiplyAccumulate8x8 {
+-        /// The format of `R`: `F16` or `F32`.
++        /// The format of `R`: `F16`, `F32`, or `BF16`.
+         result: MatElem,
+         /// The format of `A`.
+         lhs: MatElem,
+@@ -192,7 +192,7 @@ impl SimdMatrix {
+                 }
+                 ["multiply_accumulate", r, a, b, c] => {
+                     let result = MatElem::parse_vector(r, 64)?;
+-                    matches!(result, MatElem::F16 | MatElem::F32).then_some(())?;
++                    matches!(result, MatElem::F16 | MatElem::F32 | MatElem::BF16).then_some(())?;
+                     Some(SimdMatrix::MultiplyAccumulate8x8 {
+                         result,
+                         lhs: MatElem::parse_vector(a, 64)?,
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_matrix.rs b/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
+index 1df2c35ec..22b448f0e 100644
+--- a/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
+@@ -1511,3 +1511,47 @@ fn air27_block_operations_compile_to_their_air28_words() {
+         "compiled on {compiled:?}"
+     );
+ }
++
++/// A `bfloat` product of a `float` and a `bfloat` matrix with a `bfloat` accumulator, as
++/// llama.cpp's attention kernel over a `bfloat` cache multiplies: the logical product rounded to
++/// `bfloat`, exact here (every sum is an integer below 2^8).
++#[test]
++fn a_bfloat_result_of_mixed_factors_is_exact() {
++    let mac = "air.simdgroup_matrix_8x8_multiply_accumulate.v64bf16.v64f32.v64bf16.v64bf16";
++    let (load, store) = (
++        "air.simdgroup_matrix_8x8_load.v64bf16.p1bf16",
++        "air.simdgroup_matrix_8x8_store.v64bf16.p1bf16",
++    );
++    let at = "<2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer";
++    let body = format!(
++        "  %a = tail call <64 x float> @{LOAD1}(ptr addrspace(1) %b0, {at})\n  \
++         %b = tail call <64 x bfloat> @{load}(ptr addrspace(1) %b1, {at})\n  \
++         %c = tail call <64 x bfloat> @{load}(ptr addrspace(1) %b2, {at})\n  \
++         %r = tail call <64 x bfloat> @{mac}(<64 x float> %a, <64 x bfloat> %b, <64 x bfloat> %c)\n  \
++         tail call void @{store}(<64 x bfloat> %r, ptr addrspace(1) %b3, {at})\n"
++    );
++    let v = "<2 x i64>, <2 x i64>, <2 x i64>";
++    let decls = format!(
++        "declare <64 x float> @{LOAD1}(ptr addrspace(1), {v})\n\
++         declare <64 x bfloat> @{load}(ptr addrspace(1), {v})\n\
++         declare void @{store}(<64 x bfloat>, ptr addrspace(1), {v})\n\
++         declare <64 x bfloat> @{mac}(<64 x float>, <64 x bfloat>, <64 x bfloat>)\n"
++    );
++    let name = "mac_bfloat_mixed";
++    let Some(bc) = assemble_text(name, &kernel(name, 4, &body, &decls)) else {
++        return;
++    };
++    let (a, b, c) = (ints(64, 21), ints(64, 22), ints(64, 23));
++    let want = bf16s(&flat(&mad(&block(&a), &block(&b), &block(&c))));
++    let input = [f32s(&a), bf16s(&b), bf16s(&c), vec![0xFF; 128]];
++    for (p, tier, lanes, locals) in tiers() {
++        let (plan, m) = typed_module(&bc, name, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
++        check_plan(&plan, tier, name);
++        let art = compile(&bc, name, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
++        link_and_validate(&art, &p).unwrap_or_else(|e| panic!("{name}: L3: {e}"));
++        for &n in locals.iter().filter(|n| **n == 32) {
++            let out = run_all(&plan, &m, n, lanes, &input);
++            assert_eq!(out[3], want, "{name}: {tier:?}");
++        }
++    }
++}
+-- 
+2.56.1
+

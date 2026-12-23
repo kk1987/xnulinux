@@ -1,0 +1,77 @@
+From 168a006f9628f518000c176a055c2101182e7a46 Mon Sep 17 00:00:00 2001
+Date: Tue, 22 Dec 2026 21:35:13 -0800
+Subject: [PATCH 12/14] tests: two ported test files on the current test
+ helpers
+
+They were written for an older tree and did not compile here, so none of
+the crate's unit tests ran.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7Sx9HK5QogyiGgJbnu
+---
+ .../metal2vulkan/src/tests/engine_bit_manipulation.rs  | 10 ++++++++--
+ .../src/tests/engine_struct_array_reference.rs         |  6 +++---
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs b/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
+index dd2a6a25f..503335606 100644
+--- a/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
++++ b/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
+@@ -655,7 +655,13 @@ fn narrow_family(op: Op) {
+             .max(if op.funnel() { amounts(n).len() } else { 0 })
+     };
+     for &n in widths {
+-        s.push_str(&narrow_kernel(&format!("k_i{n}"), op, n, storage(n), count(n)));
++        s.push_str(&narrow_kernel(
++            &format!("k_i{n}"),
++            op,
++            n,
++            storage(n),
++            count(n),
++        ));
+     }
+     for &n in widths {
+         s.push_str(&declaration(op, n, 1));
+@@ -677,7 +683,7 @@ fn narrow_family(op: Op) {
+         }
+         Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the {op:?} module: {why}"),
+     };
+-    for (stem, p) in profiles() {
++    for (stem, p) in committed_profiles().expect("profiles") {
+         for &n in widths {
+             let (count, bytes) = (count(n), (storage(n) / 8) as usize);
+             let name = format!("k_i{n}");
+diff --git a/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs b/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs
+index 06989d2a0..2d670de6b 100644
+--- a/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs
++++ b/crates/metal2vulkan/src/tests/engine_struct_array_reference.rs
+@@ -8,7 +8,6 @@
+ //! `sphere` into its `corners[2]`. It translates on the tested profiles and runs on the CPU
+ //! interpreter. `llvm-as` assembles it; without it the test skips visibly.
+ 
+-use crate::device::DevicePolicy;
+ use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+ use crate::pipeline::testing::{compile_kept, llvm_assemble, profile, AssembleError, Scratch};
+ use crate::spirv::interp::{run, Buffer, Config, Resources};
+@@ -74,8 +73,8 @@ fn each_thread_reaches_its_own_element() {
+     for e in 0..3 {
+         want[e * 20 + 8..e * 20 + 12].fill(2.0 * (e + 1) as f32);
+     }
+-    for stem in ["moltenvk-m3", "lavapipe", "vk12-floor"] {
+-        let profile = profile(stem, DevicePolicy::default()).expect("profile");
++    for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
++        let profile = profile(stem).expect("profile");
+         let (_, _, module) =
+             compile_kept(&bitcode, "k", &profile).unwrap_or_else(|e| panic!("{stem}: {e}"));
+         let res = Resources {
+@@ -91,6 +90,7 @@ fn each_thread_reaches_its_own_element() {
+             push: vec![0; 128],
+             spec: Default::default(),
+         };
++        let res = super::identity_harness::bind(&module, res, &Default::default());
+         let cfg = Config {
+             workgroups: [3, 1, 1],
+             ..Config::default()
+-- 
+2.56.1
+
