@@ -610,6 +610,13 @@ pub extern "C" fn xm2v_device_supports_texture_sample_count(
 
 /* ---- Buffers ---- */
 
+/// The block to take for `length` bytes that begin on a page: a page more than they need, for a block that begins inside
+/// one. XnuDrm makes no resource of more than 1 GiB, and one of that size begins on a page by itself.
+fn aligned_take(length: u64, page: u64) -> u64 {
+    let whole = length.next_multiple_of(page);
+    if whole + page > 1 << 30 { whole } else { whole + page }
+}
+
 fn make_buffer(
     dev: &Arc<DeviceInner>,
     length: u64,
@@ -625,12 +632,7 @@ fn make_buffer(
 
     match storage {
         StorageMode::Shared => {
-            let take_len = if page_align {
-                let aligned_len = (length.saturating_add(page - 1)) & !(page - 1);
-                aligned_len.saturating_add(page)
-            } else {
-                length
-            };
+            let take_len = if page_align { aligned_take(length, page) } else { length };
             let blk = dev
                 .device
                 .take_block(MemoryClass::Shared, take_len)
@@ -672,12 +674,7 @@ fn make_buffer(
             })
         }
         StorageMode::Managed => {
-            let take_len = if page_align {
-                let aligned_len = (length.saturating_add(page - 1)) & !(page - 1);
-                aligned_len.saturating_add(page)
-            } else {
-                length
-            };
+            let take_len = if page_align { aligned_take(length, page) } else { length };
             let sblk = dev
                 .device
                 .take_block(MemoryClass::Shared, take_len)
@@ -1068,6 +1065,27 @@ pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_ycbcr(
                 ))
             }
         }
+    })
+}
+
+/// What a texture of `desc` takes in a heap: its mipmaps, slices and samples counted, as the device lays them out.
+#[no_mangle]
+pub extern "C" fn xm2v_heap_texture_size_and_align(
+    dev: *mut Xm2vDevice,
+    desc: *const Xm2vTextureDesc,
+    size: *mut u64,
+    align: *mut u64,
+) -> bool {
+    guard(false, || {
+        let td = build_texture_descriptor(get(desc)?)?;
+        let fit = (get(dev)?.inner.device)
+            .heap_texture_size_and_align(&td)
+            .map_err(|e| format!("heap_texture_size_and_align({:?}): {e:?}", td.pixel_format))?;
+        unsafe {
+            *size.as_mut().ok_or("null size")? = fit.size;
+            *align.as_mut().ok_or("null align")? = fit.align;
+        }
+        Ok(true)
     })
 }
 
@@ -2387,6 +2405,23 @@ pub extern "C" fn xm2v_command_buffer_status(cb: *const Xm2vCommandBuffer) -> u3
     })
 }
 
+/// The command buffer's times (`kernelStartTime`, `kernelEndTime`, `GPUStartTime`, `GPUEndTime`) in
+/// nanoseconds of the runtime's host clock (`CLOCK_MONOTONIC_RAW` on macOS), 0 for one not known yet.
+#[no_mangle]
+pub extern "C" fn xm2v_command_buffer_times(cb: *const Xm2vCommandBuffer, out: *mut [u64; 4]) -> bool {
+    guard(false, || {
+        let cb = &get(cb)?.cb;
+        let out = unsafe { out.as_mut() }.ok_or("null out")?;
+        *out = [
+            cb.kernel_start_time(),
+            cb.kernel_end_time(),
+            cb.gpu_start_time(),
+            cb.gpu_end_time(),
+        ];
+        Ok(true)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_command_buffer_error(
     cb: *const Xm2vCommandBuffer,
@@ -2596,6 +2631,42 @@ pub extern "C" fn xm2v_compute_encoder_set_sampler(
         get_mut(enc)?
             .set_sampler_state(s, index)
             .map_err(|e| format!("set_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_set_sampler_lod(
+    enc: *mut ComputeCommandEncoder,
+    samp: *mut Xm2vSampler,
+    lod_min: f32,
+    lod_max: f32,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let s = if samp.is_null() {
+            None
+        } else {
+            Some(&get(samp)?.sampler)
+        };
+        get_mut(enc)?
+            .set_sampler_state_with_lod_clamps(s, lod_min, lod_max, index)
+            .map_err(|e| format!("set_sampler_lod: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_set_stage_in_region(
+    enc: *mut ComputeCommandEncoder,
+    origin: *const [u32; 3],
+    size: *const [u32; 3],
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?.set_stage_in_region(Region {
+            origin: *get(origin)?,
+            size: *get(size)?,
+        });
         Ok(true)
     })
 }

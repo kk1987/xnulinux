@@ -310,6 +310,7 @@ Xm2vRenderPipeline *xm2v_render_pipeline_new_reflected(Xm2vDevice *dev, const Xm
 void xm2v_string_free(char *s);
 void xm2v_render_pipeline_release(Xm2vRenderPipeline *pso);
 
+bool xm2v_heap_texture_size_and_align(Xm2vDevice *dev, const Xm2vTextureDesc *desc, uint64_t *size, uint64_t *align);
 Xm2vSampler *xm2v_sampler_new(Xm2vDevice *dev, const Xm2vSamplerDesc *desc);
 void xm2v_sampler_release(Xm2vSampler *s);
 uint64_t xm2v_sampler_gpu_resource_id(const Xm2vSampler *s);
@@ -327,6 +328,8 @@ bool xm2v_command_buffer_commit(Xm2vCommandBuffer *cb);
 bool xm2v_command_buffer_wait_until_completed(Xm2vCommandBuffer *cb, uint64_t timeout_ms);
 uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *cb);
 size_t xm2v_command_buffer_error(const Xm2vCommandBuffer *cb, char *out, size_t size);
+// kernel start, kernel end, GPU start, GPU end: nanoseconds of CLOCK_MONOTONIC_RAW, 0 where not known (yet)
+bool xm2v_command_buffer_times(const Xm2vCommandBuffer *cb, uint64_t out[4]);
 bool xm2v_command_buffer_encode_signal_event(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
 bool xm2v_command_buffer_encode_signal_event_scheduled(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
 bool xm2v_command_buffer_encode_wait_event(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
@@ -341,6 +344,8 @@ bool xm2v_compute_encoder_set_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, u
 bool xm2v_compute_encoder_set_bytes(Xm2vComputeEncoder *enc, const void *bytes, size_t len, uint32_t index);
 bool xm2v_compute_encoder_set_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint32_t index);
 bool xm2v_compute_encoder_set_sampler(Xm2vComputeEncoder *enc, Xm2vSampler *samp, uint32_t index);
+bool xm2v_compute_encoder_set_sampler_lod(Xm2vComputeEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);
+bool xm2v_compute_encoder_set_stage_in_region(Xm2vComputeEncoder *enc, const uint32_t origin[3], const uint32_t size[3]);
 bool xm2v_compute_encoder_set_threadgroup_memory_length(Xm2vComputeEncoder *enc, uint32_t length, uint32_t index);
 bool xm2v_compute_encoder_use_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, uint64_t usage);
 bool xm2v_compute_encoder_use_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint64_t usage);

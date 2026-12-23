@@ -23,6 +23,8 @@
 #include <atomic>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach/mach_time.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +35,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -920,6 +923,7 @@ static id xcmIOSurfaceWriterThrough(IOSurfaceRef surf, id texture) {
 }
 
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf);
+static void xcmFinishCommandBuffer(id cmdBuf);
 
 static void xcmFlushIOSurfaceWriter(IOSurfaceRef surf) {
     if (!surf) return;
@@ -941,12 +945,8 @@ static void xcmFlushIOSurfaceWriter(IOSurfaceRef surf) {
             if (w) [writers addObject:w];
         }
     }
-    for (id writer in writers) {
-        if ([writer respondsToSelector:@selector(waitUntilCompleted)] &&
-            [(id<MTLCommandBuffer>)writer status] >= MTLCommandBufferStatusCommitted) {
-            [(id<MTLCommandBuffer>)writer waitUntilCompleted];
-        }
-    }
+    // Not for their completion handlers: this is called while the app encodes, and it may hold a lock that they take
+    for (id writer in writers) xcmFinishCommandBuffer(writer);
     if (writers.count > 1) {
         std::lock_guard<std::mutex> lk(gIOSurfaceWriterLock);
         auto e = gIOSurfaceEarlierWriters.find(sid);
@@ -1423,6 +1423,8 @@ static void xcmFillTextureDesc(MTLTextureDescriptor *desc, Xm2vTextureDesc &td) 
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)name { return _name; }
 - (MTLFunctionType)functionType { return _functionType; }
+- (MTLPatchType)patchType { return MTLPatchTypeNone; }
+- (NSInteger)patchControlPointCount { return -1; }
 - (NSArray *)vertexAttributes { return @[]; }
 - (NSArray *)stageInputAttributes { return @[]; }
 - (NSDictionary *)functionConstantsDictionary { return @{}; }
@@ -2286,6 +2288,7 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 }
 - (void)dealloc { if (_handle) { xm2v_depth_stencil_release(_handle); _handle = nullptr; } }
 - (id<MTLDevice>)device { return _device; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{}; }   // argument buffers of depth-stencil states are not built
 @end
 
 @interface XcmEvent : XcmObject {
@@ -2321,11 +2324,21 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 - (NSString *)label { return _label; }
 @end
 
+static void xcmFinishFallbackCopies(XcmCommandBuffer *cb);
+static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb);
+
+// The GPU signals an event when its own work is done. What it wrote to memory that is copied (-[XcmBuffer
+// mirrorsHostMemory]) is then still on its way to the app, which may read it as soon as it sees the value: whoever asks
+// for the value first finishes the copies of the command buffers that ran before the signal.
 @interface XcmSharedEvent : XcmObject {
 @public
     Xm2vSharedEvent *_handle;
+    id _device;
+    NSMutableArray<NSArray *> *_copiesOwed;   // [value, command buffers]
 }
-- (instancetype)initWithHandle:(Xm2vSharedEvent *)h;
+- (instancetype)initWithHandle:(Xm2vSharedEvent *)h device:(id)dev;
+- (void)oweCopiesOf:(NSArray<XcmCommandBuffer *> *)buffers atValue:(uint64_t)value;
+- (void)finishCopiesUpTo:(uint64_t)value;
 @end
 
 static void xcmSharedEventNotified(void *context, uint64_t value) {
@@ -2333,22 +2346,51 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     id<MTLSharedEvent> event = job[0];
     dispatch_queue_t queue = job[1];
     MTLSharedEventNotificationBlock block = job[2];
-    dispatch_async(queue, ^{ block(event, value); });
+    dispatch_async(queue, ^{
+        [(XcmSharedEvent *)event finishCopiesUpTo:value];
+        block(event, value);
+    });
 }
 
 @implementation XcmSharedEvent
-- (instancetype)initWithHandle:(Xm2vSharedEvent *)h {
-    if ((self = [super init])) { _handle = h; }
+- (instancetype)initWithHandle:(Xm2vSharedEvent *)h device:(id)dev {
+    if ((self = [super init])) { _handle = h; _device = dev; }
     return self;
 }
 - (void)dealloc { if (_handle) { xm2v_shared_event_release(_handle); _handle = nullptr; } }
-- (id<MTLDevice>)device { return nil; }
-- (uint64_t)signaledValue { return _handle ? xm2v_shared_event_signaled_value(_handle) : 0; }
+- (id<MTLDevice>)device { return _device; }
+- (void)oweCopiesOf:(NSArray<XcmCommandBuffer *> *)buffers atValue:(uint64_t)value {
+    @synchronized(self) {
+        if (!_copiesOwed) _copiesOwed = [NSMutableArray array];
+        // Those the completion thread has done meanwhile: an event only the GPU waits for would collect them
+        [_copiesOwed filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSArray *owed, NSDictionary *) {
+            for (XcmCommandBuffer *cb in owed[1]) if (!xcmFallbackCopiesDone(cb)) return YES;
+            return NO;
+        }]];
+        [_copiesOwed addObject:@[@(value), buffers]];
+    }
+}
+- (void)finishCopiesUpTo:(uint64_t)value {
+    NSArray<NSArray *> *owed = nil;
+    @synchronized(self) { owed = _copiesOwed.count ? [_copiesOwed copy] : nil; }
+    for (NSArray *o in owed) {
+        if ([o[0] unsignedLongLongValue] > value) continue;
+        for (XcmCommandBuffer *cb in o[1]) xcmFinishFallbackCopies(cb);
+        @synchronized(self) { [_copiesOwed removeObjectIdenticalTo:o]; }
+    }
+}
+- (uint64_t)signaledValue {
+    const uint64_t value = _handle ? xm2v_shared_event_signaled_value(_handle) : 0;
+    [self finishCopiesUpTo:value];
+    return value;
+}
 - (void)setSignaledValue:(uint64_t)value {
     if (_handle) xm2v_shared_event_set_signaled_value(_handle, value);
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {
-    return _handle ? (xm2v_shared_event_wait_until(_handle, value, milliseconds) ? YES : NO) : NO;
+    if (!_handle || !xm2v_shared_event_wait_until(_handle, value, milliseconds)) return NO;
+    [self finishCopiesUpTo:value];
+    return YES;
 }
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
     if (!_handle || !block) return;
@@ -2457,7 +2499,66 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 @end
 
+// A residency set. Every Vulkan allocation is resident from when it is made to when it is freed, so there is nothing to
+// ask of the GPU: it keeps what the app adds alive and answers for it. Additions and removals count from -commit on.
+@interface XcmResidencySet : XcmObject {
+@public
+    id _device;
+    NSMutableSet *_pending, *_committed;
+}
+- (instancetype)initWithDevice:(id)dev label:(NSString *)label capacity:(NSUInteger)capacity;
+@end
+
+@implementation XcmResidencySet
+- (instancetype)initWithDevice:(id)dev label:(NSString *)label capacity:(NSUInteger)capacity {
+    if ((self = [super init])) {
+        _device = dev;
+        self.label = label;
+        _pending = [NSMutableSet setWithCapacity:capacity];
+        _committed = [NSMutableSet setWithCapacity:capacity];
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (void)requestResidency {}
+- (void)endResidency {}
+- (void)addAllocation:(id<MTLAllocation>)allocation {
+    if (allocation) @synchronized(self) { [_pending addObject:allocation]; }
+}
+- (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; i++) [self addAllocation:allocations[i]];
+}
+- (void)removeAllocation:(id<MTLAllocation>)allocation {
+    if (allocation) @synchronized(self) { [_pending removeObject:allocation]; }
+}
+- (void)removeAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; i++) [self removeAllocation:allocations[i]];
+}
+- (void)removeAllAllocations { @synchronized(self) { [_pending removeAllObjects]; } }
+- (BOOL)containsAllocation:(id<MTLAllocation>)allocation {
+    @synchronized(self) { return allocation && [_pending containsObject:allocation]; }
+}
+- (NSArray *)allAllocations { @synchronized(self) { return _pending.allObjects; } }
+- (NSUInteger)allocationCount { @synchronized(self) { return _pending.count; } }
+- (uint64_t)allocatedSize {
+    uint64_t size = 0;
+    @synchronized(self) { for (id<MTLAllocation> a in _committed) size += a.allocatedSize; }
+    return size;
+}
+- (void)commit { @synchronized(self) { [_committed setSet:_pending]; } }
+@end
+
 /* ======================== Forward declaration for CommandBuffer ======================== */
+
+// The place of a command buffer in its queue's order, from -enqueue (or a commit behind one that has only been enqueued)
+@interface XcmOrderSlot : NSObject {
+@public
+    XcmCommandBuffer *_ready;   // committed, and waiting for those before it
+    BOOL _abandoned;            // released without a commit: nothing to wait for
+}
+@end
+@implementation XcmOrderSlot
+@end
 
 @interface XcmCommandBuffer : XcmObject {
 @public
@@ -2476,14 +2577,32 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     BOOL _iosurfaceFlushed;
     BOOL _retainedReleased;
     BOOL _displayOnly;   // every surface it draws is a framebuffer the display waits for by itself (-[XcmTexture displayFenced])
+    BOOL _drewSurfaces;  // it draws IOSurfaces (set at the commit)
+    std::atomic<bool> _refused;   // the runtime took the commit back: it ends with an error, not submitted
+    NSString *_refusal;           // its text, set before _refused
+    NSMutableArray *_signals;     // the shared events it signals as it ends, each with its value
+    NSUInteger _signalsBeforeWait;   // how many of them come before a wait for an event in it
+    XcmOrderSlot *_slot;          // under gOrderLock
+    std::atomic<bool> _held;      // committed by the app, not yet given to the runtime (_slot)
+    NSMutableArray *_usedSurfaces;   // video frames it reads, in use from the commit to its end
+    BOOL _pacingOpen;             // reported to FramePacing (the Metal performance HUD) as created, not yet as completed
     NSUInteger _protectionOptions;
+    BOOL _ordered, _ended, _delivered;   // has handlers and is in its queue's _undelivered; its work is done; they have run.
+                                         // Under the queue's _deliveryLock
 }
 - (instancetype)initWithHandle:(Xm2vCommandBuffer *)h device:(id)dev queue:(id)q;
 - (void)markDirtyIOSurfaceTexture:(XcmTexture *)tex;
 - (void)markDirtyFallbackBuffer:(XcmBuffer *)buf;
 - (void)finishFallbackCopies;
 - (void)retainResource:(id)obj;
+- (void)_commitNow;
+- (void)_deliver;
 @end
+
+static std::mutex gOrderLock;
+static std::condition_variable gOrderChanged;   // a held command buffer went to the runtime
+static std::mutex gCopiesLock;
+static NSMutableArray<XcmCommandBuffer *> *gCopiesPending;   // committed, with GPU writes to copied memory; in commit order
 
 /* ======================== Encoders ======================== */
 
@@ -2573,6 +2692,25 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     for (NSUInteger i = 0; i < range.length; i++)
         [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
+- (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    Xm2vSampler *sh = nullptr;
+    if (sampler && [(id)sampler isKindOfClass:[XcmSampler class]]) {
+        [_cmdBuf retainResource:sampler];
+        sh = ((XcmSampler *)sampler)->_handle;
+    }
+    xm2v_compute_encoder_set_sampler_lod(_handle, sh, lodMin, lodMax, (uint32_t)index);
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins lodMaxClamps:(const float *)lodMaxs
+               withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
+}
+- (void)setStageInRegion:(MTLRegion)region {
+    const uint32_t origin[3] = {(uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z};
+    const uint32_t size[3] = {(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth};
+    if (_handle) xm2v_compute_encoder_set_stage_in_region(_handle, origin, size);
+}
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_handle) xm2v_compute_encoder_set_threadgroup_memory_length(_handle, (uint32_t)length, (uint32_t)index);
 }
@@ -2598,6 +2736,9 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 - (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+// Every encoder is a serial one, whose dispatches the runtime orders by the resources they use
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count { (void)resources; (void)count; }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (!_handle || ![(id)indirectBuffer isKindOfClass:[XcmBuffer class]]) return;
@@ -2819,6 +2960,16 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
         sh = ((XcmSampler *)sampler)->_handle;
     }
     xm2v_render_encoder_set_vertex_sampler_lod(_handle, sh, lodMin, lodMax, (uint32_t)index);
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins
+                    lodMaxClamps:(const float *)lodMaxs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setFragmentSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMins
+                  lodMaxClamps:(const float *)lodMaxs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setVertexSamplerState:samplers[i] lodMinClamp:lodMins[i] lodMaxClamp:lodMaxs[i] atIndex:range.location + i];
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)texIdx
               samplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax
@@ -3221,11 +3372,115 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 static std::mutex gDisplayFrameLock;
 static XcmCommandBuffer *gDisplayFrameLast, *gDisplayFramePrevious;
 
+// FramePacing.framework counts a process's command buffers and GPU time for the Metal performance HUD (MTL_HUD_ENABLED=1).
+// Metal reports its own drivers' command buffers there through four C functions, looked up where the framework is loaded.
+// Times are mach_absolute_time ticks. After the OnePlus port's FramePacing.h (MIT).
+struct XcmFramePacing {
+    void (*created)(void *token, uint64_t time);
+    void (*committed)(void *token);
+    void (*scheduled)(void *token, uint64_t kernelStart, uint64_t kernelEnd);
+    void (*completed)(void *token, uint64_t gpuStart, uint64_t gpuEnd);
+};
+static const XcmFramePacing *xcmFramePacing() {
+    static XcmFramePacing hooks;
+    static bool present;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!strcmp(getprogname(), "WindowServer")) return;
+        hooks.created = (void (*)(void *, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferCreated");
+        hooks.committed = (void (*)(void *))dlsym(RTLD_DEFAULT, "FPCommandBufferCommitted");
+        hooks.scheduled = (void (*)(void *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferScheduled");
+        hooks.completed = (void (*)(void *, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "FPCommandBufferCompleted");
+        present = hooks.created && hooks.committed && hooks.scheduled && hooks.completed;
+    });
+    return present ? &hooks : nullptr;
+}
+static uint64_t xcmMachTicks(uint64_t nanoseconds) {
+    static mach_timebase_info_data_t base;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&base); });
+    return (uint64_t)((unsigned __int128)nanoseconds * base.denom / base.numer);
+}
+
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return YES;
     XcmCommandBuffer *cb = (XcmCommandBuffer *)cmdBuf;
     @synchronized(cb) { return cb->_iosurfaceFlushed; }
 }
+
+static void xcmFinishCommandBuffer(id cmdBuf) {
+    if ([cmdBuf isKindOfClass:[XcmCommandBuffer class]] && [(id<MTLCommandBuffer>)cmdBuf status] >= MTLCommandBufferStatusCommitted)
+        [(XcmCommandBuffer *)cmdBuf finishFallbackCopies];
+}
+
+@interface XcmQueue : XcmObject {
+@public
+    Xm2vQueue *_handle;
+    id _device;
+    NSUInteger _gpuPriority;
+    NSUInteger _bgGpuPriority;
+    dispatch_queue_t _submissionQueue;
+    dispatch_queue_t _completionQueue;
+    NSMutableArray<XcmOrderSlot *> *_order;   // enqueued and not yet with the runtime; under gOrderLock
+    BOOL _committing;                         // a thread is giving the first of them to it
+    std::mutex _commitLock;                   // the order of the runtime's commits is that of _undelivered
+    std::mutex _deliveryLock;
+    std::condition_variable _deliveredOne;
+    NSMutableArray<XcmCommandBuffer *> *_undelivered;   // committed, with handlers that have not run
+    pthread_t _deliverer;                     // the thread that runs handlers now
+}
+- (instancetype)initWithHandle:(Xm2vQueue *)h device:(id)dev;
+@end
+
+// The handlers of a queue's command buffers run one command buffer after the other, in the order of the commits, as Metal's
+// do (Parallels checks). The work of several is waited for at once, each on its own thread; whichever ends, a thread that
+// finds the first in line ended runs the handlers of all that have. With `last`, it runs them up to that one, also from
+// within a handler of the same queue.
+static void xcmDeliverInOrder(XcmQueue *q, XcmCommandBuffer *last) {
+    const pthread_t me = pthread_self();
+    std::unique_lock<std::mutex> lk(q->_deliveryLock);
+    const BOOL nested = q->_deliverer && pthread_equal(q->_deliverer, me);
+    if (nested ? !last : q->_deliverer != nullptr) return;   // the thread that is at it goes on with what has ended now
+    q->_deliverer = me;
+    while (!(nested && last->_delivered)) {
+        XcmCommandBuffer *next = q->_undelivered.firstObject;
+        if (!next || !next->_ended) break;
+        [q->_undelivered removeObjectAtIndex:0];
+        lk.unlock();
+        @autoreleasepool { [next _deliver]; }
+        lk.lock();
+        next->_delivered = YES;
+        q->_deliveredOne.notify_all();
+    }
+    if (!nested) q->_deliverer = nullptr;
+}
+
+// Gives the runtime the command buffers at the head of the queue's order that the app has committed
+static void xcmCommitInOrder(XcmQueue *q) {
+    for (;;) {
+        XcmCommandBuffer *next = nil;
+        XcmOrderSlot *head = nil;
+        {
+            std::lock_guard<std::mutex> lk(gOrderLock);
+            if (q->_committing) return;   // that thread goes on with what is ready now
+            while ((head = q->_order.firstObject) && head->_abandoned) [q->_order removeObjectAtIndex:0];
+            if (!head || !head->_ready) return;
+            next = head->_ready;
+            head->_ready = nil;
+            [q->_order removeObjectAtIndex:0];
+            q->_committing = YES;
+        }
+        [next _commitNow];
+        {
+            std::lock_guard<std::mutex> lk(gOrderLock);
+            q->_committing = NO;
+            next->_held.store(false, std::memory_order_release);
+        }
+        gOrderChanged.notify_all();
+    }
+}
+static void xcmFinishFallbackCopies(XcmCommandBuffer *cb) { [cb finishFallbackCopies]; }
+static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { return cb->_iosurfaceFlushed; } }
 
 @implementation XcmCommandBuffer
 - (instancetype)initWithHandle:(Xm2vCommandBuffer *)h device:(id)dev queue:(id)q {
@@ -3238,14 +3493,43 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         _dirtyIOSurfaceTextures = [NSMutableArray array];
         _retainedResources = [NSMutableArray array];
         _handlersGroup = dispatch_group_create();
+        if (const XcmFramePacing *pacing = xcmFramePacing()) {
+            _pacingOpen = YES;
+            pacing->created((__bridge void *)self, mach_absolute_time());
+        }
     }
     return self;
 }
-- (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
+- (void)dealloc {
+    if (_slot && !_committed) {
+        { std::lock_guard<std::mutex> lk(gOrderLock); _slot->_abandoned = YES; }
+        xcmCommitInOrder((XcmQueue *)_queue);
+    }
+    if (_pacingOpen) xcmFramePacing()->completed((__bridge void *)self, 0, 0);
+    [self _dropUsedSurfaces];
+    if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; }
+}
 - (void)retainResource:(id)obj {
     if (!obj) return;
     @synchronized(self) {
         if (!_retainedReleased) [_retainedResources addObject:obj];
+    }
+}
+// The GPU reads a video frame (a surface of several planes) where the decoder wrote it. Its pool takes a surface back when
+// nobody uses it, and an app may drop its frame right after the commit: the use count says the frame is still read.
+- (void)_useSurface:(IOSurfaceRef)surface {
+    if (!surface || IOSurfaceGetPlaneCount(surface) < 2) return;
+    @synchronized(self) {
+        if (!_usedSurfaces) _usedSurfaces = [NSMutableArray array];
+        if ([_usedSurfaces indexOfObjectIdenticalTo:(__bridge id)surface] != NSNotFound) return;
+        [_usedSurfaces addObject:(__bridge id)surface];
+        IOSurfaceIncrementUseCount(surface);
+    }
+}
+- (void)_dropUsedSurfaces {
+    @synchronized(self) {
+        for (id surface in _usedSurfaces) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
+        _usedSurfaces = nil;
     }
 }
 - (void)markDirtyFallbackBuffer:(XcmBuffer *)buf {
@@ -3272,11 +3556,34 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (BOOL)retainedReferences { return YES; }
 - (NSUInteger)protectionOptions { return _protectionOptions; }
 - (void)setProtectionOptions:(NSUInteger)opts { _protectionOptions = opts; }
-- (CFTimeInterval)GPUStartTime { return 0.0; }
-- (CFTimeInterval)GPUEndTime { return 0.0; }
-- (CFTimeInterval)kernelStartTime { return 0.0; }
-- (CFTimeInterval)kernelEndTime { return 0.0; }
+// The runtime's times (kernel start and end, GPU start and end) on Metal's clock, which stands still while the system
+// sleeps where the runtime's (CLOCK_MONOTONIC_RAW) goes on. Nanoseconds; 0 for one not known yet.
+- (void)_times:(uint64_t[4])out {
+    memset(out, 0, 4 * sizeof(uint64_t));
+    if (!_handle || !xm2v_command_buffer_times(_handle, out)) return;
+    const uint64_t raw = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), up = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t slept = raw > up ? raw - up : 0;
+    for (int i = 0; i < 4; i++)
+        if (out[i]) out[i] = out[i] > slept ? out[i] - slept : 0;
+}
+- (CFTimeInterval)kernelStartTime { uint64_t t[4]; [self _times:t]; return (double)t[0] * 1e-9; }
+- (CFTimeInterval)kernelEndTime { uint64_t t[4]; [self _times:t]; return (double)t[1] * 1e-9; }
+- (CFTimeInterval)GPUStartTime { uint64_t t[4]; [self _times:t]; return (double)t[2] * 1e-9; }
+- (CFTimeInterval)GPUEndTime { uint64_t t[4]; [self _times:t]; return (double)t[3] * 1e-9; }
+- (void)_reportPacingOnce {
+    @synchronized(self) {
+        if (!_pacingOpen) return;
+        _pacingOpen = NO;
+    }
+    uint64_t t[4];
+    [self _times:t];
+    const XcmFramePacing *pacing = xcmFramePacing();
+    pacing->scheduled((__bridge void *)self, xcmMachTicks(t[0]), xcmMachTicks(t[1]));
+    pacing->completed((__bridge void *)self, xcmMachTicks(t[2]), xcmMachTicks(t[3]));
+}
 - (MTLCommandBufferStatus)status {
+    if (_refused.load(std::memory_order_acquire)) return MTLCommandBufferStatusError;
+    if (_held.load(std::memory_order_acquire)) return MTLCommandBufferStatusCommitted;
     return _handle ? (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) : MTLCommandBufferStatusError;
 }
 - (NSError *)error {
@@ -3285,7 +3592,8 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         // call failed last on this thread (a function a library does not have, long ago), not this failure.
         char buf[512] = {};
         NSString *text = nil;
-        if (_handle && xm2v_command_buffer_error(_handle, buf, sizeof(buf)) > 0) {
+        if (_refused.load(std::memory_order_acquire)) text = _refusal;
+        else if (_handle && xm2v_command_buffer_error(_handle, buf, sizeof(buf)) > 0) {
             os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: command buffer error (cb=%p): %{public}s", (__bridge void *)self, buf);
             text = [NSString stringWithUTF8String:buf];
         }
@@ -3294,7 +3602,21 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
     return nil;
 }
-- (void)enqueue {}
+// Command buffers run in the order they were enqueued, a commit enqueuing one that was not. The runtime's order is that
+// of its commits: one committed before those enqueued ahead of it is held until they are.
+- (void)enqueue {
+    XcmQueue *q = (XcmQueue *)_queue;
+    std::lock_guard<std::mutex> lk(gOrderLock);
+    if (_slot || _committed || !q) return;
+    _slot = [XcmOrderSlot new];
+    if (!q->_order) q->_order = [NSMutableArray array];
+    [q->_order addObject:_slot];
+}
+- (void)_waitUntilCommitted {
+    if (!_held.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lk(gOrderLock);
+    gOrderChanged.wait(lk, [&] { return !_held.load(std::memory_order_acquire); });
+}
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
     if (!block) return;
     @synchronized(self) {
@@ -3325,6 +3647,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     @synchronized(self) {
         if (_iosurfaceFlushed) return;
         _iosurfaceFlushed = YES;
+        [self _dropUsedSurfaces];
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             [tex syncToIOSurface];
             if (_displayOnly) [tex displayWriteDone];
@@ -3337,12 +3660,17 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
                 if (buf->_pendingFallbackCB == self) buf->_pendingFallbackCB = nil;
             }
         }
-        [_dirtyFallbackBuffers removeAllObjects];
+        if (_dirtyFallbackBuffers.count) {
+            [_dirtyFallbackBuffers removeAllObjects];
+            std::lock_guard<std::mutex> lk(gCopiesLock);
+            [gCopiesPending removeObjectIdenticalTo:self];
+        }
     }
 }
 - (void)_fireHandlersOnce {
     NSArray<MTLCommandBufferHandler> *sched = nil;
     NSArray<MTLCommandBufferHandler> *comp = nil;
+    NSArray *signals = nil;
     BOOL shouldRun = NO;
     @synchronized(self) {
         if (!_handlersFired) {
@@ -3351,7 +3679,11 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             comp = [_completedHandlers copy];
             [_scheduledHandlers removeAllObjects];
             [_completedHandlers removeAllObjects];
-            if (sched.count || comp.count) {
+            // No GPU work will signal a refused command buffer's shared events, and whoever waits for one would wait
+            // forever: they are signalled here (as the OPPO port does, UniXNU cba2db9).
+            if (_refused.load(std::memory_order_acquire)) signals = _signals;
+            _signals = nil;
+            if (sched.count || comp.count || signals.count) {
                 shouldRun = YES;
                 _handlersThread = pthread_self();
                 dispatch_group_enter(_handlersGroup);
@@ -3360,6 +3692,11 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
     if (shouldRun) {
         for (MTLCommandBufferHandler h in sched) h((id<MTLCommandBuffer>)self);
+        for (NSArray *signal in signals) {
+            XcmSharedEvent *event = signal[0];
+            const uint64_t value = [signal[1] unsignedLongLongValue];
+            if (event.signaledValue < value) event.signaledValue = value;
+        }
         for (MTLCommandBufferHandler h in comp) h((id<MTLCommandBuffer>)self);
         @synchronized(self) {
             _handlersThread = nullptr;
@@ -3402,20 +3739,39 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 // For the next command buffer's commit: the GPU's bytes are back in the app's memory. The completion handlers are left
 // to their own thread; the app may hold a lock here that they take.
 - (void)finishFallbackCopies {
-    if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
+    [self _waitUntilCommitted];
+    if (_handle && !_refused.load(std::memory_order_acquire)) xm2v_command_buffer_wait_until_completed(_handle, 0);
     [self _flushIOSurfacesOnce];
 }
 - (void)commit {
+    XcmQueue *q = (XcmQueue *)_queue;
+    @synchronized(self) {
+        if (_committed) return;
+        _committed = YES;
+    }
+    BOOL inOrder = NO;   // not _held, which another thread clears once it has given this one to the runtime
+    {
+        std::lock_guard<std::mutex> lk(gOrderLock);
+        if (q && (q->_order.count || q->_committing)) {
+            if (!_slot) { _slot = [XcmOrderSlot new]; [q->_order addObject:_slot]; }
+            _slot->_ready = self;
+            _held.store(true, std::memory_order_release);
+            inOrder = YES;
+        }
+    }
+    if (inOrder) xcmCommitInOrder(q);
+    else [self _commitNow];
+}
+- (void)_commitNow {
+    XcmQueue *q = (XcmQueue *)_queue;
     BOOL needsWait = NO;
     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
     NSArray *retSnapshot = nil;
     @synchronized(self) {
-        if (_committed) return;
-        _committed = YES;
         nSched = _scheduledHandlers.count;
         nComp = _completedHandlers.count;
         nDirty = _dirtyIOSurfaceTextures.count;
-        _displayOnly = nDirty > 0;
+        _displayOnly = _drewSurfaces = nDirty > 0;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             if (![tex displayFenced]) { _displayOnly = NO; break; }
         }
@@ -3427,6 +3783,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         needsWait = (nSched || nComp || nDirty || nRet);
     }
     for (id res in retSnapshot) {
+        if ([res isKindOfClass:[XcmTexture class]]) [self _useSurface:((XcmTexture *)res)->_iosurface];
         XcmBuffer *xb = [res isKindOfClass:[XcmBuffer class]] ? (XcmBuffer *)res
                       : [res isKindOfClass:[XcmTexture class]] ? ((XcmTexture *)res)->_buffer : nil;
         if (!xb || ![xb mirrorsHostMemory]) continue;
@@ -3435,18 +3792,57 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         if (prev && prev != self) [prev finishFallbackCopies];
         [xb syncFromFallbackHostMemory];
     }
+    NSArray *signals = nil;
+    NSUInteger beforeWait = 0;
+    BOOL copies = NO;
     @synchronized(self) {
         for (XcmBuffer *xb in _dirtyFallbackBuffers) {
             [xb takeFallbackShadow];
             @synchronized(xb) { xb->_pendingFallbackCB = self; }
+        }
+        copies = _dirtyFallbackBuffers.count > 0;
+        signals = [_signals copy];
+        beforeWait = _signalsBeforeWait;
+    }
+    if (copies) needsWait = YES;
+    if (copies || signals.count) {
+        NSMutableArray<XcmCommandBuffer *> *before = [NSMutableArray array];
+        {
+            std::lock_guard<std::mutex> lk(gCopiesLock);
+            for (XcmCommandBuffer *cb in gCopiesPending) if (cb->_queue == _queue) [before addObject:cb];
+            if (copies) {
+                if (!gCopiesPending) gCopiesPending = [NSMutableArray array];
+                [gCopiesPending addObject:self];
+            }
+        }
+        for (NSUInteger i = 0; i < signals.count; i++) {
+            // One that waits for an event after the signal may end only when the app, having seen the signal, goes on
+            NSArray *owed = copies && i >= beforeWait ? [before arrayByAddingObject:self] : [before copy];
+            if (owed.count) [(XcmSharedEvent *)signals[i][0] oweCopiesOf:owed atValue:[signals[i][1] unsignedLongLongValue]];
         }
     }
     if (xcmTraceOn()) fprintf(stderr, "XCM commit cb=%p sched=%lu comp=%lu dirty=%lu ret=%lu\n",
                               (__bridge void *)self, (unsigned long)nSched,
                               (unsigned long)nComp, (unsigned long)nDirty, (unsigned long)nRet);
     if (_handle) {
-        bool ok = xm2v_command_buffer_commit(_handle);
-        if (!ok) fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, xm2v_last_error());
+        if (_pacingOpen) xcmFramePacing()->committed((__bridge void *)self);
+        std::unique_lock<std::mutex> order;
+        if (q) order = std::unique_lock<std::mutex>(q->_commitLock);
+        const bool taken = xm2v_command_buffer_commit(_handle);
+        if (!taken) {
+            const char *why = xm2v_last_error();
+            fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, why);
+            _refusal = [NSString stringWithUTF8String:why ?: ""] ?: @"commit refused";
+            _refused.store(true, std::memory_order_release);
+            needsWait = YES;   // its events and handlers
+        }
+        if (q && (nSched || nComp || (!taken && signals.count))) {
+            std::lock_guard<std::mutex> lk(q->_deliveryLock);
+            if (!q->_undelivered) q->_undelivered = [NSMutableArray array];
+            [q->_undelivered addObject:self];
+            _ordered = YES;
+        }
+        if (_pacingOpen) needsWait = YES;
     }
     if (_displayOnly) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
@@ -3458,7 +3854,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{ waitQ = dispatch_queue_create("xcm.cb.wait", DISPATCH_QUEUE_CONCURRENT); });
         dispatch_async(waitQ, ^{
-            if (_handle) {
+            if (_handle && !_refused.load(std::memory_order_acquire)) {
                 bool wok = xm2v_command_buffer_wait_until_completed(_handle, 0);
                 uint32_t st = xm2v_command_buffer_status(_handle);
                 if (!wok || xcmTraceOn()) {
@@ -3469,23 +3865,37 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
                 }
             }
             [self _flushIOSurfacesOnce];
-            [self _fireHandlersOnce];
-            [self _releaseRetainedResourcesOnce];
+            [self _end];
         });
     }
 }
-- (void)commitAndWaitUntilSubmitted {
+// SkyLight commits a capture of the screen this way and reads the surface next. As -waitUntilScheduled, a surface another
+// process may read is waited for to the end, but without the completion handlers: they may need this thread.
+- (BOOL)commitAndWaitUntilSubmitted {
     [self commit];
+    [self _waitUntilCommitted];
+    BOOL wait = NO, displayOnly = NO;
+    @synchronized(self) { displayOnly = _displayOnly; wait = _drewSurfaces && !_displayOnly; }
+    if (wait) [self finishFallbackCopies];
+    else if (displayOnly) [self waitUntilScheduled];
+    return self.status != MTLCommandBufferStatusError;
 }
+// The deadline is a hint for the GPU's scheduler
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline { (void)deadline; return [self commitAndWaitUntilSubmitted]; }
+- (void)commitWithDeadline:(uint64_t)deadline { (void)deadline; [self commit]; }
 // WindowServer asks this of each frame before it swaps the framebuffer. A frame that draws nothing but framebuffers the
 // display waits for is scheduled once committed; it waits for the frame before it instead, so that the frames in flight
 // stay at two. Anything else that draws a surface is still waited for to the end: its reader may be another process,
 // which has only the surface's memory.
 - (void)waitUntilScheduled {
+    [self _waitUntilCommitted];
     BOOL displayOnly = NO;
     @synchronized(self) { displayOnly = _committed && _displayOnly; }
     if (!displayOnly) {
-        [self waitUntilCompleted];
+        BOOL handlers = NO;
+        @synchronized(self) { handlers = _scheduledHandlers.count > 0; }
+        if (handlers) [self waitUntilCompleted];   // they run along with the completion handlers
+        else [self finishFallbackCopies];
         return;
     }
     XcmCommandBuffer *previous = nil;
@@ -3493,13 +3903,49 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
         if (gDisplayFrameLast == self) previous = gDisplayFramePrevious;
     }
-    if (previous) [previous waitUntilCompleted];
+    if (previous) [previous finishFallbackCopies];
 }
-- (void)waitUntilCompleted {
-    if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
-    [self _flushIOSurfacesOnce];
+- (void)_deliver {
+    [self _reportPacingOnce];
     [self _fireHandlersOnce];
     [self _releaseRetainedResourcesOnce];
+}
+// The work is done and in the app's memory: its handlers run when those of the command buffers before it have
+- (void)_end {
+    XcmQueue *q = (XcmQueue *)_queue;
+    if (!_ordered) { [self _deliver]; return; }
+    {
+        std::lock_guard<std::mutex> lk(q->_deliveryLock);
+        _ended = YES;
+    }
+    xcmDeliverInOrder(q, nil);
+}
+// Returns when the handlers have run, and so have those of the command buffers before it. It does not count on the threads
+// of -_commitNow: an app that waits on all the threads it may have leaves none for them.
+- (void)waitUntilCompleted {
+    [self finishFallbackCopies];
+    if (_ordered) {
+        XcmQueue *q = (XcmQueue *)_queue;
+        NSArray<XcmCommandBuffer *> *before = nil;
+        {
+            std::lock_guard<std::mutex> lk(q->_deliveryLock);
+            const NSUInteger at = [q->_undelivered indexOfObjectIdenticalTo:self];
+            if (at != NSNotFound) before = [q->_undelivered subarrayWithRange:NSMakeRange(0, at + 1)];
+        }
+        for (XcmCommandBuffer *cb in before) [cb finishFallbackCopies];
+        BOOL nested = NO;
+        {
+            std::lock_guard<std::mutex> lk(q->_deliveryLock);
+            for (XcmCommandBuffer *cb in before) cb->_ended = YES;
+            nested = q->_deliverer && pthread_equal(q->_deliverer, pthread_self());
+        }
+        if (before) xcmDeliverInOrder(q, self);   // else its handlers have run, or run now
+        if (!nested) {
+            std::unique_lock<std::mutex> lk(q->_deliveryLock);
+            q->_deliveredOne.wait(lk, [&] { return _delivered; });
+        }
+    }
+    [self _deliver];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     if (!_handle) return nil;
@@ -3510,6 +3956,14 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     (void)dispatchType;
     return [self computeCommandEncoder];
+}
+// Of the descriptor, the counter samples are not taken: the device has no counter sets
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)desc {
+    return [self computeCommandEncoderWithDispatchType:desc ? desc.dispatchType : MTLDispatchTypeSerial];
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
+    (void)desc;
+    return [self blitCommandEncoder];
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     if (!_handle || !desc) return nil;
@@ -3591,12 +4045,19 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     Xm2vBlitEncoder *eh = xm2v_blit_encoder_new(_handle);
     return eh ? (id<MTLBlitCommandEncoder>)[[XcmBlitEncoder alloc] initWithHandle:eh device:_device commandBuffer:self] : nil;
 }
+- (void)_signalsAtEnd:(id)event value:(uint64_t)value {
+    @synchronized(self) {
+        if (!_signals) _signals = [NSMutableArray array];
+        [_signals addObject:@[event, @(value)]];
+    }
+}
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!_handle || !event) return;
     [self retainResource:event];
     if ([event isKindOfClass:[XcmSharedEvent class]]) {
         if (!xm2v_command_buffer_encode_signal_shared_event(_handle, ((XcmSharedEvent *)event)->_handle, value))
             os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: encodeSignalEvent(shared) failed: %{public}s", xm2v_last_error() ?: "?");
+        else [self _signalsAtEnd:event value:value];
     } else if ([event isKindOfClass:[XcmEvent class]]) {
         if (!xm2v_command_buffer_encode_signal_event(_handle, ((XcmEvent *)event)->_handle, value))
             os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: encodeSignalEvent failed: %{public}s", xm2v_last_error() ?: "?");
@@ -3606,13 +4067,15 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (!_handle || !event) return;
     [self retainResource:event];
     if ([event isKindOfClass:[XcmSharedEvent class]]) {
-        xm2v_command_buffer_encode_signal_shared_event_scheduled(_handle, ((XcmSharedEvent *)event)->_handle, value);
+        if (xm2v_command_buffer_encode_signal_shared_event_scheduled(_handle, ((XcmSharedEvent *)event)->_handle, value))
+            [self _signalsAtEnd:event value:value];
     } else if ([event isKindOfClass:[XcmEvent class]]) {
         xm2v_command_buffer_encode_signal_event_scheduled(_handle, ((XcmEvent *)event)->_handle, value);
     }
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!_handle || !event) return;
+    @synchronized(self) { _signalsBeforeWait = _signals.count; }
     [self retainResource:event];
     if ([event isKindOfClass:[XcmSharedEvent class]]) {
         if (!xm2v_command_buffer_encode_wait_shared_event(_handle, ((XcmSharedEvent *)event)->_handle, value))
@@ -3626,17 +4089,6 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (void)popDebugGroup {}
 @end
 
-@interface XcmQueue : XcmObject {
-@public
-    Xm2vQueue *_handle;
-    id _device;
-    NSUInteger _gpuPriority;
-    NSUInteger _bgGpuPriority;
-    dispatch_queue_t _submissionQueue;
-    dispatch_queue_t _completionQueue;
-}
-- (instancetype)initWithHandle:(Xm2vQueue *)h device:(id)dev;
-@end
 
 @implementation XcmQueue
 - (instancetype)initWithHandle:(Xm2vQueue *)h device:(id)dev {
@@ -3714,10 +4166,13 @@ static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
 static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
 static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
-static NSUInteger xcmDev_maxBufferLength(id, SEL) {
+static NSUInteger xcmBridgeMaxBufferLength(void) {
     if (gCapsKnown) return (NSUInteger)gCaps.maxBufferLength;
     return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
 }
+// XnuDrm makes no resource of more than 1 GiB, whatever the host's driver allows. An app that is told so divides its data
+// (llama.cpp a model, by this length).
+static NSUInteger xcmDev_maxBufferLength(id, SEL) { return MIN(xcmBridgeMaxBufferLength(), (NSUInteger)1 << 30); }
 static MTLSize xcmDev_maxThreadsPerThreadgroup(id, SEL) {
     uint64_t v[3] = {256, 256, 256};
     if (gCapsKnown) memcpy(v, gCaps.threads, sizeof(v));
@@ -5255,20 +5710,18 @@ static id xcmDev_newEvent(id self, SEL) {
     return ev ? [[XcmEvent alloc] initWithHandle:ev device:self] : nil;
 }
 static id xcmDev_newSharedEvent(id self, SEL) {
-    (void)self;
     if (!gXm2vDevice) return nil;
     Xm2vSharedEvent *ev = xm2v_shared_event_new(gXm2vDevice);
-    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev] : nil;
+    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev device:self] : nil;
 }
 static id xcmDev_newSharedEventOpts(id self, SEL, NSUInteger options) {
     (void)options;
     return xcmDev_newSharedEvent(self, nullptr);
 }
 static id xcmDev_newSharedEventWithHandle(id self, SEL, MTLSharedEventHandle *handle) {
-    (void)self;
     if (!gXm2vDevice || !handle || ![(id)handle isKindOfClass:[XcmSharedEventHandle class]]) return nil;
     Xm2vSharedEvent *ev = xm2v_shared_event_new_with_handle(gXm2vDevice, ((XcmSharedEventHandle *)handle)->_handle);
-    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev] : nil;
+    return ev ? [[XcmSharedEvent alloc] initWithHandle:ev device:self] : nil;
 }
 static id xcmDev_newFence(id self, SEL) {
     if (!gXm2vDevice) return nil;
@@ -5280,12 +5733,23 @@ static id xcmDev_newHeap(id self, SEL, MTLHeapDescriptor *desc) {
     if (!desc) return nil;
     return [[XcmHeap alloc] initWithDevice:self descriptor:desc];
 }
+static id xcmDev_newResidencySet(id self, SEL, MTLResidencySetDescriptor *desc, NSError **error) NS_RETURNS_RETAINED;
+static id xcmDev_newResidencySet(id self, SEL, MTLResidencySetDescriptor *desc, NSError **error) {
+    if (error) *error = nil;
+    return [[XcmResidencySet alloc] initWithDevice:self label:desc.label capacity:desc.initialCapacity];
+}
 static MTLSizeAndAlign xcmDev_heapTexSizeAndAlign(id, SEL, MTLTextureDescriptor *desc) {
-    NSUInteger w = desc ? MAX(1ul, desc.width) : 1;
-    NSUInteger h = desc ? MAX(1ul, desc.height) : 1;
-    NSUInteger d = desc ? MAX(1ul, desc.depth) : 1;
-    NSUInteger sz = ((w * h * d * 16 + 255) & ~255ul);
-    return MTLSizeAndAlign{sz, 256};
+    if (!desc) return MTLSizeAndAlign{0, 256};
+    Xm2vTextureDesc td;
+    xcmFillTextureDesc(desc, td);
+    uint64_t size = 0, align = 0;
+    if (gXm2vDevice && xm2v_heap_texture_size_and_align(gXm2vDevice, &td, &size, &align)) return MTLSizeAndAlign{size, align};
+    // A texture the device gives memory of its own: 16 bytes a texel, and a third more for the smaller mipmaps
+    const NSUInteger faces = desc.textureType == MTLTextureTypeCube || desc.textureType == MTLTextureTypeCubeArray ? 6 : 1;
+    size = MAX(1ul, desc.width) * MAX(1ul, desc.height) * MAX(1ul, desc.depth) * 16 * MAX(1ul, desc.arrayLength) * faces *
+           MAX(1ul, desc.sampleCount);
+    if (desc.mipmapLevelCount > 1) size += size / 3 + 16 * desc.mipmapLevelCount;
+    return MTLSizeAndAlign{(size + 65535) & ~65535ull, 65536};
 }
 static MTLSizeAndAlign xcmDev_heapBufSizeAndAlign(id, SEL, NSUInteger len, MTLResourceOptions) { return MTLSizeAndAlign{len, 256}; }
 
@@ -5498,6 +5962,7 @@ static Class createBackendDeviceClass(void) {
             {"newSharedEventWithHandle:", (IMP)xcmDev_newSharedEventWithHandle, "@24@0:8@16"},
             {"newFence", (IMP)xcmDev_newFence, "@16@0:8"},
             {"newHeapWithDescriptor:", (IMP)xcmDev_newHeap, "@24@0:8@16"},
+            {"newResidencySetWithDescriptor:error:", (IMP)xcmDev_newResidencySet, "@32@0:8@16^@24"},
             {"heapTextureSizeAndAlignWithDescriptor:", (IMP)xcmDev_heapTexSizeAndAlign, "{?=QQ}24@0:8@16"},
             {"heapBufferSizeAndAlignWithLength:options:", (IMP)xcmDev_heapBufSizeAndAlign, "{?=QQ}32@0:8Q16Q24"},
         };

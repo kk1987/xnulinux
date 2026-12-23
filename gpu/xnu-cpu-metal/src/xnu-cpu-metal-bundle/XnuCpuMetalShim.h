@@ -61,15 +61,42 @@ static Class referenceClass(Class cls) {
     return objc_getClass("IOGPUMetalDevice");
 }
 
+// The type encoding of a method of `proto` or of a protocol it takes in.
+static const char *protocolMethodTypes(Protocol *proto, SEL selector) {
+    if (!proto) return nullptr;
+    for (BOOL required : {YES, NO})
+        if (const char *types = protocol_getMethodDescription(proto, selector, required, YES).types) return types;
+    return nullptr;   // protocol_getMethodDescription searches the protocols taken in as well
+}
+
+// What IOGPU's classes leave to a driver's own subclass (tiles, tessellation, samplers with LOD clamps...) is only in the
+// public protocol. A Metal call this device does not have is then logged and ignored, not an "unrecognized selector".
+static const char *publicMethodTypes(Class cls, SEL selector) {
+    static const struct { const char *frontend, *protocol; } classes[] = {
+        {"XcmBuffer", "MTLBuffer"}, {"XcmTexture", "MTLTexture"}, {"XcmHeap", "MTLHeap"}, {"XcmQueue", "MTLCommandQueue"},
+        {"XcmCommandBuffer", "MTLCommandBuffer"}, {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
+        {"XcmComputeEncoder", "MTLComputeCommandEncoder"}, {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
+        {"XcmArgumentEncoder", "MTLArgumentEncoder"}, {"XcmLibrary", "MTLLibrary"}, {"XcmFunction", "MTLFunction"},
+        {"XcmRenderPipeline", "MTLRenderPipelineState"}, {"XcmComputePipeline", "MTLComputePipelineState"},
+        {"XcmDepthStencil", "MTLDepthStencilState"}, {"XcmSampler", "MTLSamplerState"}, {"XcmEvent", "MTLEvent"},
+        {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"}, {"XcmResidencySet", "MTLResidencySet"},
+    };
+    for (Class c = cls; c; c = class_getSuperclass(c))
+        for (const auto &entry : classes)
+            if (!strcmp(class_getName(c), entry.frontend)) return protocolMethodTypes(objc_getProtocol(entry.protocol), selector);
+    return nullptr;
+}
+
 static BOOL resolveStub(id cls, SEL, SEL selector) {
     Class ref = referenceClass((Class)cls);
     Method method = ref ? class_getInstanceMethod(ref, selector) : nullptr;
-    if (!method) return NO;
+    const char *types = method ? method_getTypeEncoding(method) : publicMethodTypes((Class)cls, selector);
+    if (!types) return NO;
     fprintf(stderr, "XnuCpuMetal: %s: stubbed %s %s\n", getprogname(), class_getName((Class)cls), sel_getName(selector));
     // WindowServer's stderr goes nowhere: a stub it calls would otherwise leave no trace of what returned nil
     os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: stubbed %{public}s %{public}s", class_getName((Class)cls),
                  sel_getName(selector));
-    return class_addMethod((Class)cls, selector, (IMP)stub, method_getTypeEncoding(method));
+    return class_addMethod((Class)cls, selector, (IMP)stub, types);
 }
 
 static char kPriorityKey, kBackgroundPriorityKey;
@@ -210,7 +237,7 @@ static void install(id device, io_service_t port) {
         {"XcmRenderPipeline", "MTLRenderPipelineState"},
         {"XcmSampler", "MTLSamplerState"}, {"XcmDepthStencil", "MTLDepthStencilState"},
         {"XcmEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLEvent"}, {"XcmSharedEvent", "MTLSharedEvent"}, {"XcmFence", "MTLFence"},
-        {"XcmHeap", "MTLHeap"},
+        {"XcmHeap", "MTLHeap"}, {"XcmResidencySet", "MTLResidencySet"},
         {"XcmQueue", "MTLCommandQueue"}, {"XcmCommandBuffer", "MTLCommandBuffer"},
         {"XcmComputeEncoder", "MTLComputeCommandEncoder"},
         {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
