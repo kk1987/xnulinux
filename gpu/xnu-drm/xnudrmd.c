@@ -45,14 +45,15 @@ static int hc = -1;
 int verbose;
 static int virgl;
 static pthread_mutex_t drm_lock = PTHREAD_MUTEX_INITIALIZER;
-static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free) */
+#define CLOSED_MAPPED -1
+static int clients[MAX_CLIENTS];	/* DRM fd + 1 (0: free, CLOSED_MAPPED: closed, its last mappings still to be unmapped) */
 static struct map { int client; void *va; size_t len; } maps[MAX_MAPS];
 static struct fence { int client; int fd; } fences[MAX_FENCES];	/* fd + 1 */
 static uint8_t *msg __attribute__((unused)), *rep __attribute__((unused));	/* kept for test/virgl.c which includes xnudrmd.c directly */
 
 #define PAYLOAD(m) ((m) + 8 + sizeof(struct xnudrm_hdr))
 
-static int client_fd(uint32_t c) { return c && c < MAX_CLIENTS && clients[c] ? clients[c] - 1 : -1; }
+static int client_fd(uint32_t c) { return c && c < MAX_CLIENTS && clients[c] > 0 ? clients[c] - 1 : -1; }
 
 /* A pointer field of an ioctl struct: an offset into the payload, checked to lie inside it with len bytes. */
 static int ptr_field(uint8_t *payload, uint32_t plen, __u64 *field, uint64_t len)
@@ -215,13 +216,21 @@ static int do_map(int fd, uint32_t client, struct xnudrm_hdr *h, uint8_t *out, u
 	return 0;
 }
 
-static void drop_client(uint32_t c)
+static int has_maps(uint32_t c)
 {
 	int i;
-	for (i = 1; i < MAX_MAPS; i++) if (maps[i].va && maps[i].client == (int)c) { munmap(maps[i].va, maps[i].len); maps[i].va = NULL; }
+	for (i = 1; i < MAX_MAPS; i++) if (maps[i].va && maps[i].client == (int)c) return 1;
+	return 0;
+}
+
+static void drop_client(uint32_t c, int keep_mapped)
+{
+	int i;
+	if (!keep_mapped)
+		for (i = 1; i < MAX_MAPS; i++) if (maps[i].va && maps[i].client == (int)c) { munmap(maps[i].va, maps[i].len); maps[i].va = NULL; }
 	for (i = 1; i < MAX_FENCES; i++) if (fences[i].fd && fences[i].client == (int)c) { close(fences[i].fd - 1); fences[i].fd = 0; }
-	if (clients[c]) close(clients[c] - 1);
-	clients[c] = 0;
+	if (clients[c] > 0) close(clients[c] - 1);
+	clients[c] = has_maps(c) ? CLOSED_MAPPED : 0;
 }
 
 static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
@@ -270,7 +279,7 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 	case XNUDRM_CLOSE:
 		pthread_mutex_lock(&drm_lock);
 		if (client_fd(h->client) < 0) { pthread_mutex_unlock(&drm_lock); st = -EBADF; break; }
-		drop_client(h->client);
+		drop_client(h->client, h->arg0 == 1);
 		pthread_mutex_unlock(&drm_lock);
 		if (verbose) fprintf(stderr, "close: client %u\n", h->client);
 		break;
@@ -297,6 +306,7 @@ static void serve(uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen)
 		va = maps[h->arg0].va;
 		len = maps[h->arg0].len;
 		maps[h->arg0].va = NULL;
+		if (clients[h->client] == CLOSED_MAPPED && !has_maps(h->client)) clients[h->client] = 0;
 		pthread_mutex_unlock(&drm_lock);
 		munmap(va, len);
 		break;

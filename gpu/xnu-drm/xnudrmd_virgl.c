@@ -30,8 +30,11 @@ static pthread_mutex_t fence_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fence_cond;
 static int vg_async_fence;
 
-static uint8_t clients[VG_CLIENTS];	/* 0 free, 1 open, 2 with a context (its id is the client's) */
-static struct res { uint32_t client; uint32_t blob_mem; uint64_t size; void *va; uint64_t maplen; int pinned; } res[VG_RES];
+static uint8_t clients[VG_CLIENTS];	/* 0 free, 1 open, 2 with a context (its id is the client's), 3 closed, with pages mapped */
+static struct res { uint32_t client; uint32_t blob_mem; uint64_t size; void *va; uint64_t maplen; int pinned;
+	uint32_t maps;	/* XNUDRM_MAPs without their XNUDRM_UNMAP: the hosted system has the pages */
+	int closed;	/* its client is done with it: freed at the last XNUDRM_UNMAP */
+} res[VG_RES];
 /*
  * A client names a fence by its slot. The renderer's id is the slot and a serial number: a fence closed before it
  * signalled must not signal the slot's next one.
@@ -101,27 +104,48 @@ int vg_init(void)
 
 static void res_free(uint32_t id)
 {
+	if (clients[res[id].client] == 2 && !res[id].closed) virgl_renderer_ctx_detach_resource(res[id].client, id);
+	if (res[id].maps) {
+		if (verbose) fprintf(stderr, "gem close: resource %u of client %u is still mapped\n", id, res[id].client);
+		res[id].closed = 1;
+		return;
+	}
 	if (verbose) fprintf(stderr, "gem close: resource %u of client %u, %llu bytes%s\n", id, res[id].client,
 	    (unsigned long long)res[id].size, res[id].va ? ", mapped" : "");
 	if (res[id].pinned) xnudrmd_unpin(res[id].va);
 	if (res[id].va) virgl_renderer_resource_unmap(id);
-	if (clients[res[id].client] == 2) virgl_renderer_ctx_detach_resource(res[id].client, id);
 	virgl_renderer_resource_unref(id);
 	res[id] = (struct res){ 0 };
 }
 
 /* Context first, then its resources: detaching a ring's buffer from a live context is fatal to the renderer. */
-static void drop_client(uint32_t c)
+static void drop_client(uint32_t c, int keep_mapped)
 {
-	uint32_t i;
+	uint32_t i, mapped = 0;
 	if (clients[c] == 2) virgl_renderer_context_destroy(c);
 	clients[c] = 1;
-	for (i = 1; i < VG_RES; i++) if (res[i].client == c) res_free(i);
+	for (i = 1; i < VG_RES; i++) if (res[i].client == c) {
+		if (!keep_mapped) res[i].maps = 0;
+		res_free(i);
+		mapped += res[i].client == c;
+	}
 	pthread_mutex_lock(&fence_lock);
 	for (i = 1; i < VG_FENCES; i++) if (fences[i].client == c) fences[i] = (struct fence){ 0 };
 	pthread_cond_broadcast(&fence_cond);
 	pthread_mutex_unlock(&fence_lock);
-	clients[c] = 0;
+	clients[c] = mapped ? 3 : 0;
+}
+
+static int do_unmap(uint32_t c, uint64_t id)
+{
+	uint32_t i;
+	if (!c || c >= VG_CLIENTS || !clients[c] || !id || id >= VG_RES || res[id].client != c || !res[id].maps) return -EINVAL;
+	if (--res[id].maps || !res[id].closed) return 0;	/* open: mapped here until its GEM_CLOSE, for the next XNUDRM_MAP */
+	res_free((uint32_t)id);
+	if (clients[c] != 3) return 0;
+	for (i = 1; i < VG_RES && res[i].client != c; i++) ;
+	if (i == VG_RES) clients[c] = 0;
+	return 0;
 }
 
 static int ptr_field(uint32_t plen, uint64_t off, uint64_t len)
@@ -204,7 +228,7 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 	}
 	case DRM_COMMAND_BASE + DRM_VIRTGPU_RESOURCE_INFO: {
 		struct drm_virtgpu_resource_info *a = (void *)p; NEED(*a);
-		if (!a->bo_handle || a->bo_handle >= VG_RES || res[a->bo_handle].client != c) return -ENOENT;
+		if (!a->bo_handle || a->bo_handle >= VG_RES || res[a->bo_handle].client != c || res[a->bo_handle].closed) return -ENOENT;
 		a->res_handle = a->bo_handle;
 		a->size = (uint32_t)res[a->bo_handle].size;
 		a->blob_mem = res[a->bo_handle].blob_mem;
@@ -215,7 +239,7 @@ static int do_ioctl(uint32_t c, uint32_t nr, uint8_t *p, uint32_t plen)
 		return 0;
 	case 0x09: {	/* DRM_IOCTL_GEM_CLOSE */
 		struct drm_gem_close *a = (void *)p; NEED(*a);
-		if (!a->handle || a->handle >= VG_RES || res[a->handle].client != c) return -EINVAL;
+		if (!a->handle || a->handle >= VG_RES || res[a->handle].client != c || res[a->handle].closed) return -EINVAL;
 		res_free(a->handle);
 		return 0;
 	}
@@ -271,7 +295,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 	size_t len = (h->arg1 + 4095) & ~(size_t)4095;
 	int r;
 
-	if (!rs || rs->client != c || !len) return -EINVAL;
+	if (!rs || rs->client != c || rs->closed || !len) return -EINVAL;
 	if (rs->blob_mem == VIRTGPU_BLOB_MEM_GUEST) return -EPERM;	/* the client's own pages */
 	if (!rs->va) {
 		void *va = NULL;
@@ -290,6 +314,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 	}
 	if (len > ((rs->maplen + 4095) & ~(uint64_t)4095)) return -EINVAL;
 	if ((r = xnudrmd_ranges(rs->va, len, (struct xnudrm_range *)out, &nr))) return r;
+	rs->maps++;
 	h->arg0 = id;	/* the map's id */
 	*outlen = nr * sizeof(struct xnudrm_range);
 	if (verbose) fprintf(stderr, "map: resource %u, %zu bytes, %u ranges, first pa %#llx\n", id, len, nr, (unsigned long long)((struct xnudrm_range *)out)->pa);
@@ -391,7 +416,7 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 	}
 
 	pthread_mutex_lock(&vg_lock);
-	int open = c && c < VG_CLIENTS && clients[c];
+	int open = c && c < VG_CLIENTS && clients[c] && clients[c] != 3;
 
 	switch (h->op) {
 	case XNUDRM_OPEN:
@@ -404,7 +429,7 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		break;
 	case XNUDRM_CLOSE:
 		if (!open) { st = -EBADF; break; }
-		drop_client(c);
+		drop_client(c, h->arg0 == 1);
 		if (verbose) fprintf(stderr, "close: client %u\n", c);
 		break;
 	case XNUDRM_IOCTL:
@@ -439,8 +464,8 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		if (verbose) fprintf(stderr, "guest blob: client %u resource %u, %llu bytes in %u ranges\n", c, id, (unsigned long long)size, nr);
 		break;
 	}
-	case XNUDRM_UNMAP:	/* the mapping stays until its resource goes (GEM_CLOSE) */
-		if (!open || !h->arg0 || h->arg0 >= VG_RES || res[h->arg0].client != c || !res[h->arg0].va) st = -EINVAL;
+	case XNUDRM_UNMAP:
+		st = do_unmap(c, h->arg0);
 		break;
 	default:
 		st = -ENOSYS;

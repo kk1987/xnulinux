@@ -20,6 +20,8 @@
 //   5 surfaceMap(surface id) -> (user address, size, first plane's offset)   the pages of a surface IOSurface gives the
 //                                                            process no address for (a protected one)
 //   6 surfaceUnmap(user address)
+// A task can map a mapping's pages again in the VM (the Metal plug-in does, for newBufferWithBytesNoCopy): Linux gets the
+// pages back (XNUDRM_UNMAP) when the last such mapping is gone, which may be after the unmap and after the client's close.
 // A guest blob's pages stay wired after its GEM_CLOSE, or its client's close, until the host holds none of them.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -28,6 +30,7 @@
 #include <IOKit/IOLocks.h>
 #include <mach/kmod.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <sys/errno.h>
 #include <libkern/copyio.h>
 #include <sys/kauth.h>
@@ -38,6 +41,8 @@ extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply
 // (0: none), and their end
 extern "C" uint64_t linux64_alias_map(const uint64_t *frames, uint64_t groups);
 extern "C" void linux64_alias_unmap(uint64_t alias, uint64_t groups);
+// handler(context) runs once no mapping of the descriptor's pages exists or can be made (xnu-patches/0050)
+extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *md, void (*handler)(void *), void *context);
 
 static constexpr unsigned kFastSlots = 8;
 static constexpr size_t kFastBufBytes = 64 * 1024;
@@ -203,6 +208,59 @@ static void wiringThread(void *, wait_result_t)
 	}
 }
 
+// A message without payload for a client; the reply's header into *reply.
+static long sendFor(uint32_t client, uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
+{
+	uint8_t *inBuf, *outBuf;
+	size_t outCap;
+	int slot = callAcquire(sizeof(xnudrm_hdr), sizeof(xnudrm_hdr), &inBuf, &outBuf, &outCap);
+	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
+	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = client, .arg0 = a0, .arg1 = a1 };
+	long n = hostcallBuf(inBuf, sizeof(*h), outBuf, outCap);
+	if (n >= 0) *reply = *(xnudrm_hdr *)outBuf;
+	callRelease(slot);
+	return n;
+}
+
+// Linux's pages behind a mapping. Two hold them: the client's slot, and the VM, which says when nothing maps them any more
+// (pagesUnmapped). The last to let go gives them back. The VM's word can come with locks held that a host call must not wait
+// under, so then a thread call does it.
+struct Pages { uint32_t client; int refs; uint64_t id, alias, groups; Pages *next; };
+static IOSimpleLock *gGoneLock;
+static Pages *gGone;
+static thread_call_t gGoneCall;
+
+static void pagesReturn(Pages *p)
+{
+	if (p->alias) linux64_alias_unmap(p->alias, p->groups);
+	xnudrm_hdr r;
+	long n = sendFor(p->client, XNUDRM_UNMAP, p->id, 0, &r);
+	if (n < 0 || r.status) IOLog("XnuDrm: unmap %llu of client %u failed (%ld, %d)\n", p->id, p->client, n, n < 0 ? 0 : r.status);
+	IOFreeType(p, Pages);
+}
+
+static bool pagesRelease(Pages *p) { return __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0; }
+
+static void pagesUnmapped(void *context)
+{
+	Pages *p = (Pages *)context;
+	if (!pagesRelease(p)) return;
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gGoneLock);
+	p->next = gGone;
+	gGone = p;
+	IOSimpleLockUnlockEnableInterrupt(gGoneLock, s);
+	thread_call_enter(gGoneCall);
+}
+
+static void pagesGone(thread_call_param_t, thread_call_param_t)
+{
+	IOInterruptState s = IOSimpleLockLockDisableInterrupt(gGoneLock);
+	Pages *p = gGone, *next;
+	gGone = nullptr;
+	IOSimpleLockUnlockEnableInterrupt(gGoneLock, s);
+	for (; p; p = next) { next = p->next; pagesReturn(p); }
+}
+
 class XnuDrm : public IOService {
 	OSDeclareDefaultStructors(XnuDrm)
 public:
@@ -213,8 +271,9 @@ class AGXDeviceUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(AGXDeviceUserClient)
 	task_t fTask = nullptr;
 	uint32_t fClient = 0;		// xnudrmd's client id (0: not open)
-	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; uint64_t alias, groups; };	// alias: the frames' alias pages (0: none)
-	IOLock *fLock = nullptr;	// fSlots, fBlobs
+	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; Pages *pages; };
+	IOLock *fLock = nullptr;	// fSlots, fBlobs, fClosed
+	bool fClosed = false;		// clientClose has dropped the slots: no new ones
 	Slot *fSlots = nullptr;
 	unsigned fNSlots = 0;
 	long simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply);
@@ -249,7 +308,9 @@ static bool bridgeInit()
 	gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
 	gFastLock = IOLockAlloc();
 	gWiringLock = IOLockAlloc();
-	if (!gIn || !gOut || !gFastLock || !gWiringLock) return false;
+	gGoneLock = IOSimpleLockAlloc();
+	gGoneCall = thread_call_allocate_with_options(pagesGone, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	if (!gIn || !gOut || !gFastLock || !gWiringLock || !gGoneLock || !gGoneCall) return false;
 	gFastFreeMask = 0;
 	for (unsigned i = 0; i < kFastSlots; i++) {
 		gFastIn[i] = (uint8_t *)IOMallocData(kFastBufBytes);
@@ -295,15 +356,7 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
 // A message without payload; the reply's header into *reply.
 long AGXDeviceUserClient::simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply)
 {
-	uint8_t *inBuf, *outBuf;
-	size_t outCap;
-	int slot = callAcquire(sizeof(xnudrm_hdr), sizeof(xnudrm_hdr), &inBuf, &outBuf, &outCap);
-	xnudrm_hdr *h = (xnudrm_hdr *)inBuf;
-	*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = op, .client = fClient, .arg0 = a0, .arg1 = a1 };
-	long n = hostcallBuf(inBuf, sizeof(*h), outBuf, outCap);
-	if (n >= 0) *reply = *(xnudrm_hdr *)outBuf;
-	callRelease(slot);
-	return n;
+	return sendFor(fClient, op, a0, a1, reply);
 }
 
 IOReturn AGXDeviceUserClient::doCall(IOExternalMethodArguments *a)
@@ -362,12 +415,12 @@ Wiring *AGXDeviceUserClient::takeBlob(uint64_t handle)
 	return w;
 }
 
-// The mapping of a slot, and what stood for its frames.
-static void slotDrop(IOMemoryMap *map, IOMemoryDescriptor *md, uint64_t alias, uint64_t groups)
+// The mapping of a slot, and its hold on the pages behind it.
+static void slotDrop(IOMemoryMap *map, IOMemoryDescriptor *md, Pages *pages)
 {
-	if (map) map->release();	// unmaps from the task before the alias pages or Linux let go of the frames
-	if (md) md->release();
-	if (alias) linux64_alias_unmap(alias, groups);
+	if (map) map->release();
+	if (md) md->release();	// with it, pagesUnmapped runs here if the task has not mapped the pages again
+	if (pagesRelease(pages)) pagesReturn(pages);
 }
 
 IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
@@ -399,6 +452,8 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 	uint64_t *frames = nullptr;
 	IOMemoryDescriptor *md = nullptr;
 	IOMemoryMap *map = nullptr;
+	Pages *pages = IOMallocType(Pages);	// waits, never fails
+	*pages = (Pages){ .client = fClient, .refs = 1, .id = id };
 	if (r->payload_len != avail || r->payload_len == 0 || (r->payload_len % sizeof(xnudrm_range)) != 0) ret = kIOReturnBadArgument;
 	for (uint32_t i = 0; ret == kIOReturnSuccess && i < nr; i++) {
 		if (!rg[i].len || ((rg[i].pa | rg[i].len) & 0xfff) || rg[i].len > (1ull << 36) - bytes) ret = kIOReturnBadArgument;
@@ -442,13 +497,24 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 		md = IOMemoryDescriptor::withAddressRanges(ranges, nr, opts, nullptr);
 		IOFreeData(ranges, nr * sizeof(IOAddressRange));
 	}
+	pages->alias = alias;
+	pages->groups = groups;
+	if (md) {
+		pages->refs = 2;
+		if (iokit_physical_descriptor_close_notify(md, pagesUnmapped, pages) != KERN_SUCCESS) {
+			pages->refs = 1;	// never mapped, then
+			ret = kIOReturnInternalError;
+		}
+	}
 	if (ret == kIOReturnSuccess && md) map = md->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapCopybackCache);
 	if (ret == kIOReturnSuccess && !map) ret = kIOReturnNoMemory;
 	unsigned i = 0;
 	if (ret == kIOReturnSuccess) {
 		IOLockLock(fLock);
 		for (i = 0; i < fNSlots && fSlots[i].map; i++) ;
-		if (i == fNSlots) {
+		if (fClosed) {
+			ret = kIOReturnNotOpen;
+		} else if (i == fNSlots) {
 			unsigned nn = fNSlots ? fNSlots * 2 : 64;
 			Slot *s = (Slot *)IOMallocZeroData(nn * sizeof(Slot));
 			if (s) {
@@ -458,13 +524,11 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 				ret = kIOReturnNoMemory;
 			}
 		}
-		if (ret == kIOReturnSuccess) fSlots[i] = (Slot){ id, map, md, alias, groups };
+		if (ret == kIOReturnSuccess) fSlots[i] = (Slot){ id, map, md, pages };
 		IOLockUnlock(fLock);
 	}
 	if (ret != kIOReturnSuccess) {
-		slotDrop(map, md, alias, groups);
-		xnudrm_hdr ur;
-		simple(XNUDRM_UNMAP, id, 0, &ur);
+		slotDrop(map, md, pages);
 		return ret;
 	}
 	a->scalarOutput[0] = map->getAddress();
@@ -485,9 +549,7 @@ IOReturn AGXDeviceUserClient::doUnmap(IOExternalMethodArguments *a)
 	}
 	IOLockUnlock(fLock);
 	if (!found.map) return kIOReturnBadArgument;
-	slotDrop(found.map, found.md, found.alias, found.groups);
-	xnudrm_hdr r;
-	simple(XNUDRM_UNMAP, id, 0, &r);
+	slotDrop(found.map, found.md, found.pages);
 	return kIOReturnSuccess;
 }
 
@@ -636,14 +698,15 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 IOReturn AGXDeviceUserClient::clientClose()
 {
 	IOLockLock(fLock);
+	fClosed = true;
 	for (unsigned i = 0; i < fNSlots; i++) {
-		if (fSlots[i].map) { slotDrop(fSlots[i].map, fSlots[i].md, fSlots[i].alias, fSlots[i].groups); fSlots[i] = (Slot){}; }
+		if (fSlots[i].map) { slotDrop(fSlots[i].map, fSlots[i].md, fSlots[i].pages); fSlots[i] = (Slot){}; }
 	}
 	for (unsigned i = 0; i < fNSurfaces; i++) OSSafeReleaseNULL(fSurfaces[i]);
 	IOLockUnlock(fLock);
 	if (fClient) {
 		xnudrm_hdr r;
-		simple(XNUDRM_CLOSE, 0, 0, &r);	// xnudrmd drops the client's mappings, fences and DRM file
+		simple(XNUDRM_CLOSE, 1, 0, &r);	// xnudrmd drops the client's fences and DRM file, and each mapping at its XNUDRM_UNMAP
 		fClient = 0;
 	}
 	for (unsigned i = 0; i < fNBlobs; i++) {

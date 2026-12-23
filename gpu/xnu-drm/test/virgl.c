@@ -169,6 +169,7 @@ static uint32_t xopen(void)
 	return R->client;
 }
 static int xclose(uint32_t c) { return rpc(XNUDRM_CLOSE, c, 0, 0, NULL, 0); }
+static int xclose_mapped(uint32_t c) { return rpc(XNUDRM_CLOSE, c, 1, 0, NULL, 0); }
 
 /* An ioctl's payload as libxnudrm lays it out: the struct, then what its pointers named, each rounded up to 8 bytes. */
 static uint8_t pl[1 << 20];
@@ -625,7 +626,14 @@ static void t_map(void)
 		EQ(n_unpin, u0);	/* the resource is still the client's: so are its pages */
 		uint8_t *r = kmap(c, h, size, NULL);	/* mapped again after an unmap: what was written is there */
 		CHECK(r && r[size - 1] == 0x5a && (size == 1 || r[0] == 1));
+		/* closed while two of its mappings are left (the third above, and this): the pages stay until the last goes */
 		EQ(gem_close(c, h), 0);
+		EQ(gem_close(c, h), -EINVAL);
+		CHECK(!kmap(c, h, size, NULL) && R->status == -EINVAL);
+		EQ(kunmap(c, id), 0);
+		EQ(n_unpin, u0);
+		CHECK(pinned((uintptr_t)p, 4096) && p[size - 1] == 0x5a);
+		EQ(kunmap(c, id), 0);
 		EQ(n_unpin, u0 + 1);
 		CHECK(!pinned((uintptr_t)p, 4096));
 		CHECK(msync(p, 4096, MS_ASYNC) && errno == ENOMEM);	/* unmapped in xnudrmd */
@@ -633,7 +641,25 @@ static void t_map(void)
 	}
 	uint32_t h = shm(c, 4096);
 	EQ(kunmap(c, h), -EINVAL);	/* never mapped */
-	EQ(xclose(c), 0);
+	/* a client closed with a mapping left: its number is not given out, and takes nothing but the unmap, until that is gone */
+	uint64_t left = 0;
+	uint8_t *p = kmap(c, h, 4096, &left);
+	MUST(p);
+	p[0] = 0x77;
+	EQ(xclose_mapped(c), 0);
+	CHECK(pinned((uintptr_t)p, 4096) && p[0] == 0x77);
+	EQ(xclose_mapped(c), -EBADF);
+	CHECK(!kmap(c, h, 4096, NULL) && R->status == -EBADF);
+	uint32_t other = xopen();
+	CHECK(other != c);
+	EQ(kunmap(other, left), -EINVAL);
+	EQ(kunmap(c, left), 0);
+	EQ(npins, 0);
+	EQ(kunmap(c, left), -EINVAL);
+	uint32_t again = xopen();
+	EQ(again, c);
+	EQ(xclose(again), 0);
+	EQ(xclose(other), 0);
 	EQ(npins, 0); EQ(n_refused, 0);
 }
 

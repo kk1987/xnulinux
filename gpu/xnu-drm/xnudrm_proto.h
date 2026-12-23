@@ -20,10 +20,11 @@
 
 enum xnudrm_op {
 	XNUDRM_OPEN = 1,	/* -> client (a new DRM file on the render node); arg0 = XNUDRM_VERSION */
-	XNUDRM_CLOSE,		/* client: closes the file, its mappings and fences */
+	XNUDRM_CLOSE,		/* client: closes the file, its mappings and fences; arg0 = 1: a mapping stays until its XNUDRM_UNMAP,
+				 * and the client's number is not given out again before the last one */
 	XNUDRM_IOCTL,		/* client, arg0 = Linux ioctl number; payload as above */
 	XNUDRM_MAP,		/* client, arg0 = GEM handle, arg1 = size -> arg0 = map id; payload: struct xnudrm_range[] */
-	XNUDRM_UNMAP,		/* client, arg0 = map id */
+	XNUDRM_UNMAP,		/* client, arg0 = map id; the pages are not Linux's to reuse before it */
 	XNUDRM_FENCE_WAIT,	/* client, arg0 = fence id, arg1 = timeout in ns (0: poll) -> status 0, -XNUDRM_ETIME */
 	XNUDRM_FENCE_CLOSE,	/* client, arg0 = fence id */
 	XNUDRM_GUEST_BLOB,	/* client; payload: struct xnudrm_range[], pages of the hosted system -> arg0 = GEM handle, arg1 = resource id */
