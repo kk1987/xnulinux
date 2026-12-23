@@ -428,7 +428,11 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
 
 /* ======================== Base Object ======================== */
 
-@interface XcmObject : NSObject
+@class XcmCommandBuffer;
+@interface XcmObject : NSObject {
+@public
+    __weak XcmCommandBuffer *_lastUse;   // a buffer or texture: the last one committed that uses it
+}
 @property (nonatomic, copy) NSString *label;
 @end
 @implementation XcmObject
@@ -2330,6 +2334,7 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 @public
     Xm2vDepthStencil *_handle;
     id _device;
+    BOOL _readsDepth, _writesDepth, _readsStencil, _writesStencil;
 }
 - (instancetype)initWithHandle:(Xm2vDepthStencil *)h device:(id)dev;
 @end
@@ -2340,6 +2345,10 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 }
 - (void)dealloc { if (_handle) { xm2v_depth_stencil_release(_handle); _handle = nullptr; } }
 - (id<MTLDevice>)device { return _device; }
+- (BOOL)readsDepth { return _readsDepth; }
+- (BOOL)writesDepth { return _writesDepth; }
+- (BOOL)readsStencil { return _readsStencil; }
+- (BOOL)writesStencil { return _writesStencil; }
 - (MTLResourceID)gpuResourceID { return MTLResourceID{}; }   // argument buffers of depth-stencil states are not built
 @end
 
@@ -3901,18 +3910,28 @@ static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { re
         if (!_handlersFired) [_scheduledHandlers addObject:[block copy]];
     }
 }
+// Metal gives each drawable a handler to call as it is presented. A drawable class of a program's own may call it
+// without a check (Parallels' AsyncDrawable), so it gets one, though nothing here waits for it.
+- (void)_willPresent:(id)drawable {
+    SEL add = sel_registerName("addPresentScheduledHandler:");
+    if ([drawable respondsToSelector:add])
+        ((void (*)(id, SEL, void (^)(id<MTLDrawable>)))objc_msgSend)(drawable, add, ^(id<MTLDrawable>) {});
+}
 // A drawable is shown once the frame drawn into it is in its surface: the handlers run after the command buffer's
 // IOSurface textures are flushed (_flushIOSurfacesOnce before _fireHandlersOnce)
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
     if (!drawable) return;
+    [self _willPresent:drawable];
     [self addCompletedHandler:^(id<MTLCommandBuffer>) { [drawable present]; }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
     if (!drawable) return;
+    [self _willPresent:drawable];
     [self addCompletedHandler:^(id<MTLCommandBuffer>) { [drawable presentAtTime:presentationTime]; }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
     if (!drawable) return;
+    [self _willPresent:drawable];
     [self addCompletedHandler:^(id<MTLCommandBuffer>) { [drawable presentAfterMinimumDuration:duration]; }];
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
@@ -4061,6 +4080,7 @@ static BOOL xcmFallbackCopiesDone(XcmCommandBuffer *cb) { @synchronized(cb) { re
         needsWait = (nSched || nComp || nDirty || nRet);
     }
     for (id res in retSnapshot) {
+        if ([res isKindOfClass:[XcmObject class]]) { @synchronized(res) { ((XcmObject *)res)->_lastUse = self; } }
         if ([res isKindOfClass:[XcmTexture class]]) [self _useSurface:((XcmTexture *)res)->_iosurface];
         XcmBuffer *xb = [res isKindOfClass:[XcmBuffer class]] ? (XcmBuffer *)res
                       : [res isKindOfClass:[XcmTexture class]] ? ((XcmTexture *)res)->_buffer : nil;
@@ -4545,6 +4565,7 @@ static BOOL xcmDev_supportsFamily(id, SEL, MTLGPUFamily family) {
 
 static id xcmDev_newCommandQueue(id self, SEL) NS_RETURNS_RETAINED;
 static id xcmDev_newCommandQueueMax(id self, SEL, NSUInteger) NS_RETURNS_RETAINED;
+static id xcmDev_newCommandQueueWithDescriptor(id self, SEL, id) NS_RETURNS_RETAINED;
 static id xcmDev_newBufferLen(id self, SEL, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
 static id xcmDev_newBufferBytes(id self, SEL, const void *, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
 static id xcmDev_newBufferNoCopy(id self, SEL, void *, NSUInteger, MTLResourceOptions, void (^)(void *, NSUInteger)) NS_RETURNS_RETAINED;
@@ -4836,9 +4857,14 @@ static NSArray<id<MTLBinding>> *xcmReflBindings(id list) {
 @interface XcmRenderPipelineReflection : MTLRenderPipelineReflection {
 @public
     NSArray<id<MTLBinding>> *_xVertex, *_xFragment, *_xTile;
+    NSData *_xVertexReturn, *_xFragmentReturn;   // of GLSL functions (XnuCpuMetalGL.h)
 }
 @end
 @implementation XcmRenderPipelineReflection
+- (NSData *)vertexPluginReturnData { return _xVertexReturn; }
+- (NSData *)fragmentPluginReturnData { return _xFragmentReturn; }
+- (NSDictionary *)performanceStatistics { return @{}; }
+- (uint64_t)usageFlags { return 0; }
 - (NSArray<id<MTLBinding>> *)vertexBindings { return _xVertex; }
 - (NSArray<id<MTLBinding>> *)fragmentBindings { return _xFragment; }
 - (NSArray<id<MTLBinding>> *)tileBindings { return _xTile; }
@@ -4852,9 +4878,13 @@ static NSArray<id<MTLBinding>> *xcmReflBindings(id list) {
 @interface XcmComputePipelineReflection : MTLComputePipelineReflection {
 @public
     NSArray<id<MTLBinding>> *_xBindings;
+    NSData *_xReturn;
 }
 @end
 @implementation XcmComputePipelineReflection
+- (NSData *)pluginReturnData { return _xReturn; }
+- (NSDictionary *)performanceStatistics { return @{}; }
+- (uint64_t)usageFlags { return 0; }
 - (NSArray<id<MTLBinding>> *)bindings { return _xBindings; }
 - (NSArray<MTLArgument *> *)arguments { return (NSArray<MTLArgument *> *)_xBindings; }
 @end
@@ -4925,6 +4955,10 @@ static id xcmDev_newCommandQueue(id self, SEL) {
     return q ? [[XcmQueue alloc] initWithHandle:q device:self] : nil;
 }
 static id xcmDev_newCommandQueueMax(id self, SEL, NSUInteger) {
+    return xcmDev_newCommandQueue(self, nullptr);
+}
+// Apple's OpenGL renderer (AppleMetalOpenGLRenderer) makes its queue this way only.
+static id xcmDev_newCommandQueueWithDescriptor(id self, SEL, id) {
     return xcmDev_newCommandQueue(self, nullptr);
 }
 static id xcmDev_newBufferLen(id self, SEL, NSUInteger length, MTLResourceOptions opts) {
@@ -5593,7 +5627,9 @@ static void xcmDev_newLibraryWithStitchedAsync(id self, SEL, MTLStitchedLibraryD
     id<MTLLibrary> lib = xcmDev_newLibraryWithStitched(self, nullptr, d, &err);
     if (handler) handler(lib, err);
 }
+#include "XnuCpuMetalGL.h"
 static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction> fn, NSError **error) {
+    fn = xcmDeviceFunction(self, fn);
     if (!gXm2vDevice || ![fn isKindOfClass:[XcmFunction class]] || !((XcmFunction *)fn)->_handle) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "Invalid function");
         return nil;
@@ -5643,6 +5679,8 @@ static void xcmCollectLinkedFunctions(MTLLinkedFunctions *linked,
 
 static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, MTLComputePipelineReflection **refl, NSError **error) {
     if (refl) *refl = nil;
+    id<MTLFunction> stated = desc.computeFunction, made = xcmDeviceFunction(self, stated);
+    if (made != stated) { desc = [desc copy]; desc.computeFunction = made; }
     if (!gXm2vDevice || !desc || ![desc.computeFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.computeFunction)->_handle) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "Invalid compute pipeline descriptor");
         return nil;
@@ -5687,6 +5725,7 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
     if (NSDictionary *r = xcmReflParse(reflJson)) {
         XcmComputePipelineReflection *x = [XcmComputePipelineReflection new];
         x->_xBindings = xcmReflBindings(r[@"bindings"]);
+        x->_xReturn = xcmGLReturnData(stated);
         if (xcmTraceOn())
             fprintf(stderr, "XCM newComputePSODesc reflection(%s): %s\n",
                     desc.computeFunction.name.UTF8String ?: "?", reflJson);
@@ -5731,6 +5770,17 @@ static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelin
 static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts,
                           MTLRenderPipelineReflection **refl, NSError **error) {
     if (refl) *refl = nil;
+    id<MTLFunction> statedVertex = desc.vertexFunction, statedFragment = desc.fragmentFunction;
+    id<MTLFunction> madeVertex = xcmDeviceFunction(self, statedVertex), madeFragment = xcmDeviceFunction(self, statedFragment);
+    if (statedFragment && !madeFragment) {
+        if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "GLSL fragment function");
+        return nil;
+    }
+    if (madeVertex != statedVertex || madeFragment != statedFragment) {
+        desc = [desc copy];
+        desc.vertexFunction = madeVertex;
+        desc.fragmentFunction = madeFragment;
+    }
     const bool wantRefl = xcmWantsReflection(opts, refl) && xcmRenderReflectedFn();
     char *reflJson = nullptr;
     auto makePSO = [&](const Xm2vRenderPipelineDesc *d) -> Xm2vRenderPipeline * {
@@ -5740,8 +5790,11 @@ static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelin
         Xm2vRenderPipeline *made = xcmRenderReflectedFn()(gXm2vDevice, d, (uint64_t)opts, &reflJson);
         // A reflection metal2vulkan cannot answer must not cost the pipeline: make it
         // without one, as before reflection was answered at all.
-        if (!made && xcmReflectionRefused())
+        if (!made && xcmReflectionRefused()) {
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no reflection (v=%{public}s f=%{public}s): %{public}s",
+                         desc.vertexFunction.name.UTF8String ?: "?", desc.fragmentFunction.name.UTF8String ?: "-", xm2v_last_error());
             made = xm2v_render_pipeline_new(gXm2vDevice, d);
+        }
         return made;
     };
     if (!gXm2vDevice || !desc || ![desc.vertexFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.vertexFunction)->_handle) {
@@ -5955,6 +6008,8 @@ static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelin
         x->_xVertex = xcmReflBindings(r[@"vertex"]);
         x->_xFragment = xcmReflBindings(r[@"fragment"]);
         x->_xTile = @[];
+        x->_xVertexReturn = xcmGLReturnData(statedVertex);
+        x->_xFragmentReturn = xcmGLReturnData(statedFragment);
         if (xcmTraceOn())
             fprintf(stderr, "XCM newRenderPSO reflection(v=%s,f=%s): %s\n",
                     desc.vertexFunction.name.UTF8String ?: "?", desc.fragmentFunction.name.UTF8String ?: "-", reflJson);
@@ -6017,7 +6072,16 @@ static id xcmDev_newDepthStencil(id self, SEL, MTLDepthStencilDescriptor *desc) 
     fillStencil(desc.frontFaceStencil, dsd.front_face_stencil);
     fillStencil(desc.backFaceStencil, dsd.back_face_stencil);
     Xm2vDepthStencil *ds = xm2v_depth_stencil_new(gXm2vDevice, &dsd);
-    return ds ? [[XcmDepthStencil alloc] initWithHandle:ds device:self] : nil;
+    if (!ds) return nil;
+    XcmDepthStencil *state = [[XcmDepthStencil alloc] initWithHandle:ds device:self];
+    state->_writesDepth = desc.isDepthWriteEnabled;
+    state->_readsDepth = desc.depthCompareFunction != MTLCompareFunctionAlways && desc.depthCompareFunction != MTLCompareFunctionNever;
+    for (MTLStencilDescriptor *s : {desc.frontFaceStencil, desc.backFaceStencil}) {
+        if (!s) continue;
+        state->_readsStencil |= s.stencilCompareFunction != MTLCompareFunctionAlways && s.stencilCompareFunction != MTLCompareFunctionNever;
+        state->_writesStencil |= s.writeMask && (s.stencilFailureOperation || s.depthFailureOperation || s.depthStencilPassOperation);
+    }
+    return state;
 }
 static id xcmDev_newEvent(id self, SEL) {
     if (!gXm2vDevice) return nil;
@@ -6354,6 +6418,7 @@ static Class createBackendDeviceClass(void) {
             {"resourcePatchingTypeForResourceType:", (IMP)xcmDev_zeroU1, "Q24@0:8Q16"},
             {"newCommandQueue", (IMP)xcmDev_newCommandQueue, "@16@0:8"},
             {"newCommandQueueWithMaxCommandBufferCount:", (IMP)xcmDev_newCommandQueueMax, "@24@0:8Q16"},
+            {"newCommandQueueWithDescriptor:", (IMP)xcmDev_newCommandQueueWithDescriptor, "@24@0:8@16"},
             {"newBufferWithLength:options:", (IMP)xcmDev_newBufferLen, "@32@0:8Q16Q24"},
             {"newBufferWithBytes:length:options:", (IMP)xcmDev_newBufferBytes, "@40@0:8^v16Q24Q32"},
             {"newBufferWithBytesNoCopy:length:options:deallocator:", (IMP)xcmDev_newBufferNoCopy, "@48@0:8^v16Q24Q32@?40"},

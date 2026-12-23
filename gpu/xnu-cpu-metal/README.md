@@ -71,6 +71,12 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - There is no sparse texture of 4 or 8 samples: its tile size is 0x0x0 and a sparse heap makes none. NVIDIA's driver
   gives its block half as wide and twice as high as the one it binds (64x64 for RGBA8 at 4 samples, where a bind covers
   128x32), on the host and through Venus alike, so that the mapping of one tile would land on parts of two.
+- Apple's OpenGL on Metal (`AppleMetalOpenGLRenderer.bundle`) runs on the device: the kext names it in the
+  accelerator service's property `IOGLBundleName`, without which OpenGL is Apple's software renderer. Its shaders arrive as GL IR;
+  `XnuCpuMetalGL.h` has Apple's `libGLDPlugin32023.dylib` turn them into AIR. Not there: the provoking vertex of flat
+  shading, line width, point size, primitive restart switched off, tessellation.
+- `presentDrawable:` must give the drawable a handler with `addPresentScheduledHandler:`, as Metal's own command buffer
+  does: Parallels' `AsyncDrawable` calls it without a check.
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
   `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).
