@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>xnulinux.bless-pvm</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/xnu-bless-pvm</string>
+	</array>
+	<key>WatchPaths</key>
+	<array>
+		<string>/Library/Preferences/Parallels/vmdirectorylist.desktop.xml</string>
+	</array>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>StandardOutPath</key>
+	<string>/tmp/xnu-bless-pvm.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/xnu-bless-pvm.log</string>
+</dict>
+</plist>

@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""In the hosted macOS, as the user who owns the virtual machines: gives every Parallels virtual machine of this user the
+settings it needs to run on KVM (README.md). xnulinux.bless-pvm.plist runs it whenever Parallels' list of virtual
+machines changes; run by hand it does the same. --check only says which machines lack the settings."""
+import argparse
+import json
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+PRLCTL = "/usr/local/bin/prlctl"
+FLAG = "devices.gic.hv_support"
+
+
+def prlctl(*args: str) -> str:
+    r = subprocess.run([PRLCTL, *args], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"prlctl {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def system_flags(config: str) -> list[str]:
+    # prlctl can set the flags but does not list them
+    return (ET.parse(config).getroot().findtext(".//SystemFlags") or "").split()
+
+
+def bless(vm: dict, check: bool) -> bool:
+    """True if the machine had to be changed."""
+    flags = system_flags(vm["Home path"])
+    if f"{FLAG}=1" in flags:
+        return False
+    if not check:
+        flags = [f for f in flags if f.partition("=")[0] != FLAG] + [f"{FLAG}=1"]
+        # 3D only along with the flag: a machine that has the flag is not touched again, so its owner can turn 3D off
+        prlctl("set", vm["ID"], "--system-flags", "\n".join(flags), "--3d-accelerate", "highest")
+    return True
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--check", action="store_true", help="change nothing; exit 1 if a machine lacks the settings")
+    check = p.parse_args().check
+    changed = failed = 0
+    for vm in json.loads(prlctl("list", "--all", "--info", "--json")):
+        name = vm.get("Name", vm.get("ID"))
+        try:
+            if bless(vm, check):
+                changed += 1
+                print(f"{name}: {'lacks the settings' if check else 'set'}"
+                      f"{'; takes effect at its next start' if not check and vm['State'] != 'stopped' else ''}", flush=True)
+        except (RuntimeError, OSError, ET.ParseError, KeyError) as e:
+            failed += 1
+            print(f"{name}: {e!r}", file=sys.stderr, flush=True)
+    return 1 if failed or (check and changed) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

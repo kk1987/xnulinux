@@ -31,6 +31,7 @@ None of it is Apple's, and every artifact comes with its source.
 | boot and service scripts | `scripts/xnulinux-boot.sh`, `install-service.sh`, `vm-install-fki-service.sh`, `vm-net-up.sh` | GPL-2.0-only | `xnulinux.service`, `xnulinux-fki.service`, `/etc/xnulinux.conf` |
 | A/B slots and disk tools | `scripts/xnulinux-slot`, `xnulinux-upgrade`, `xnulinux-mkimage`, `xnulinux-powerwash`, `xnulinux-export`, `build-slot.sh`, `ipsw-tool.py`; `tools/hosted/xnu-stage-slot.py`, `xnu-mkimage-guest.py`, `xnu_guest_fs.py`, `xnu-apfs/` | GPL-2.0-only | slot switching with a trial boot and rollback, in-place macOS upgrades, new disks, factory resets and export bundles (`docs/ab-upgrade.md`); the IPSW they read is Apple's and is downloaded by the user |
 | host shares | `tools/hosted/xnu-nfsd/` | MIT | a user-space NFSv3 server of the host user's directories (optional); built with Go; its Go modules (Apache-2.0, MPL-2.0, BSD, ISC) are fetched at build time, none kept here |
+| Parallels settings | `tools/hosted/xnu-parallels/` | GPL-2.0-only | gives Parallels Desktop's virtual machines the flag they need on KVM (optional) |
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
