@@ -12,11 +12,20 @@ if [ ! -x /usr/lib/llvm-21/bin/clang ]; then
 fi
 # p7zip-full is gone from Ubuntu 26.04 (no install candidate; 7zip provides 7z there): ask for it only where apt has it
 P7ZIP=; apt-cache policy p7zip-full 2>/dev/null | grep -q 'Candidate: [0-9]' && P7ZIP=p7zip-full
+# the running kernel's headers: a container (scripts/build-image) runs on its host's kernel, for which its apt may have none.
+# Nothing here is built against them; the modules are built on the host
+HEADERS=linux-headers-$(uname -r); apt-cache show "$HEADERS" >/dev/null 2>&1 || { echo "apt has no $HEADERS: not installed"; HEADERS=; }
 sudo -E apt-get install -y -qq build-essential autoconf automake libtool pkg-config git python3 python3-yaml python3-packaging \
   cmake ninja-build meson bison flex m4 unifdef tcsh pax libbsd-dev uuid-dev libssl-dev zlib1g-dev cpio xz-utils zstd llvm-21 clang-21 lld-21 \
-  libmd-dev linux-headers-$(uname -r) 7zip $P7ZIP >/dev/null
+  libmd-dev $HEADERS 7zip $P7ZIP >/dev/null
 mkdir -p ~/w && cd ~/w
-[ -d dvm ] || git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm
+# macOS-DroidVM at the commit xnu-patches/ is made for. Its kernel series goes on for its own hypervisor: later ones make
+# PSCI calls while the kernel starts, which here would go to the host's EL2
+DVM_COMMIT=524d27bf57ae92375aa39e3a81e11727c08973ff
+if [ ! -d dvm ]; then
+  rm -rf dvm.new; git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm.new
+  git -C dvm.new checkout -q "$DVM_COMMIT"; mv dvm.new dvm
+fi
 cd dvm
 python3 - <<'PY'
 p='scripts/setup-env.py'; s=open(p).read()

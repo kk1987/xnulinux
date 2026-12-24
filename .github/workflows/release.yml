@@ -28,10 +28,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq lzfse
-          dvm="$HOME/w/dvm"
-          mkdir -p "$(dirname "$dvm")"
-          git clone -q https://github.com/Droid-VM/macOS-DroidVM "$dvm"
-          git -C "$dvm" checkout -q 524d27bf57ae92375aa39e3a81e11727c08973ff
           macos() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' scripts/apple-kc/macos.json "$1"; }
           reference=$(mktemp -d)
           trap 'rm -rf "$reference"' EXIT

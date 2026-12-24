@@ -51,6 +51,14 @@ Update must stay off: it would revert or delete the slot snapshots (0032 refuses
   ```
   Without `BUILD_IMAGE` the kernel collection is built on the host itself, in the `~/w/dvm` tree `vm-xnu-build.sh`
   made there.
+  `BUILD_IMAGE` is for a host that is not Ubuntu. Make the image and, once, the tree in its home, from the repository's
+  root:
+  ```sh
+  docker build -t xnulinux-build --build-arg UID=$(id -u) scripts/build-image
+  mkdir -p /srv/xnulinux-build/home/w/poc  # as that UID (docker would make w/poc as root); about 6 GB when built
+  docker run --rm -v /srv/xnulinux-build/home:/home/builder -v "$PWD:/home/builder/w/poc" \
+    xnulinux-build bash /home/builder/w/poc/scripts/vm-xnu-build.sh
+  ```
 - blacktop's [`ipsw`](https://github.com/blacktop/ipsw) in `PATH` or in `BUILD_IMAGE`, for the kernelcache's IM4P and
   the AEA disk images' keys.
 - `xnu-nfsd` in `PATH`, the user-space NFSv3 server of `tools/hosted/xnu-nfsd` (`go build`, its README). The tools run
