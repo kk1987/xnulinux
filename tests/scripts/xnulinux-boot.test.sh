@@ -375,6 +375,8 @@ check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
 # ---- GPU_CPUS (XNU takes CPU 0 here: CPUS is 1)
 host; mkdir -p "$R/dev/dri"; : > "$R/dev/dri/renderD128"; echo GPU_CPUS=2-3 > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
 check 'GPU_CPUS: xnudrmd starts on these CPUs' [ $s = 0 -a "$(grep -c '^systemd-run .*CPUAffinity=2-3 .*/xnudrmd$' "$T/calls")" = 1 ]
+check "... with a directory for NVIDIA's shader cache" \
+  [ "$(grep -c '^systemd-run .*CacheDirectory=xnudrmd .*__GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd .*/xnudrmd$' "$T/calls")" = 1 ]
 for bad in 0,2 2-x; do
   host; echo "GPU_CPUS=$bad" > "$R/etc/xnulinux.conf"; boot; s=$?
   check "GPU_CPUS=$bad (one of XNU's CPUs, or no list): no boot, saying so" \

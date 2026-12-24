@@ -312,7 +312,10 @@ if [ "$GPU" = remote ]; then
 elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   make -s -C gpu/xnu-drm >/dev/null
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
-  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${GPU_CPUS:+-p CPUAffinity="$GPU_CPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+  # NVIDIA's driver keeps compiled pipelines on disk only where it has a directory, by default under HOME, which a system
+  # unit has not: without one, every process of the hosted system compiles its pipelines again (one of CoreAnimation's: 1.5 s)
+  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${GPU_CPUS:+-p CPUAffinity="$GPU_CPUS"} \
+    -p CacheDirectory=xnudrmd -p CacheDirectoryMode=0700 -p Environment=__GL_SHADER_DISK_CACHE_PATH=/var/cache/xnudrmd "$PWD/gpu/xnu-drm/xnudrmd"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 100); do
