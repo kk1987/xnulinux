@@ -210,6 +210,25 @@ void fki_thread_wake(void *thread)
 }
 EXPORT_SYMBOL(fki_thread_wake);
 
+struct fki_queued { struct workqueue_struct *wq; struct work_struct *work; };
+
+static void fki_queue_work_body(void *p)
+{
+	struct fki_queued *q = p;
+
+	if (q->wq)
+		queue_work(q->wq, q->work);
+	else
+		schedule_work(q->work);
+}
+
+void fki_queue_work(struct workqueue_struct *wq, struct work_struct *work)
+{
+	struct fki_queued q = { wq, work };
+
+	fki_wakes(fki_queue_work_body, &q);
+}
+
 /* fn runs with interrupts on and turns them off again; then, before the foreign kernel resumes, fki_fpsimd_forget */
 static void fki_runs_then_forget(void *p)
 {
@@ -750,7 +769,7 @@ long fki_file_sync_behind(void *file)
 	if (!fki_disk_wq)
 		return fki_file_sync(file);
 	WRITE_ONCE(fki_sync_behind_file, file);
-	queue_work(fki_disk_wq, &fki_sync_behind_work);	/* one still queued has not started: it covers this one too */
+	fki_queue_work(fki_disk_wq, &fki_sync_behind_work);	/* one still queued has not started: it covers this one too */
 	return 0;
 }
 EXPORT_SYMBOL(fki_file_sync_behind);
@@ -941,7 +960,7 @@ long fki_disk_submit(void *file, int op, fki_u64 off, fki_u64 tag,
 	if (op == FKI_DISK_WRITE)
 		atomic_inc(&fki_disk_writes_inflight);
 	INIT_WORK(&req->work, fki_disk_work_fn);
-	queue_work(fki_disk_wq, &req->work);
+	fki_queue_work(fki_disk_wq, &req->work);
 	return 0;
 }
 EXPORT_SYMBOL(fki_disk_submit);

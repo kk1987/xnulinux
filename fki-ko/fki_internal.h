@@ -5,6 +5,10 @@
 
 /* Run fn(arg) where Linux may run it (a Linux-compliant stack), keeping the caller's exception mask. */
 void fki_linux_runs_ext(void (*fn)(void *), void *arg);
+struct workqueue_struct;
+struct work_struct;
+/* queue_work(), or schedule_work() with no wq, on a stack of Linux's as it wakes a worker; interrupts stay as they are */
+void fki_queue_work(struct workqueue_struct *wq, struct work_struct *work);
 
 /* Architecture backend hooks (fki_arm64.c). */
 int fki_arch_init(void);

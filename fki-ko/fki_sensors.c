@@ -240,7 +240,7 @@ long fki_sensor_read(unsigned int index, struct fki_sensor *out)
 	stale = time_after(jiffies, fki_sensor_jiffies + HZ);
 	spin_unlock_irqrestore(&fki_sensor_lock, flags);
 	if (stale)
-		schedule_work(&fki_sensors_work);
+		fki_queue_work(NULL, &fki_sensors_work);
 	return 0;
 }
 EXPORT_SYMBOL(fki_sensor_read);
