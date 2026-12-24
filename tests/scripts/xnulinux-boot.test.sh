@@ -372,6 +372,15 @@ host; echo "SLOTS_CONF=$R/etc/none.conf" > "$R/etc/xnulinux.conf"; boot; s=$?
 check 'a SLOTS_CONF that does not exist: status 2, saying so, and no boot' \
   [ $s = 2 -a "$(grep -c 'SLOTS_CONF .* does not exist' "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
 
+# ---- GPU_CPUS (XNU takes CPU 0 here: CPUS is 1)
+host; mkdir -p "$R/dev/dri"; : > "$R/dev/dri/renderD128"; echo GPU_CPUS=2-3 > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
+check 'GPU_CPUS: xnudrmd starts on these CPUs' [ $s = 0 -a "$(grep -c '^systemd-run .*CPUAffinity=2-3 .*/xnudrmd$' "$T/calls")" = 1 ]
+for bad in 0,2 2-x; do
+  host; echo "GPU_CPUS=$bad" > "$R/etc/xnulinux.conf"; boot; s=$?
+  check "GPU_CPUS=$bad (one of XNU's CPUs, or no list): no boot, saying so" \
+    [ $s = 1 -a "$(grep -c "GPU_CPUS=$bad is not a list" "$T/out")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 10 ]
+done
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?

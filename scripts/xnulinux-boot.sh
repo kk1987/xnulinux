@@ -22,6 +22,8 @@
 #     ROOT_SNAPSHOT and CRYPTEX_UUID)  ROOT_SNAPSHOT (none: the APFS snapshot XNU roots from)  CRYPTEX_UUID (none: the APFS
 #     volume mounted at /System/Volumes/Preboot/Cryptexes)
 #   GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+#   GPU_CPUS (every CPU XNU does not take: Linux CPUs for xnudrmd and its render servers, as "18,19" or "18-19"; on a machine with
+#     big and little cores, big ones XNU leaves free)
 #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
 #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
 #   MLB  MODEL_NUMBER  REGION_INFO (the board serial, order number and region of / in the device tree; unset: none)
@@ -259,6 +261,22 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))")
   write_each "$MASK" '/proc/irq/*/smp_affinity'
   HOSTCPUS=$(python3 -c "print(','.join(str(c) for c in range($NCPU) if 0x${MASK//,/} >> c & 1))")
 fi
+# GPU_CPUS: only CPUs of HOSTCPUS, for the same reason
+if [ -n "${GPU_CPUS:-}" ]; then
+  python3 - "$GPU_CPUS" "$HOSTCPUS" <<'PY' || { echo "gpu: GPU_CPUS=$GPU_CPUS is not a list of CPUs that XNU leaves to Linux (${HOSTCPUS:-none})" >&2; exit 1; }
+import sys
+def cpus(s):
+    r = set()
+    for part in s.split(","):
+        a, _, b = part.partition("-")
+        r |= set(range(int(a), int(b or a) + 1))
+    return r
+try: ok = bool(cpus(sys.argv[1])) and cpus(sys.argv[1]) <= cpus(sys.argv[2])
+except ValueError: ok = False
+sys.exit(not ok)
+PY
+fi
+GPU_CPUS=${GPU_CPUS:-$HOSTCPUS}
 # XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
 # one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
 XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
@@ -294,7 +312,7 @@ if [ "$GPU" = remote ]; then
 elif [ "$GPU" != off ] && [ -e /dev/dri/renderD128 ]; then
   make -s -C gpu/xnu-drm >/dev/null
   # off XNU's CPUs, the render server it starts too: a thread woken on a CPU that XNU holds runs when XNU next calls the host
-  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
+  sudo systemd-run -q --unit xnudrmd --collect -p Before=xnulinux.service ${GPU_CPUS:+-p CPUAffinity="$GPU_CPUS"} "$PWD/gpu/xnu-drm/xnudrmd"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 100); do
