@@ -55,6 +55,10 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   asks a shared event for its `eventPort`, which there is not, and WindowServer aborts. A program that takes Apple4 and later at its word gets tile render pipelines and sparse textures
   with the limits below. A test of the whole device needs a program's own calls (`test/llama_compare.sh`,
   `test/mlx_compare.py`).
+- Matrix products (llama.cpp's `kernel_mul_mm`, MLX's `steel_gemm`) work on arrays of matrices in small loops. NVIDIA's
+  driver runs those at a quarter of the speed of the same code written out, so `patches/metal2vulkan/0017` unrolls them,
+  as far as the kernel stays small enough for the runtime to compile here. Change it with both tests at hand: a kernel
+  that comes out too large is refused, which only MLX's showed.
 - RenderBox's `uber_vertex` pipeline is refused. RenderBox draws with it until the pipelines for the shapes at hand are
   compiled, and it reads the pixel it writes across overlapping fragments of one draw, which NVIDIA's Vulkan driver does
   not order. Icons and the lock screen's clock came out filled and in blocks, and the icon cache kept them.
