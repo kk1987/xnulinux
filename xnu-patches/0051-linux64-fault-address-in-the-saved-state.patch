@@ -1,0 +1,25 @@
+From: xnulinux
+Subject: [PATCH] linux64: keep ESR and FAR of an exception from EL0 in the saved state
+
+locore's exception entry stores ESR_EL1 and FAR_EL1 in the thread's saved state. linux64_el0_dispatch gave them only
+to sleh_synchronous, so every reader of the saved state got zeros: a signal handler's si_addr and
+uc_mcontext->__es, and thread_get_state's ARM_EXCEPTION_STATE64. The JVM stops its threads with a load from a
+protected page and knows it by si_addr: with 0 it took each safepoint poll for a crash.
+---
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0c9df9b..1df044f 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -4081,6 +4081,12 @@ linux64_el0_dispatch(const uint64_t *x, uint64_t sp, uint64_t pc, uint64_t cpsr_
+ 			}
+ 		}
+ 	}
++	/*
++	 * As locore's SPILL_REGISTERS leaves them: a signal handler's si_addr and mcontext, thread_get_state's
++	 * ARM_EXCEPTION_STATE64 and crash reports read these. sleh_synchronous clears far where it is not valid.
++	 */
++	saved_state64(ss)->far = far;
++	saved_state64(ss)->esr = esr;
+ 	sleh_synchronous(thread->machine.contextData, esr, (vm_offset_t)far, false);
+ 	thread_exception_return();
+ }
