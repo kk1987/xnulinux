@@ -51,11 +51,22 @@ constexpr unsigned kEventInputMask = (1U << 9);   // LINUX64_EVENT_INPUT
 constexpr long noInputSource = -19;               // Linux's -ENODEV
 
 // Apple Magic Trackpad 2 / MacBookAir10,1 built-in SPI trackpad protocol constants.
+// The range of the positions the host writes.
 constexpr int32_t kMt2MaxX = 8134;
 constexpr int32_t kMt2MaxY = 5206;
 // Physical sensor dimensions in 0.01 mm units (121.0 mm x 76.0 mm: HP OmniBook X 14 Synaptics clickpad).
 constexpr uint32_t kMt2PhysWidth = 12100;
 constexpr uint32_t kMt2PhysHeight = 7600;
+// A report's position is in 0.02 mm from the center, y up; macOS adds 50 mm to y. The sensor region (report 0xD9, four
+// little-endian int16: left, bottom, right, top in 0.01 mm of macOS's coordinates) is the pad's own, so that its edges
+// are the edges macOS sees.
+constexpr int32_t kMt2HalfW = kMt2PhysWidth / 2;
+constexpr int32_t kMt2HalfH = kMt2PhysHeight / 2;
+constexpr int32_t kMt2CenterY = 5000;
+#define MT2_LE16(v) static_cast<uint8_t>(static_cast<uint16_t>(v) & 0xFFu), static_cast<uint8_t>(static_cast<uint16_t>(v) >> 8)
+#define MT2_SENSOR_REGION MT2_LE16(-kMt2HalfW), MT2_LE16(kMt2CenterY - kMt2HalfH), MT2_LE16(kMt2HalfW), MT2_LE16(kMt2CenterY + kMt2HalfH)
+// Two contacts at least this far apart (host units, 20 mm), and more so up and down than sideways: thumb and index.
+constexpr int32_t kMt2ThumbMinDy = kMt2MaxY * 20 / 76;
 constexpr unsigned kMt2MaxFingers = 10;
 
 constexpr uint8_t kTouchStateInactive = 0x0;
@@ -490,7 +501,7 @@ IOReturn XnuHIDDevice::setReport(IOMemoryDescriptor *report, IOHIDReportType rep
       case 0xC8: { const uint8_t b[] = {0x01, 0xC8, 0x00, 0x01, 0x00}; memcpy(resp, b, sizeof(b)); respLen = sizeof(b); break; }
       case 0xD9: {
         const uint8_t b[] = {0xD9, wLo, wHi, 0x00, 0x00, hLo, hHi, 0x00, 0x00,
-                             0x44, 0xE3, 0x52, 0xFF, 0xBD, 0x1E, 0xE4, 0x26};
+                             MT2_SENSOR_REGION};
         memcpy(resp, b, sizeof(b));
         respLen = sizeof(b);
         break;
@@ -599,7 +610,7 @@ IOReturn XnuHIDDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType rep
     }
     case 0xD9: {
       const uint8_t b[] = {0xD9, wLo, wHi, 0x00, 0x00, hLo, hHi, 0x00, 0x00,
-                           0x44, 0xE3, 0x52, 0xFF, 0xBD, 0x1E, 0xE4, 0x26};
+                           MT2_SENSOR_REGION};
       memcpy(buf, b, sizeof(b));
       len = sizeof(b);
       break;
@@ -618,7 +629,7 @@ IOReturn XnuHIDDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType rep
         0xA1, 0x00, 0x00, 0x05, 0x00, 0xFC, 0x01,
         0x11, 0x00,
         0xD9, wLo, wHi, 0x00, 0x00, hLo, hHi, 0x00, 0x00,
-        0x44, 0xE3, 0x52, 0xFF, 0xBD, 0x1E, 0xE4, 0x26,
+        MT2_SENSOR_REGION,
         0x7F, 0x00, 0x00, 0x00, 0x00,
       };
       memcpy(buf, b, sizeof(b));
@@ -794,6 +805,7 @@ class XnuInput : public IOService {
   void sendTouchscreen(const TsReport &rep);
   void touchscreenGeometry();
   uint8_t freeMt2Finger(unsigned slot) const;
+  void typeThumbPair();
   void sendMt2Bytes(const void *data, size_t len);
   static void onHostInputEvent(void *arg);
   static void pollThread(void *self, wait_result_t);
@@ -1124,11 +1136,37 @@ uint8_t XnuInput::freeMt2Finger(unsigned slot) const
   return kMt2FingerIndex;   // a sixth contact
 }
 
+// When the second of two contacts lands well above or below the first, the lower one is the thumb and the upper one the
+// index finger. With index and middle finger macOS drops a pinch whose lower finger moves less than the upper one. It
+// takes the change of the first contact's type.
+void XnuInput::typeThumbPair()
+{
+  MtSlot *pair[2] = {};
+  unsigned n = 0;
+  for (unsigned i = 0; i < kMt2MaxFingers; i++) {
+    if (!fMtSlots[i].active)
+      continue;
+    if (n == 2)
+      return;
+    pair[n++] = &fMtSlots[i];
+  }
+  if (n != 2 || (pair[0]->wasActive && pair[1]->wasActive))
+    return;
+  MtSlot *low = pair[0]->y > pair[1]->y ? pair[0] : pair[1], *high = low == pair[0] ? pair[1] : pair[0];
+  int32_t dx = (low->x > high->x ? low->x - high->x : high->x - low->x) * kMt2HalfW / kMt2MaxX;
+  int32_t dy = (low->y - high->y) * kMt2HalfH / kMt2MaxY;
+  if (low->y - high->y < kMt2ThumbMinDy || dy < dx)
+    return;
+  low->finger = kMt2FingerThumb;
+  high->finger = kMt2FingerIndex;
+}
+
 void XnuInput::trackpadReport()
 {
   if (!fTpDirty || !fTrackpad)
     return;
   fTpDirty = false;
+  typeThumbPair();
 
   AbsoluteTime now;
   uint64_t nowNs = 0;
@@ -1153,8 +1191,8 @@ void XnuInput::trackpadReport()
     int32_t sx = clampRange(s.x, 0, kMt2MaxX);
     int32_t sy = clampRange(s.y, 0, kMt2MaxY);
 
-    f.x = static_cast<int16_t>(sx - (kMt2MaxX / 2));
-    f.y = static_cast<int16_t>(-(sy - (kMt2MaxY / 2)));
+    f.x = static_cast<int16_t>(sx * kMt2HalfW / kMt2MaxX - kMt2HalfW / 2);
+    f.y = static_cast<int16_t>(kMt2HalfH / 2 - sy * kMt2HalfH / kMt2MaxY);
     f.finger = s.finger;
     f.angle = 0x4;   // pi/2
     f.identifier = static_cast<uint8_t>((i % 15) + 1);
