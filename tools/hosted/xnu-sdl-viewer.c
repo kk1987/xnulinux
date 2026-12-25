@@ -689,6 +689,7 @@ struct tp_slot {
 	int newly_down;
 	uint64_t down_ns;	/* monotonic_ns() of the frame the contact landed in */
 	enum tp_palm_state palm;
+	int pinch;		/* one of a wide pinch's two fingers (tp_wide_pinch), until lift */
 };
 
 /*
@@ -1961,10 +1962,31 @@ static const char *tp_palm_name(enum tp_palm_state p)
  *     and Cmd/Ctrl/Alt shortcuts) are suppressed until lift or an intentional post-DWT center drag.
  *  3. Edge exclusion zones: new contacts landing in the left/right edge_pct% strips are suppressed until they
  *     drag clearly into the center interior (with hysteresis, outside DWT).
+ * Two contacts landing at almost the same time far apart are a wide pinch, not a palm beside a pointing
+ * finger (that finger is near the middle). The edge zones let both through at once: one finger reaching macOS alone
+ * and moving makes the whole gesture a pointer motion. And a later MT_TOOL_PALM does not end them: the touchpad
+ * flags a finger resting on its top or bottom edge once it starts to move.
  * A physical click with no visible contact releases the most recently landed DWT/edge contact, the finger that
  * most likely clicked. Only that one: with a visible finger, or a second suppressed contact, also released, the
  * click would reach macOS with two fingers down and become a secondary click.
  */
+#define TP_PINCH_LAND_NS 100000000ULL		/* the two fingers of a pinch land within this */
+#define TP_PINCH_MIN_DX ((XNU_MT2_MAX_X * 85) / 121)	/* and at least 85 mm apart sideways, on the 121 mm pad */
+#define TP_PINCH_MIN_DY ((XNU_MT2_MAX_Y * 30) / 76)	/* or 30 mm up and down, of 76 */
+#define TP_PINCH_EDGE_DX ((XNU_MT2_MAX_X * 45) / 121)	/* on an edge strip also at most 45 mm sideways: a palm in the
+							 * corner is further from the pointing finger */
+
+static int tp_wide_pinch(const struct tp_slot *a, const struct tp_slot *b)
+{
+	uint64_t dt = a->down_ns > b->down_ns ? a->down_ns - b->down_ns : b->down_ns - a->down_ns;
+	int32_t dx = a->start_x > b->start_x ? a->start_x - b->start_x : b->start_x - a->start_x;
+	int32_t dy = a->start_y > b->start_y ? a->start_y - b->start_y : b->start_y - a->start_y;
+	int on_edge = a->palm == TP_PALM_EDGE || b->palm == TP_PALM_EDGE;
+
+	return dt <= TP_PINCH_LAND_NS &&
+	       (dx >= TP_PINCH_MIN_DX || (dy >= TP_PINCH_MIN_DY && (!on_edge || dx <= TP_PINCH_EDGE_DX)));
+}
+
 static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[TP_MAX_SLOTS],
 				 int button, uint64_t now_ns)
 {
@@ -1989,6 +2011,7 @@ static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[T
 		if (!s->active) {
 			s->palm = TP_PALM_NONE;
 			s->newly_down = 0;
+			s->pinch = 0;
 			continue;
 		}
 		if (s->newly_down) {
@@ -1996,6 +2019,7 @@ static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[T
 			s->start_y = s->y;
 			s->down_ns = now_ns;
 			s->newly_down = 0;
+			s->pinch = 0;
 			if (s->tool_type == MT_TOOL_PALM) {
 				s->palm = TP_PALM_HW;
 			} else if (in_dwt) {
@@ -2012,6 +2036,8 @@ static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[T
 			continue;
 		}
 
+		if (s->pinch)
+			continue;
 		if (s->tool_type == MT_TOOL_PALM) {
 			if (s->palm != TP_PALM_HW && tp->debug)
 				fprintf(stderr, "xnu-sdl-viewer: tp palm slot %d escalated to hw (x=%d y=%d)\n",
@@ -2042,6 +2068,20 @@ static void tp_palm_update_frame(const struct tp_ctx *tp, struct tp_slot slots[T
 						i, dx, dy);
 				s->palm = TP_PALM_NONE;
 			}
+		}
+	}
+	for (int i = 0; i < TP_MAX_SLOTS; i++) {
+		for (int j = i + 1; j < TP_MAX_SLOTS; j++) {
+			struct tp_slot *a = &slots[i], *b = &slots[j];
+			if (!a->active || !b->active || (a->pinch && b->pinch) ||
+			    (a->palm != TP_PALM_NONE && a->palm != TP_PALM_EDGE) ||
+			    (b->palm != TP_PALM_NONE && b->palm != TP_PALM_EDGE) || !tp_wide_pinch(a, b))
+				continue;
+			if (tp->debug)
+				fprintf(stderr, "xnu-sdl-viewer: tp slots %d, %d are a wide pinch (%d,%d %s and %d,%d %s)\n", i, j,
+					a->x, a->y, tp_palm_name(a->palm), b->x, b->y, tp_palm_name(b->palm));
+			a->pinch = b->pinch = 1;
+			a->palm = b->palm = TP_PALM_NONE;
 		}
 	}
 	if (!button)
