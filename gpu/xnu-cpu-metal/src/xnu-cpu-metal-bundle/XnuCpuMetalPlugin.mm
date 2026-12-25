@@ -1547,12 +1547,17 @@ static NSData *xcmExtractMetallibBitcode(NSData *data, const char *wanted, bool 
     return first;
 }
 
+// A stitching input's bitcode with its function constants set and under its specializedName. The name matters without
+// constants too: when two kernels in one graph have the same name, Core Image asks for the second as name_0, and with
+// the old name inside MTLCompiler reports a duplicated symbol (Photos' HDR stills stayed white).
 static NSData *xcmSpecializeFunctionBitcode(XcmFunction *fn, NSData *rawBc) {
-    if (!fn || !rawBc || !fn->_constantValues) return rawBc;
+    if (!fn || !rawBc) return rawBc;
+    bool renamed = fn->_name && fn->_sourceName && ![fn->_name isEqualToString:fn->_sourceName];
+    if (!fn->_constantValues && !renamed) return rawBc;
     MTLFunctionConstantValues *snap = [fn->_constantValues copy];
     NSArray *indexed = [snap respondsToSelector:@selector(newIndexedConstantArray)] ? [snap newIndexedConstantArray] : nil;
     NSArray *named = [snap respondsToSelector:@selector(newNamedConstantArray)] ? [snap newNamedConstantArray] : nil;
-    if (!indexed.count && !named.count) return rawBc;
+    if (!indexed.count && !named.count && !renamed) return rawBc;
 
     std::vector<uint8_t> cbuf;
     cbuf.resize(4, 0);
@@ -1573,12 +1578,12 @@ static NSData *xcmSpecializeFunctionBitcode(XcmFunction *fn, NSData *rawBc) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: stitch specialize: %lu named function constant(s) ignored for %{public}@",
                      (unsigned long)named.count, fn->_sourceName ?: fn->_name);
     }
-    if (!ccount) return rawBc;
+    if (!ccount && !renamed) return rawBc;
     memcpy(cbuf.data(), &ccount, 4);
 
     const char *fname = (fn->_sourceName ?: fn->_name).UTF8String;
     if (!fname || !*fname) return rawBc;
-    const char *specName = (fn->_name && ![fn->_name isEqualToString:fn->_sourceName]) ? fn->_name.UTF8String : nullptr;
+    const char *specName = renamed ? fn->_name.UTF8String : nullptr;
 
     // macOS 27 MTLCompilerObject::buildSpecializedFunctionRequest (request type 15).
     std::vector<uint8_t> req(0x140, 0);
