@@ -474,12 +474,19 @@ static int open_input(const char *path)
 }
 
 static pthread_mutex_t g_in_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Between SIGUSR1 and the reopening no thread may open /dev/xnu-input again: fki.ko could not be unloaded. Under
+ * g_in_lock. What is written meanwhile is dropped, the guest it was for has ended. */
+static int g_in_released;
 
 static void write_events(int *in_fd, const char *in_path, const struct xnu_ev *evs, size_t count)
 {
 	if (!count)
 		return;
 	pthread_mutex_lock(&g_in_lock);
+	if (g_in_released) {
+		pthread_mutex_unlock(&g_in_lock);
+		return;
+	}
 	if (*in_fd < 0) {
 		*in_fd = open_input(in_path);
 		if (*in_fd < 0) {
@@ -2805,6 +2812,33 @@ static void kwin_overlay_destroy(struct kwin_overlay *ko)
  * screen across the whole panel, so the device's range maps onto the guest's 0..32767. */
 static volatile sig_atomic_t g_ts_want_grab;
 static int g_ts_wake[2] = { -1, -1 };
+static int g_ts_out = -1;	/* the grab thread's /dev/xnu-input, under g_in_lock: SIGUSR1 closes it, ts_write() opens it again */
+
+static int ts_write(const struct xnu_ev *evs, size_t count)	/* 0, or -1: /dev/xnu-input does not open */
+{
+	int err = 0;
+
+	pthread_mutex_lock(&g_in_lock);
+	if (!g_in_released) {
+		if (g_ts_out < 0)
+			g_ts_out = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
+		if (g_ts_out < 0)
+			err = -1;
+		else if (count) {
+			ssize_t w = write(g_ts_out, evs, count * sizeof(evs[0]));
+			(void)w;
+		}
+	}
+	pthread_mutex_unlock(&g_in_lock);
+	return err;
+}
+
+static void ts_close_out(void)	/* with g_in_lock held */
+{
+	if (g_ts_out >= 0)
+		close(g_ts_out);
+	g_ts_out = -1;
+}
 
 static void ts_set_want_grab(int want)
 {
@@ -2862,15 +2896,16 @@ static void *ts_grab_thread(void *arg)
 	(void)arg;
 	char path[300];
 	int fd = ts_open_device(path, sizeof(path));
-	int out = open("/dev/xnu-input", O_WRONLY | O_CLOEXEC);
+	int out_err = ts_write(NULL, 0);
 	struct input_absinfo ax, ay;
-	if (fd < 0 || out < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0) {
+	if (fd < 0 || out_err || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 || ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0) {
 		fprintf(stderr, "xnu-sdl-viewer: touchscreen grab off: %s\n",
 			fd < 0 ? "no touchscreen device opens read-write" : "cannot open /dev/xnu-input");
 		if (fd >= 0)
 			close(fd);
-		if (out >= 0)
-			close(out);
+		pthread_mutex_lock(&g_in_lock);
+		ts_close_out();
+		pthread_mutex_unlock(&g_in_lock);
 		return NULL;
 	}
 	fprintf(stderr, "xnu-sdl-viewer: touchscreen grab ready on %s (%d..%d x %d..%d)\n", path, ax.minimum, ax.maximum,
@@ -2894,8 +2929,7 @@ static void *ts_grab_thread(void *arg)
 					active[i] = 0;
 				}
 				frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
-				ssize_t w = write(out, frame, n * sizeof(frame[0]));
-				(void)w;
+				ts_write(frame, n);
 				g_ts_grab_changes++;
 				n = 0;
 				int cur, cnt;
@@ -2936,8 +2970,7 @@ static void *ts_grab_thread(void *arg)
 					frame[n++] = (struct xnu_ev){ XNU_EV_TOUCHSCREEN, e->code, v };
 				} else if (e->type == EV_SYN && e->code == SYN_REPORT && n) {
 					frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
-					ssize_t w = write(out, frame, n * sizeof(frame[0]));
-					(void)w;
+					ts_write(frame, n);
 					n = 0;
 				}
 			}
@@ -2954,12 +2987,13 @@ static void *ts_grab_thread(void *arg)
 		}
 	if (n) {
 		frame[n++] = (struct xnu_ev){ EV_SYN, SYN_REPORT, 0 };
-		ssize_t w = write(out, frame, n * sizeof(frame[0]));
-		(void)w;
+		ts_write(frame, n);
 	}
 	fprintf(stderr, "xnu-sdl-viewer: touchscreen grab stopped: %s\n", path);
 	close(fd);
-	close(out);
+	pthread_mutex_lock(&g_in_lock);
+	ts_close_out();
+	pthread_mutex_unlock(&g_in_lock);
 	return NULL;
 }
 
@@ -4955,10 +4989,12 @@ int main(int argc, char **argv)
 				fb_fd = -1;
 			}
 			pthread_mutex_lock(&g_in_lock);
+			g_in_released = 1;
 			if (vi.in_fd >= 0) {
 				close(vi.in_fd);
 				vi.in_fd = -1;
 			}
+			ts_close_out();
 			pthread_mutex_unlock(&g_in_lock);
 			fprintf(stderr, "xnu-sdl-viewer: SIGUSR1: let go of the devices\n");
 			use_fb_events = 0;
@@ -4977,6 +5013,7 @@ int main(int argc, char **argv)
 				}
 			}
 			pthread_mutex_lock(&g_in_lock);
+			g_in_released = 0;
 			vi.in_fd = open_input(vi.in_path);
 			pthread_mutex_unlock(&g_in_lock);
 			fprintf(stderr, "xnu-sdl-viewer: the devices are open again: framebuffer %s, input %s\n",
