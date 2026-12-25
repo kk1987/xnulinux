@@ -63,7 +63,11 @@ constexpr uint8_t kTouchStateStart    = 0x3;   // NEAR | TRANSITION
 constexpr uint8_t kTouchStateActive   = 0x4;   // CONTACT
 constexpr uint8_t kTouchStateStop     = 0x7;   // CONTACT | NEAR | TRANSITION
 constexpr uint8_t kMt2FingerUndefined = 0;
+constexpr uint8_t kMt2FingerThumb     = 1;
 constexpr uint8_t kMt2FingerIndex     = 2;
+constexpr uint8_t kMt2FingerMiddle    = 3;
+constexpr uint8_t kMt2FingerRing      = 4;
+constexpr uint8_t kMt2FingerLittle    = 5;
 
 struct __attribute__((packed)) Mt2Finger {
   int16_t x : 13;
@@ -737,6 +741,7 @@ struct MtSlot {
   int32_t trackingId = -1;
   int32_t x = 0, y = 0;
   uint8_t major = 0, minor = 0, pressure = 0;
+  uint8_t finger = kMt2FingerIndex;   // Mt2Finger's type, kept from landing to lift
   bool active = false;
   bool wasActive = false;
   bool released = false;
@@ -788,6 +793,7 @@ class XnuInput : public IOService {
   void touchscreenReport();
   void sendTouchscreen(const TsReport &rep);
   void touchscreenGeometry();
+  uint8_t freeMt2Finger(unsigned slot) const;
   void sendMt2Bytes(const void *data, size_t len);
   static void onHostInputEvent(void *arg);
   static void pollThread(void *self, wait_result_t);
@@ -941,6 +947,8 @@ void XnuInput::event(const Event &e)
       case absMtTrackingId: {
         MtSlot &s = fMtSlots[fCurSlot];
         if (e.value >= 0) {
+          if (!s.active)
+            s.finger = freeMt2Finger(fCurSlot);
           s.trackingId = e.value;
           s.active = true;
           s.released = false;
@@ -1099,6 +1107,23 @@ void XnuInput::sendMt2Bytes(const void *data, size_t len)
   }
 }
 
+// A finger type no other contact has, for the contact landing in slot. macOS does not pinch with two contacts of the
+// same type more than about 44 mm apart: closing them moves the pointer. The host's touchpad does not tell fingers
+// apart, so the types go by landing order.
+uint8_t XnuInput::freeMt2Finger(unsigned slot) const
+{
+  unsigned used = 0;
+  for (unsigned i = 0; i < kMt2MaxFingers; i++)
+    if (i != slot && (fMtSlots[i].active || fMtSlots[i].released))
+      used |= 1u << fMtSlots[i].finger;
+  static const uint8_t order[] = {kMt2FingerIndex, kMt2FingerMiddle, kMt2FingerThumb, kMt2FingerRing,
+                                  kMt2FingerLittle};
+  for (uint8_t type : order)
+    if (!(used & (1u << type)))
+      return type;
+  return kMt2FingerIndex;   // a sixth contact
+}
+
 void XnuInput::trackpadReport()
 {
   if (!fTpDirty || !fTrackpad)
@@ -1130,7 +1155,7 @@ void XnuInput::trackpadReport()
 
     f.x = static_cast<int16_t>(sx - (kMt2MaxX / 2));
     f.y = static_cast<int16_t>(-(sy - (kMt2MaxY / 2)));
-    f.finger = kMt2FingerIndex;
+    f.finger = s.finger;
     f.angle = 0x4;   // pi/2
     f.identifier = static_cast<uint8_t>((i % 15) + 1);
 
