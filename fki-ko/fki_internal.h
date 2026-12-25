@@ -14,6 +14,9 @@ void fki_queue_work(struct workqueue_struct *wq, struct work_struct *work);
 int fki_arch_init(void);
 void fki_arch_exit(void);
 void fki_arch_linux_runs(void (*fn)(void *), void *arg);
+/* This CPU's registers that the foreign kernel set once and Linux sets anew when the CPU comes back up. */
+unsigned long fki_arch_pm_save(void);
+void fki_arch_pm_restore(unsigned long saved);
 void fki_fpsimd_forget(void);
 
 /* The page of the foreign kernel's contiguous memory at pa, with a reference; NULL for any other address. */

@@ -934,6 +934,23 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 	fki_run_on_stack(fki_alt_call_body, &c, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
 }
 
+/*
+ * CNTKCTL_EL1 is what the foreign kernel sets on each of its CPUs at its start (XNU: EL0 may read CNTPCT_EL0, which
+ * Linux denies) and the world switch leaves alone. A deep suspend takes the secondary CPUs down, and
+ * arch_timer_starting_cpu() clears the bit when they come up: a process that had been reading the counter then died of
+ * SIGILL. The boot CPU keeps the register (arch_timer_cpu_pm_notify()), and so does every CPU in s2idle.
+ */
+unsigned long fki_arch_pm_save(void)
+{
+	return read_sysreg(cntkctl_el1);
+}
+
+void fki_arch_pm_restore(unsigned long saved)
+{
+	write_sysreg(saved, cntkctl_el1);
+	isb();
+}
+
 static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }
 
 int fki_cpu_mpidr(int cpu, fki_u64 *mpidr)

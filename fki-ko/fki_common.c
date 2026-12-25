@@ -1131,6 +1131,7 @@ static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
 static void fki_pm_park_body(void *p)
 {
 	int cpu = raw_smp_processor_id();
+	unsigned long saved = fki_arch_pm_save();
 
 	(void)p;
 	local_irq_enable();
@@ -1161,6 +1162,7 @@ static void fki_pm_park_body(void *p)
 	atomic_dec(&fki_pm_parked);
 	preempt_disable();
 	local_irq_disable();
+	fki_arch_pm_restore(saved);
 }
 
 void fki_pm_park_cpu(void)
