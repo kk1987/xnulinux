@@ -21,7 +21,7 @@ their install names change (otherwise their first page fails validation in every
 | `com.apple.iokit.IOStorageFamily`, `HFSEncodings`, `hfs` | PureDarwin (Apple's open-source projects) | |
 | `com.apple.iokit.IONetworkingFamily` | Apple open-source `IONetworkingFamily-188` (APSL-2.0) | |
 | `com.apple.kext.triggers` | Apple open-source `autofs-322` (CDDL-1.0 / APSL-2.0) | |
-| `com.apple.filesystems.nfs` | Apple open-source `NFS-343.100.5` (APSL-2.0 / BSD; NFSv2/v3/v4.0 client VFS) | |
+| `com.apple.filesystems.nfs` | Apple open-source `NFS-343.100.5` (APSL-2.0 / BSD; NFSv2/v3/v4.0 client VFS), with the patches in `kexts/free/nfs/` | |
 
 Every kext compiled by `scripts/free-kc/kcc.py` (including the free corecrypto kext) is built from source as arm64e with
 this kernel's compile flags except for the ISA target flags in `scripts/darwin-target-flags.txt`, and linked into the

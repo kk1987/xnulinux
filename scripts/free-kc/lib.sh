@@ -8,7 +8,7 @@
 #   kernel_framework   this kernel's Kernel.framework ($KF), what kcc.py --kext-view builds against: xnu installhdrs into
 #                      objects of its own (k27h-*) when it is not there yet
 #   nfs_kexts          com.apple.kext.triggers and com.apple.filesystems.nfs, compiled from Apple's open-source autofs and
-#                      NFS, with their descriptions $O/specs/triggers.json and $O/specs/nfs.json
+#                      NFS (patched: kexts/free/nfs), with their descriptions $O/specs/triggers.json and $O/specs/nfs.json
 # Nothing here changes the caller's shell options; a failed step fails as the caller's set -e has it.
 FREE_KC_POC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 DVM=${DVM:-$HOME/w/dvm}; W=${FREE_KC_WORK:-$HOME/w/free-kc}
@@ -42,6 +42,8 @@ kernel_framework() {
 nfs_kexts() {
 	fetch "$AUTOFS_URL" "$AUTOFS_REV" "$S/autofs" /triggers/ /headers/ /mig/
 	fetch "$NFS_URL" "$NFS_REV" "$S/nfs" /kext/
+	git -C "$S/nfs" checkout -q -f "$NFS_REV"	# without the patches of the last build
+	git -C "$S/nfs" apply "$FREE_KC_POC"/kexts/free/nfs/*.patch
 	kernel_framework
 	# com.apple.kext.triggers (autofs-322): what nfs depends on; its MIG client stubs from autofs_prot.defs, preprocessed
 	# with the kernel's own compiler

@@ -1,0 +1,98 @@
+From: xnulinux
+Subject: [PATCH] nfs: inactive does not wait for a busy open file with n_openlock held
+
+nfs_vnop_inactive walked the node's open files with n_openlock held and waited in nfs_open_file_set_busy for one that
+another thread had busy. If the vnode became active again meanwhile, that thread is in nfs_vnop_open: it keeps the open
+file and the open owner busy over the OPEN, and nfs4_open_rpc_internal then takes n_openlock to store the delegation. The
+two wait for each other, every other open of the same user waits for the open owner, and state recovery waits for the
+in-use count both hold, so the whole mount hangs until the thread in inactive is killed. It happens right after a state
+recovery, which holds back both threads and then lets them go together.
+---
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+index 6f9471e..51fe020 100644
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -2497,6 +2497,36 @@ nfs_open_file_set_busy(struct nfs_open_file *nofp, thread_t thd)
+ 	return error;
+ }
+ 
++/*
++ * Mark an open file as busy if no other thread has it busy, without waiting:
++ * EBUSY if one has.  For callers that hold n_openlock, which the thread that
++ * has the open file busy may need before it can clear the flag.
++ */
++int
++nfs_open_file_try_set_busy(struct nfs_open_file *nofp, thread_t thd)
++{
++	struct nfsmount *nmp;
++	int error = 0;
++
++	nmp = nofp->nof_owner->noo_mount;
++	if (nfs_mount_gone(nmp)) {
++		return ENXIO;
++	}
++
++	lck_mtx_lock(&nofp->nof_lock);
++	if ((nofp->nof_flags & NFS_OPEN_FILE_BUSY) && (nofp->nof_busyowner != current_thread())) {
++		error = nfs_sigintr(nmp, NULL, thd, 0);
++		if (!error) {
++			error = EBUSY;
++		}
++	} else {
++		nfs_open_file_busy_ref(nofp);
++	}
++	lck_mtx_unlock(&nofp->nof_lock);
++
++	return error;
++}
++
+ /*
+  * Clear the busy flag on an open file and wake up anyone waiting
+  * to mark it busy.
+diff --git a/kext/nfs_node.c b/kext/nfs_node.c
+index 3675aa0..faf471d 100644
+--- a/kext/nfs_node.c
++++ b/kext/nfs_node.c
+@@ -650,6 +650,7 @@ nfs_vnop_inactive(
+ 	struct componentname cn;
+ 	struct nfsmount *nmp;
+ 	mount_t mp;
++	struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+ 
+ 	if (vp == NULL) {
+ 		panic("nfs_vnop_inactive: vp == NULL");
+@@ -691,7 +692,21 @@ restart:
+ 	}
+ 
+ 	TAILQ_FOREACH(nofp, &np->n_opens, nof_link) {
+-		filebusyerror = nfs_open_file_set_busy(nofp, vfs_context_thread(ctx));
++		filebusyerror = nfs_open_file_try_set_busy(nofp, vfs_context_thread(ctx));
++		if (filebusyerror == EBUSY) {
++			/*
++			 * The vnode became active again and another thread is
++			 * opening the file.  That thread may need n_openlock to
++			 * finish (nfs4_open_rpc_internal() does), and state recovery
++			 * needs the in-use count to drop, so wait with neither held.
++			 */
++			lck_mtx_unlock(&np->n_openlock);
++			if (inuse) {
++				nfs_mount_state_in_use_end(nmp, 0);
++			}
++			msleep(&np->n_opens, NULL, PZERO - 1, "nfs_inactive_busy", &ts);
++			goto restart;
++		}
+ 		if (filebusyerror) {
+ 			NP(np, "nfs_vnop_inactive: open file busy %d", filebusyerror);
+ 			continue;
+diff --git a/kext/nfs_client.h b/kext/nfs_client.h
+index 5ec7490..75462e4 100644
+--- a/kext/nfs_client.h
++++ b/kext/nfs_client.h
+@@ -581,6 +581,7 @@ int     nfs_open_file_find(nfsnode_t, struct nfs_open_owner *, struct nfs_open_f
+ int     nfs_open_file_find_internal(nfsnode_t, struct nfs_open_owner *, struct nfs_open_file **, uint32_t, uint32_t, int);
+ void    nfs_open_file_destroy(struct nfs_open_file *);
+ int     nfs_open_file_set_busy(struct nfs_open_file *, thread_t);
++int     nfs_open_file_try_set_busy(struct nfs_open_file *, thread_t);
+ void    nfs_open_file_clear_busy(struct nfs_open_file *);
+ void    nfs_open_file_add_open(struct nfs_open_file *, uint32_t, uint32_t, int);
+ void    nfs_open_file_remove_open_find(struct nfs_open_file *, uint32_t, uint32_t, uint8_t *, uint8_t *, int *);
