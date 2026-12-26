@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FFmpeg CUDA NVDEC decoder + macOS 27.3 VideoToolbox paravirtualization decoder host.
+// macOS 27.3 VideoToolbox paravirtualization decoder host on NVDEC: nvdec.cpp for H.264 and HEVC, FFmpeg for VP9
+// and AV1.
 #include "video_host.h"
 #include "foreign_mem.h"
+#include "nvdec.h"
 
 #include <algorithm>
 #include <chrono>
@@ -9,7 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <map>
 #include <thread>
 
 extern "C" {
@@ -406,7 +407,6 @@ static enum AVPixelFormat pickCudaFormat(AVCodecContext *, const enum AVPixelFor
 struct WorkItem {
     enum Kind { Frame, Finish, Invalidate } kind = Frame;
     int64_t token = 0;
-    uint64_t seqId = 0;
     uint64_t reqId = 0;
     uint32_t flags = 0;
     uint32_t msgType = 0;
@@ -418,84 +418,7 @@ struct WorkItem {
     std::vector<uint8_t> sample;
 };
 
-// Quick uncompressed header check: false only for standalone invisible VP9 frames (show_frame==0).
-bool vp9PacketShowsFrame(const uint8_t *p, uint32_t n) {
-    if (!p || !n) return true;
-    auto checkOne = [](const uint8_t *d, uint32_t sz) -> bool {
-        if (!d || !sz) return true;
-        uint32_t bp = 0;
-        auto bit = [&]() -> int {
-            if ((bp >> 3) >= sz) return -1;
-            int v = (d[bp >> 3] >> (7u - (bp & 7u))) & 1u;
-            ++bp;
-            return v;
-        };
-        if (bit() != 1 || bit() != 0) return true; // frame_marker != 2
-        int pLo = bit(), pHi = bit();
-        if (pLo < 0 || pHi < 0) return true;
-        if ((pLo | (pHi << 1)) == 3) (void)bit();
-        int showExisting = bit();
-        if (showExisting < 0) return true;
-        if (showExisting) return true;
-        int ftype = bit(), showFrame = bit();
-        if (ftype < 0 || showFrame < 0) return true;
-        return showFrame != 0;
-    };
-    const uint8_t marker = p[n - 1];
-    if ((marker & 0xe0u) == 0xc0u) {
-        const uint32_t bps = ((marker >> 3) & 3u) + 1u;
-        const uint32_t cnt = (marker & 7u) + 1u;
-        const uint32_t idxSz = 2u + cnt * bps;
-        if (n > idxSz && p[n - idxSz] == marker) {
-            const uint8_t *idx = p + (n - idxSz + 1u);
-            uint32_t off = 0;
-            bool anyShown = false;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                uint32_t sz = 0;
-                for (uint32_t b = 0; b < bps; ++b) sz |= uint32_t(idx[i * bps + b]) << (8u * b);
-                if (off + sz > n - idxSz) return true;
-                if (checkOne(p + off, sz)) anyShown = true;
-                off += sz;
-            }
-            return anyShown;
-        }
-    }
-    return checkOne(p, n);
-}
-
-// Quick OBU walk: false only for AV1 temporal units with frame OBUs that all have show_frame==0.
-bool av1PacketShowsFrame(const uint8_t *p, uint32_t n) {
-    if (!p || !n) return true;
-    uint32_t at = 0;
-    bool hasFrame = false, anyShown = false, reducedStill = false;
-    while (at < n) {
-        const uint8_t hdr = p[at++];
-        if (hdr & 0x80u) return true;
-        const uint32_t type = (hdr >> 3) & 0x0fu;
-        const bool ext = (hdr & 0x04u) != 0;
-        const bool hasSize = (hdr & 0x02u) != 0;
-        if (ext) { if (at >= n) return true; ++at; }
-        uint64_t sz = n - at;
-        if (hasSize) {
-            sz = 0; unsigned shift = 0; bool done = false;
-            for (unsigned i = 0; i < 8 && at < n; ++i) {
-                uint8_t b = p[at++];
-                sz |= uint64_t(b & 0x7fu) << shift;
-                if (!(b & 0x80u)) { done = true; break; }
-                shift += 7;
-            }
-            if (!done || sz > n - at) return true;
-        }
-        if (type == 1u && sz > 0) reducedStill = (p[at] & 0x08u) != 0;
-        else if (type == 3u || type == 6u) {
-            hasFrame = true;
-            if (reducedStill || (sz > 0 && ((p[at] & 0x80u) || (p[at] & 0x10u)))) anyShown = true;
-        }
-        at += uint32_t(sz);
-    }
-    return !hasFrame || anyShown;
-}
-
+// What the completion of a sample needs after its data is decoded.
 struct PendingFrameMeta {
     int64_t token = 0;
     uint64_t reqId = 0;
@@ -532,7 +455,6 @@ public:
     FragmentAssembler frag;
 
     std::deque<WorkItem> queue;
-    uint64_t nextSeqId = 1;
     uint64_t nextHostReq = 100;
     bool firstPacketSent = false;
 
@@ -545,9 +467,9 @@ public:
     uint8_t replyUuid[16] = {};
     ResolvedSurface replySurface;
 
-    AVCodecContext *avctx = nullptr;
+    std::unique_ptr<NvdecDecoder> nvdec; // H.264, HEVC
+    AVCodecContext *avctx = nullptr;     // VP9, AV1
     std::thread worker;
-    std::map<uint64_t, PendingFrameMeta> inflight;
 
     uint64_t framesIn = 0, framesOut = 0;
 
@@ -613,11 +535,12 @@ public:
     bool openDecoder(const DecFormat &fmt) {
         const CodecCaps *caps = findDecoderCaps(fmt.codec);
         if (!caps) return false;
+        if (fmt.codec == cc("avc1") || fmt.codec == cc("hvc1")) {
+            nvdec = createNvdecDecoder(engine->cudaCtx(), fmt.codec == cc("hvc1"), fmt.bitDepth, fmt.extradata);
+            return nvdec != nullptr;
+        }
         const AVCodec *codec = avcodec_find_decoder_by_name(caps->ffDecoderName);
-        if (!codec) codec = avcodec_find_decoder(
-            fmt.codec == cc("avc1") ? AV_CODEC_ID_H264 :
-            fmt.codec == cc("hvc1") ? AV_CODEC_ID_HEVC :
-            fmt.codec == cc("vp09") ? AV_CODEC_ID_VP9 : AV_CODEC_ID_AV1);
+        if (!codec) codec = avcodec_find_decoder(fmt.codec == cc("vp09") ? AV_CODEC_ID_VP9 : AV_CODEC_ID_AV1);
         if (!codec) return false;
 
         avctx = avcodec_alloc_context3(codec);
@@ -630,7 +553,6 @@ public:
             avctx->hw_device_ctx = av_buffer_ref(engine->cudaCtx());
         }
 
-        // Supply MP4/QuickTime extradata for H.264 (avcC), HEVC (hvcC), and AV1 (av1C).
         // VP9 carries headers in-band; do not pass vpcC as extradata.
         if (fmt.codec != cc("vp09") && !fmt.extradata.empty()) {
             avctx->extradata = static_cast<uint8_t *>(
@@ -691,17 +613,41 @@ public:
         return acked && !rErr;
     }
 
-    bool deliverDecodedFrame(AVFrame *hwOrSw, AVFrame *swScratch) {
-        const uint64_t seqId = uint64_t(hwOrSw->pts);
-        auto it = inflight.find(seqId);
-        if (it == inflight.end()) {
-            // Fallback: match oldest inflight if decoder didn't preserve pts
-            if (inflight.empty()) return true;
-            it = inflight.begin();
-        }
-        PendingFrameMeta meta = std::move(it->second);
-        inflight.erase(it);
+    // Decodes one sample into `out`: 1 with its picture, 0 if it shows none, -1 on error. No codec holds a
+    // picture back here, so what the sample shows is out before the next sample goes in.
+    int decodeSample(const std::vector<uint8_t> &sample, AVPacket *pkt, AVFrame *hwFrame, AVFrame *out) {
+        if (nvdec) return nvdec->decode(sample.data(), sample.size(), out);
 
+        // If the first AV1 packet lacks a Sequence Header OBU and av1C carried configOBUs, prepend them.
+        const size_t prefix = firstPacketSent ? 0 : format.av1ConfigObus.size();
+        firstPacketSent = true;
+        av_packet_unref(pkt);
+        if (av_new_packet(pkt, int(prefix + sample.size())) < 0) return -1;
+        if (prefix) memcpy(pkt->data, format.av1ConfigObus.data(), prefix);
+        memcpy(pkt->data + prefix, sample.data(), sample.size());
+        const int sent = avcodec_send_packet(avctx, pkt);
+        av_packet_unref(pkt);
+        if (sent < 0) return -1;
+
+        int result = 0;
+        for (;;) {
+            const int r = avcodec_receive_frame(avctx, hwFrame);
+            if (r == AVERROR(EAGAIN)) return result;
+            if (r < 0) return -1;
+            av_frame_unref(out);
+            if (hwFrame->format == AV_PIX_FMT_CUDA) {
+                if (av_hwframe_transfer_data(out, hwFrame, 0) < 0) return -1;
+                out->color_range = hwFrame->color_range;
+                av_frame_unref(hwFrame);
+            } else {
+                av_frame_move_ref(out, hwFrame);
+            }
+            result = 1;
+        }
+    }
+
+    // Completes a sample with the picture decodeSample returned for it.
+    bool deliver(PendingFrameMeta &meta, int decoded, const AVFrame *src) {
         auto releaseTileSurf = [&]() {
             if (meta.tileSurface.desc.handle_id) {
                 engine->callbacks().releaseSurface(client_id, meta.tileSurface.desc.handle_id);
@@ -709,21 +655,9 @@ public:
             }
         };
 
-        if (meta.flags & 2u) {
-            // DoNotOutputFrame
+        if (decoded <= 0 || (meta.flags & 2u)) { // 2: DoNotOutputFrame
             releaseTileSurf();
-            return emitCompletion(meta, 0, false, meta.tile ? meta.tileCanvasUuid : nullptr);
-        }
-
-        AVFrame *src = hwOrSw;
-        if (hwOrSw->format == AV_PIX_FMT_CUDA) {
-            av_frame_unref(swScratch);
-            if (av_hwframe_transfer_data(swScratch, hwOrSw, 0) < 0) {
-                releaseTileSurf();
-                return emitCompletion(meta, kMalfunction, false, meta.tile ? meta.tileCanvasUuid : nullptr);
-            }
-            swScratch->color_range = hwOrSw->color_range;
-            src = swScratch;
+            return emitCompletion(meta, decoded < 0 ? kMalfunction : 0, false, meta.tile ? meta.tileCanvasUuid : nullptr);
         }
 
         // Update Dpba dynamically if actual decoded format/size/range differs from initial guess.
@@ -786,30 +720,10 @@ public:
                               hasSurf ? surfUuid : nullptr);
     }
 
-    void drainDecoder(AVFrame *hwFrame, AVFrame *swFrame) {
-        for (;;) {
-            int r = avcodec_receive_frame(avctx, hwFrame);
-            if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
-            if (r < 0) break;
-            deliverDecodedFrame(hwFrame, swFrame);
-            av_frame_unref(hwFrame);
-        }
-    }
-
     void retireAllPendingOnCancel() {
-        // Retire every in-flight & queued admitted frame with FrameDropped (inf = async | 2)
+        // Retire every queued admitted frame with FrameDropped (inf = async | 2)
         // BEFORE replying to dinv so VTDecompressionSessionInvalidate's internal
         // VTDecompressionSessionWaitForAsynchronousFrames never deadlocks.
-        while (!inflight.empty()) {
-            auto it = inflight.begin();
-            PendingFrameMeta meta = std::move(it->second);
-            inflight.erase(it);
-            if (meta.tileSurface.desc.handle_id) {
-                engine->callbacks().releaseSurface(client_id, meta.tileSurface.desc.handle_id);
-                meta.tileSurface.desc.handle_id = 0;
-            }
-            emitCompletion(meta, 0, false, meta.tile ? meta.tileCanvasUuid : nullptr, true);
-        }
         std::deque<WorkItem> leftover;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -838,7 +752,7 @@ public:
     void workerLoop() {
         AVPacket *pkt = av_packet_alloc();
         AVFrame *hwFrame = av_frame_alloc();
-        AVFrame *swFrame = av_frame_alloc();
+        AVFrame *frame = av_frame_alloc();
 
         for (;;) {
             WorkItem item;
@@ -869,32 +783,13 @@ public:
             }
 
             if (item.kind == WorkItem::Finish) {
-                if (avctx) {
-                    avcodec_send_packet(avctx, nullptr);
-                    drainDecoder(hwFrame, swFrame);
-                    avcodec_flush_buffers(avctx);
-                }
-                // Retire any remaining inflight tokens that produced no output (e.g., invisible VP9/AV1 or RASL).
-                while (!inflight.empty()) {
-                    auto it = inflight.begin();
-                    PendingFrameMeta meta = std::move(it->second);
-                    inflight.erase(it);
-                    if (meta.tileSurface.desc.handle_id) {
-                        engine->callbacks().releaseSurface(client_id, meta.tileSurface.desc.handle_id);
-                        meta.tileSurface.desc.handle_id = 0;
-                    }
-                    emitCompletion(meta, 0, false, meta.tile ? meta.tileCanvasUuid : nullptr);
-                }
+                // Every sample before this one has completed. The decoder keeps its reference pictures: a client
+                // may wait after each frame and go on with one that depends on them.
                 sendStatus(item.msgType, item.reqId, 0);
                 continue;
             }
 
             // WorkItem::Frame
-            const bool expectShown =
-                (format.codec == cc("vp09")) ? vp9PacketShowsFrame(item.sample.data(), uint32_t(item.sample.size())) :
-                (format.codec == cc("av01")) ? av1PacketShowsFrame(item.sample.data(), uint32_t(item.sample.size())) :
-                true;
-
             PendingFrameMeta meta;
             meta.token = item.token;
             meta.reqId = item.reqId;
@@ -904,65 +799,10 @@ public:
             meta.placement = item.placement;
             memcpy(meta.tileCanvasUuid, item.tileCanvasUuid, 16);
             meta.tileSurface = std::move(item.tileSurface);
-            inflight[item.seqId] = std::move(meta);
-
-            // For AV1, if first packet lacks a Sequence Header OBU and av1C carried configOBUs, prepend them.
-            std::vector<uint8_t> prefixed;
-            const uint8_t *payload = item.sample.data();
-            size_t payloadLen = item.sample.size();
-            if (format.codec == cc("av01") && !firstPacketSent && !format.av1ConfigObus.empty()) {
-                prefixed.reserve(format.av1ConfigObus.size() + payloadLen);
-                prefixed.insert(prefixed.end(), format.av1ConfigObus.begin(), format.av1ConfigObus.end());
-                prefixed.insert(prefixed.end(), payload, payload + payloadLen);
-                payload = prefixed.data();
-                payloadLen = prefixed.size();
-            }
-            firstPacketSent = true;
-
-            av_packet_unref(pkt);
-            if (av_new_packet(pkt, int(payloadLen)) == 0) {
-                memcpy(pkt->data, payload, payloadLen);
-                pkt->pts = int64_t(item.seqId);
-                pkt->dts = int64_t(item.seqId);
-                int sret = avcodec_send_packet(avctx, pkt);
-                av_packet_unref(pkt);
-                if (sret < 0) {
-                    auto it = inflight.find(item.seqId);
-                    if (it != inflight.end()) {
-                        PendingFrameMeta failed = std::move(it->second);
-                        inflight.erase(it);
-                        if (failed.tileSurface.desc.handle_id) {
-                            engine->callbacks().releaseSurface(client_id, failed.tileSurface.desc.handle_id);
-                            failed.tileSurface.desc.handle_id = 0;
-                        }
-                        emitCompletion(failed, kMalfunction, false, failed.tile ? failed.tileCanvasUuid : nullptr);
-                    }
-                    continue;
-                }
-                drainDecoder(hwFrame, swFrame);
-                // Standalone invisible VP9/AV1 reference frame: never emits an AVFrame, so retire now.
-                if (!expectShown) {
-                    auto it = inflight.find(item.seqId);
-                    if (it != inflight.end()) {
-                        PendingFrameMeta inv = std::move(it->second);
-                        inflight.erase(it);
-                        if (inv.tileSurface.desc.handle_id) {
-                            engine->callbacks().releaseSurface(client_id, inv.tileSurface.desc.handle_id);
-                            inv.tileSurface.desc.handle_id = 0;
-                        }
-                        emitCompletion(inv, 0, false, inv.tile ? inv.tileCanvasUuid : nullptr);
-                    }
-                }
-            }
+            deliver(meta, decodeSample(item.sample, pkt, hwFrame, frame), frame);
         }
 
         // Cleanup any remaining surfaces on stop
-        for (auto &kv : inflight) {
-            if (kv.second.tileSurface.desc.handle_id) {
-                engine->callbacks().releaseSurface(client_id, kv.second.tileSurface.desc.handle_id);
-            }
-        }
-        inflight.clear();
         {
             std::lock_guard<std::mutex> lk(mu);
             for (auto &w : queue) {
@@ -977,9 +817,10 @@ public:
             }
         }
 
-        av_frame_free(&swFrame);
+        av_frame_free(&frame);
         av_frame_free(&hwFrame);
         av_packet_free(&pkt);
+        nvdec.reset();
         if (avctx) avcodec_free_context(&avctx);
         if (engine->verbose()) {
             const CodecCaps *c = findDecoderCaps(selectedCodec);
@@ -1002,6 +843,7 @@ public:
             started = false;
             frag.reset();
         }
+        nvdec.reset();
         if (avctx) avcodec_free_context(&avctx);
     }
 };
@@ -1228,7 +1070,6 @@ int handleDecodeMessage(const std::shared_ptr<DecodeSession> &s, const Header &h
                 if (item.tileSurface.desc.handle_id) cb.releaseSurface(s->client_id, item.tileSurface.desc.handle_id);
                 return kBadState;
             }
-            item.seqId = s->nextSeqId++;
             s->framesIn++;
             // For async frames, immediately acknowledge admission so VT can pipeline B-frames.
             if (!item.synchronous) {

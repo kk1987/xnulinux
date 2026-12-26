@@ -159,10 +159,17 @@ static std::vector<uint8_t> buildSbuf(const uint8_t *sample, uint32_t len) {
     return out;
 }
 
+static void openClip(AVFormatContext **fmt, const char *path) {
+    AVDictionary *options = nullptr;
+    av_dict_set(&options, "ignore_editlist", "1", 0); // every packet counts, also those a player would skip
+    assert(avformat_open_input(fmt, path, nullptr, &options) == 0);
+    av_dict_free(&options);
+}
+
 static void extractMp4(const char *path, uint32_t &w, uint32_t &h,
                        std::vector<uint8_t> &extradata, std::vector<std::vector<uint8_t>> &packets) {
     AVFormatContext *fmt = nullptr;
-    assert(avformat_open_input(&fmt, path, nullptr, nullptr) == 0);
+    openClip(&fmt, path);
     assert(avformat_find_stream_info(fmt, nullptr) >= 0);
     int vidx = -1;
     for (unsigned i = 0; i < fmt->nb_streams; ++i)
@@ -183,9 +190,88 @@ static void extractMp4(const char *path, uint32_t &w, uint32_t &h,
     avformat_close_input(&fmt);
 }
 
+static uint64_t hashRows(uint64_t hash, const uint8_t *p, uint64_t stride, uint32_t rows, uint64_t rowBytes) {
+    for (uint32_t y = 0; y < rows; ++y)
+        for (uint64_t x = 0; x < rowBytes; ++x) hash = (hash ^ p[y * stride + x]) * 1099511628211ULL;
+    return hash;
+}
+
+// Hashes what a software decoder makes of each packet, as NV12 or P010, indexed by packet.
+static std::map<size_t, uint64_t> referenceHashes(const char *path, bool tenBit) {
+    std::map<size_t, uint64_t> hashes;
+    AVFormatContext *fmt = nullptr;
+    openClip(&fmt, path);
+    assert(avformat_find_stream_info(fmt, nullptr) >= 0);
+    const int vidx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    assert(vidx >= 0);
+    const AVCodecParameters *par = fmt->streams[vidx]->codecpar;
+    const AVCodec *codec = par->codec_id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("libdav1d")
+                                                            : avcodec_find_decoder(par->codec_id);
+    assert(codec);
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    assert(avcodec_parameters_to_context(ctx, par) >= 0 && avcodec_open2(ctx, codec, nullptr) >= 0);
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *f = av_frame_alloc();
+    auto drain = [&] {
+        while (avcodec_receive_frame(ctx, f) >= 0) {
+            assert(f->format == (tenBit ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P));
+            const uint32_t w = uint32_t(f->width), h = uint32_t(f->height);
+            const size_t bpp = tenBit ? 2 : 1;
+            std::vector<uint8_t> row(w * bpp);
+            uint64_t hash = 14695981039346656037ULL;
+            auto sample = [&](int plane, uint32_t x, uint32_t y, uint8_t *out) {
+                const uint8_t *in = f->data[plane] + size_t(y) * f->linesize[plane] + x * bpp;
+                if (!tenBit) { *out = *in; return; }
+                const uint16_t v = uint16_t((in[0] | (in[1] << 8)) << 6);
+                out[0] = uint8_t(v); out[1] = uint8_t(v >> 8);
+            };
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) sample(0, x, y, &row[x * bpp]);
+                hash = hashRows(hash, row.data(), 0, 1, row.size());
+            }
+            for (uint32_t y = 0; y < h / 2; ++y) {
+                for (uint32_t x = 0; x < w / 2; ++x) {
+                    sample(1, x, y, &row[2 * x * bpp]);
+                    sample(2, x, y, &row[(2 * x + 1) * bpp]);
+                }
+                hash = hashRows(hash, row.data(), 0, 1, row.size());
+            }
+            hashes[size_t(f->pts)] = hash;
+            av_frame_unref(f);
+        }
+    };
+    size_t index = 0;
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vidx) {
+            pkt->pts = pkt->dts = int64_t(index++);
+            assert(avcodec_send_packet(ctx, pkt) >= 0);
+            drain();
+        }
+        av_packet_unref(pkt);
+    }
+    avcodec_send_packet(ctx, nullptr);
+    drain();
+    av_frame_free(&f);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    avformat_close_input(&fmt);
+    return hashes;
+}
+
+// How a VideoToolbox client drives its session.
+enum class Drive {
+    Async,        // queue every frame, then wait once (browsers, AVFoundation)
+    Sync,         // each frame is out before the next one goes in
+    SyncAndWait,  // and VTDecompressionSessionWaitForAsynchronousFrames after each one (FFmpeg: mpv, IINA)
+};
+
 static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4Path,
                             uint32_t codec, uint32_t cfgAtom, uint32_t expectPixFmt,
-                            const std::vector<uint8_t> *overrideCfg = nullptr, bool testFrag = false) {
+                            const std::vector<uint8_t> *overrideCfg = nullptr, bool testFrag = false,
+                            Drive drive = Drive::Async) {
+    const bool tenBit = expectPixFmt == cc("x420") || expectPixFmt == cc("xf20");
+    const std::map<size_t, uint64_t> reference = referenceHashes(mp4Path, tenBit);
+    const uint32_t dfl = drive == Drive::Async ? 1u : 0u;
     uint32_t w = 0, h = 0;
     std::vector<uint8_t> extra;
     std::vector<std::vector<uint8_t>> pkts;
@@ -246,9 +332,9 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
         assert(param(rep.data(), uint32_t(rep.size()), cc(",val"), v) && pv.parse(v.value, v.size) && pv.asBool(pv.topObject, hw) && hw);
     }
 
-    // Submit all packets async
     std::vector<std::unique_ptr<FakeSurface>> surfs;
-    std::atomic<int> emitted{0};
+    size_t emitted = 0, completed = 0;
+    int64_t lastToken = 999;
     auto handleHostReq = [&](const Header &oh, const std::vector<uint8_t> &om) {
         if (oh.type == cc("Dbuf")) {
             auto fs = std::make_unique<FakeSurface>();
@@ -268,12 +354,37 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
             assert(paramS32(om.data(), uint32_t(om.size()), cc(",err"), err) && err == 0);
             assert(paramS32(om.data(), uint32_t(om.size()), cc(",inf"), infs));
             inf = uint32_t(infs);
-            if (!(inf & 2)) ++emitted;
+            // Every sample completes once, in decode order.
+            int64_t token = 0;
+            assert(paramS64(om.data(), uint32_t(om.size()), cc(",frm"), token));
+            assert(token == lastToken + 1 && "frames must come out in decode order");
+            lastToken = token;
+            ++completed;
+            const auto want = reference.find(size_t(token - 1000));
+            assert((want != reference.end()) == !(inf & 2));
+            if (!(inf & 2)) {
+                ++emitted;
+                const FakeSurface &fs = *surfs.back();
+                const auto &pl = fs.rs.desc.plane;
+                const uint64_t rowBytes = w * (tenBit ? 2 : 1);
+                uint64_t hash = 14695981039346656037ULL;
+                hash = hashRows(hash, fs.backing.data(), pl[0].stride, h, rowBytes);
+                hash = hashRows(hash, fs.backing.data() + pl[1].offset, pl[1].stride, h / 2, rowBytes);
+                assert(hash == want->second && "decoded picture differs from the software decoder's");
+            }
             uint8_t rb[128]; Writer rw(rb, sizeof rb);
             rw.header(cc("Demt"), FlagGuestReply, uuid, oh.request);
             rw.s32(cc(",err"), 0);
             assert(gh.engine->onGuestMessage(gh.clientId, rb, rw.size(), {}) == 0);
         }
+    };
+
+    auto finish = [&] {
+        uint8_t b[128]; Writer wr(b, sizeof b);
+        wr.header(cc("dfin"), FlagRequest, uuid, gh.reqSeq++);
+        assert(gh.engine->onGuestMessage(gh.clientId, b, wr.size(), {}) == 0);
+        auto rep = gh.waitForType(cc("dfin"), handleHostReq);
+        int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
     };
 
     for (size_t i = 0; i < pkts.size(); ++i) {
@@ -285,7 +396,7 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
             Writer w1(c1.data(), uint32_t(c1.size()));
             w1.header(cc("dfrm"), FlagFragment, uuid, 0);
             w1.s64(cc(",frm"), int64_t(1000 + i));
-            w1.u32(cc(",dfl"), 1);
+            w1.u32(cc(",dfl"), dfl);
             w1.raw(cc(",sbf"), cc("=sbf"), sbuf.data(), half);
             assert(gh.engine->onGuestMessage(gh.clientId, c1.data(), w1.size(), {}) == 0);
 
@@ -298,24 +409,20 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
             Writer wr(b.data(), uint32_t(b.size()));
             wr.header(cc("dfrm"), FlagRequest, uuid, gh.reqSeq++);
             wr.s64(cc(",frm"), int64_t(1000 + i));
-            wr.u32(cc(",dfl"), 1);
+            wr.u32(cc(",dfl"), dfl);
             wr.raw(cc(",sbf"), cc("=sbf"), sbuf.data(), uint32_t(sbuf.size()));
             assert(gh.engine->onGuestMessage(gh.clientId, b.data(), wr.size(), {}) == 0);
         }
         auto rep = gh.waitForType(cc("dfrm"), handleHostReq);
         int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
+        if (drive != Drive::Async) assert(completed == i + 1);
+        if (drive == Drive::SyncAndWait) finish();
     }
 
-    // dfin
-    {
-        uint8_t b[128]; Writer wr(b, sizeof b);
-        wr.header(cc("dfin"), FlagRequest, uuid, gh.reqSeq++);
-        assert(gh.engine->onGuestMessage(gh.clientId, b, wr.size(), {}) == 0);
-        auto rep = gh.waitForType(cc("dfin"), handleHostReq);
-        int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
-    }
+    finish();
 
-    assert(emitted == int(pkts.size()));
+    assert(completed == pkts.size());
+    assert(emitted == reference.size());
     assert(!surfs.empty());
     // Verify real non-constant decoded pixels were written and every surface handle was released!
     bool pixelChanged = false;
@@ -337,7 +444,8 @@ static void testDecodeCodec(GuestHarness &gh, const char *label, const char *mp4
         wr2.header(cc("-dec"), 0, uuid, 0);
         assert(gh.engine->onGuestMessage(gh.clientId, b, wr2.size(), {}) == 0);
     }
-    printf("  [PASS] %-18s %ux%u frames=%d/%zu\n", label, w, h, emitted.load(), pkts.size());
+    static const char *const drives[] = {"async", "sync", "sync+wait"};
+    printf("  [PASS] %-20s %-9s %ux%u frames=%zu/%zu\n", label, drives[int(drive)], w, h, emitted, pkts.size());
 }
 
 static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
@@ -454,7 +562,11 @@ int main() {
 
     // Generate synthetic test clips with real hardware/software encoders
     assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v h264_nvenc -bf 2 -pix_fmt yuv420p /tmp/xvt_h264.mp4") == 0);
-    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v hevc_nvenc -tag:v hvc1 -pix_fmt p010le /tmp/xvt_hevc10.mp4") == 0);
+    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v libx265 -x265-params log-level=error:bframes=3:b-pyramid=1 -tag:v hvc1 -pix_fmt yuv420p /tmp/xvt_hevc.mp4") == 0);
+    // Starts at a CRA whose leading pictures refer to a GOP that is not there: they complete without an image.
+    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 1 -c:v libx265 -x265-params log-level=error:bframes=3:open-gop=1:keyint=10:min-keyint=10:scenecut=0 -pix_fmt yuv420p -f hevc - | "
+                  "ffmpeg -hide_banner -loglevel error -y -r 30 -f hevc -i - -c copy -bsf:v \"noise=drop='lt(n\\,9)'\" -tag:v hvc1 /tmp/xvt_cra.mp4") == 0);
+    assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v hevc_nvenc -bf 2 -tag:v hvc1 -pix_fmt p010le /tmp/xvt_hevc10.mp4") == 0);
     assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v libvpx-vp9 -pix_fmt yuv420p /tmp/xvt_vp9.mp4") == 0);
     assert(system("ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 0.35 -c:v av1_nvenc -pix_fmt p010le /tmp/xvt_av1_10.mp4") == 0);
 
@@ -475,17 +587,23 @@ int main() {
         printf("  [PASS] inventory decs+encs\n");
     }
 
-    testDecodeCodec(gh, "H.264 B-frames+frag", "/tmp/xvt_h264.mp4", cc("avc1"), cc("avcC"), cc("420v"), nullptr, true);
-    testDecodeCodec(gh, "HEVC 10-bit P010",    "/tmp/xvt_hevc10.mp4", cc("hvc1"), cc("hvcC"), cc("x420"));
     // Synthesize standard ISO BMFF vpcC v1 box (12 bytes: v1, profile 0, level 31, 8-bit 4:2:0 limited)
     std::vector<uint8_t> vpcc = {1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0};
-    testDecodeCodec(gh, "VP9 8-bit",           "/tmp/xvt_vp9.mp4", cc("vp09"), cc("vpcC"), cc("420v"), &vpcc);
-    testDecodeCodec(gh, "AV1 10-bit P010",     "/tmp/xvt_av1_10.mp4", cc("av01"), cc("av1C"), cc("x420"));
+    for (Drive drive : {Drive::Async, Drive::Sync, Drive::SyncAndWait}) {
+        testDecodeCodec(gh, "H.264 B-frames+frag", "/tmp/xvt_h264.mp4", cc("avc1"), cc("avcC"), cc("420v"), nullptr, true, drive);
+        testDecodeCodec(gh, "HEVC 8-bit B-pyramid", "/tmp/xvt_hevc.mp4", cc("hvc1"), cc("hvcC"), cc("420v"), nullptr, false, drive);
+        testDecodeCodec(gh, "HEVC from a CRA",     "/tmp/xvt_cra.mp4", cc("hvc1"), cc("hvcC"), cc("420v"), nullptr, false, drive);
+        testDecodeCodec(gh, "HEVC 10-bit P010",    "/tmp/xvt_hevc10.mp4", cc("hvc1"), cc("hvcC"), cc("x420"), nullptr, false, drive);
+        testDecodeCodec(gh, "VP9 8-bit",           "/tmp/xvt_vp9.mp4", cc("vp09"), cc("vpcC"), cc("420v"), &vpcc, false, drive);
+        testDecodeCodec(gh, "AV1 10-bit P010",     "/tmp/xvt_av1_10.mp4", cc("av01"), cc("av1C"), cc("x420"), nullptr, false, drive);
+    }
 
     testEncodeCodec(gh, "NVENC H.264", false);
     testEncodeCodec(gh, "NVENC HEVC",  true);
 
     remove("/tmp/xvt_h264.mp4");
+    remove("/tmp/xvt_hevc.mp4");
+    remove("/tmp/xvt_cra.mp4");
     remove("/tmp/xvt_hevc10.mp4");
     remove("/tmp/xvt_vp9.mp4");
     remove("/tmp/xvt_av1_10.mp4");

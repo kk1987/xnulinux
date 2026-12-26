@@ -5,11 +5,11 @@ FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavutil)
 FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavutil)
 FFMT_LIBS     := $(shell pkg-config --libs libavformat libavcodec libavutil)
 
-OBJS = video_engine.o decoder.o encoder.o
+OBJS = video_engine.o decoder.o nvdec.o encoder.o
 
 all: xnu-videod
 
-%.o: %.cpp video_host.h vtwire.h XnuVideoProto.h foreign_mem.h
+%.o: %.cpp video_host.h nvdec.h vtwire.h XnuVideoProto.h foreign_mem.h
 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c -o $@ $<
 
 xnu-videod: xnu_videod.o $(OBJS)
