@@ -81,6 +81,11 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   accelerator service's property `IOGLBundleName`, without which OpenGL is Apple's software renderer. Its shaders arrive as GL IR;
   `XnuCpuMetalGL.h` has Apple's `libGLDPlugin32023.dylib` turn them into AIR. Not there: the provoking vertex of flat
   shading, line width, point size, primitive restart switched off, tessellation.
+- OpenGL drawn straight into an `NSView` (`NSOpenGLContext.view`, Qt 5's `QQuickWidget`) needs `newGLDrawable` and a kernel
+  client for the view's surface, which our accelerator does not have. `XnuCpuMetalGLDrawable.h` keeps the surface in the
+  process and points four of SkyLight's imports of IOKit at itself. It finds them by scanning SkyLight's code and relies
+  on private interfaces: run `test/test_gl_view.mm` after each macOS update. Where they are not found, the system log
+  says so and the view stays empty.
 - `presentDrawable:` must give the drawable a handler with `addPresentScheduledHandler:`, as Metal's own command buffer
   does: Parallels' `AsyncDrawable` calls it without a check.
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:

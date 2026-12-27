@@ -5633,6 +5633,7 @@ static void xcmDev_newLibraryWithStitchedAsync(id self, SEL, MTLStitchedLibraryD
     if (handler) handler(lib, err);
 }
 #include "XnuCpuMetalGL.h"
+#include "XnuCpuMetalGLDrawable.h"
 static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction> fn, NSError **error) {
     fn = xcmDeviceFunction(self, fn);
     if (!gXm2vDevice || ![fn isKindOfClass:[XcmFunction class]] || !((XcmFunction *)fn)->_handle) {
@@ -6472,6 +6473,7 @@ static Class createBackendDeviceClass(void) {
             {"newSharedEventWithOptions:", (IMP)xcmDev_newSharedEventOpts, "@24@0:8Q16"},
             {"newSharedEventWithHandle:", (IMP)xcmDev_newSharedEventWithHandle, "@24@0:8@16"},
             {"newFence", (IMP)xcmDev_newFence, "@16@0:8"},
+            {"newGLDrawable", (IMP)xcmDev_newGLDrawable, "@16@0:8"},
             {"newHeapWithDescriptor:", (IMP)xcmDev_newHeap, "@24@0:8@16"},
             {"newResidencySetWithDescriptor:error:", (IMP)xcmDev_newResidencySet, "@32@0:8@16^@24"},
             {"heapTextureSizeAndAlignWithDescriptor:", (IMP)xcmDev_heapTexSizeAndAlign, "{?=QQ}24@0:8@16"},
