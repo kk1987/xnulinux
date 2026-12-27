@@ -1,0 +1,186 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: tell a semaphore's waiter that the device is lost
+
+A Venus client that waits for a timeline semaphore polls memory the GPU writes, and every few seconds asks the renderer
+with vkGetSemaphoreCounterValue, to learn of a lost device. After an Xid 109 (CTX SWITCH TIMEOUT) on NVIDIA's driver
+that call did not report the loss: an application of the hosted macOS stood still for 16 minutes, until the client's own
+limit aborted it.
+
+When the call succeeds, the renderer now also asks the driver through an empty submission with a fence on each queue, at
+most once a second and without blocking. Where the submission or the fence answers VK_ERROR_DEVICE_LOST, so does
+vkGetSemaphoreCounterValue, from then on. A GPU that is only slow leaves the fence pending, which is no loss.
+
+---
+
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index bddad75..5a523e3 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -212,6 +212,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    mtx_init(&dev->object_mutex, mtx_plain);
+    list_inithead(&dev->objects);
+ 
++   mtx_init(&dev->lost.mutex, mtx_plain);
++
+    list_add(&dev->base.track_head, &physical_dev->devices);
+ 
+    vkr_context_add_object(ctx, &dev->base);
+@@ -349,6 +351,7 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+    }
+ 
+    mtx_destroy(&dev->object_mutex);
++   mtx_destroy(&dev->lost.mutex);
+ 
+    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
+       vkr_queue_destroy(ctx, queue);
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 28ceefe..ed5d23c 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -27,6 +27,13 @@ struct vkr_device {
+    mtx_t object_mutex;
+    struct list_head objects;
+ 
++   /* what vkr_device_check_lost has learned, and when it last asked */
++   struct {
++      mtx_t mutex;
++      bool lost;
++      uint64_t probed_ns;
++   } lost;
++
+    /* set when EXT_external_memory_host is supported */
+    PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
+ };
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index d75a229..8428594 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -5,6 +5,8 @@
+ 
+ #include "vkr_queue.h"
+ 
++#include <time.h>
++
+ #include "vn_protocol_renderer_queue.h"
+ 
+ #include "vkr_context.h"
+@@ -134,6 +136,11 @@ vkr_queue_destroy(struct vkr_context *ctx, struct vkr_queue *queue)
+ {
+    vkr_queue_sync_thread_fini(queue);
+ 
++   if (queue->probe_fence != VK_NULL_HANDLE) {
++      struct vkr_device *dev = queue->device;
++      dev->proc_table.DestroyFence(dev->base.handle.device, queue->probe_fence, NULL);
++   }
++
+    list_del(&queue->base.track_head);
+ 
+    mtx_destroy(&queue->vk_mutex);
+@@ -512,6 +519,81 @@ vkr_dispatch_vkDestroySemaphore(struct vn_dispatch_context *dispatch,
+    vkr_semaphore_destroy_and_remove(dispatch->data, args);
+ }
+ 
++/* Ask the driver, through an empty submission with a fence, whether the queue's
++ * device is lost. Never blocks: a fence still pending is looked at next time.
++ */
++static bool
++vkr_queue_probe_lost(struct vkr_queue *queue)
++{
++   struct vkr_device *dev = queue->device;
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   VkDevice device = dev->base.handle.device;
++   VkResult result;
++
++   if (queue->probe_pending) {
++      result = vk->WaitForFences(device, 1, &queue->probe_fence, true, 0);
++      if (result != VK_SUCCESS)
++         return result == VK_ERROR_DEVICE_LOST;
++
++      queue->probe_pending = false;
++      result = vk->ResetFences(device, 1, &queue->probe_fence);
++      if (result != VK_SUCCESS)
++         return result == VK_ERROR_DEVICE_LOST;
++   }
++
++   if (queue->probe_fence == VK_NULL_HANDLE) {
++      const VkFenceCreateInfo create_info = {
++         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
++      };
++      result = vk->CreateFence(device, &create_info, NULL, &queue->probe_fence);
++      if (result != VK_SUCCESS) {
++         queue->probe_fence = VK_NULL_HANDLE;
++         return result == VK_ERROR_DEVICE_LOST;
++      }
++   }
++
++   mtx_lock(&queue->vk_mutex);
++   result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, queue->probe_fence);
++   mtx_unlock(&queue->vk_mutex);
++
++   queue->probe_pending = result == VK_SUCCESS;
++   return result == VK_ERROR_DEVICE_LOST;
++}
++
++/* vkGetSemaphoreCounterValue may go on answering VK_SUCCESS with the last value
++ * reached after the device was lost. It is also the only call a Venus client
++ * makes while it waits for a timeline semaphore, and the results of its
++ * asynchronous submissions are dropped, so without this the client never
++ * learns that the value will not come.
++ *
++ * At most one probe a second: a client without semaphore feedback polls here.
++ */
++static bool
++vkr_device_check_lost(struct vkr_device *dev)
++{
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts))
++      return false;
++   const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++
++   mtx_lock(&dev->lost.mutex);
++   if (!dev->lost.lost && now - dev->lost.probed_ns >= 1000000000ull) {
++      dev->lost.probed_ns = now;
++      list_for_each_entry (struct vkr_queue, queue, &dev->queues, base.track_head) {
++         if (vkr_queue_probe_lost(queue)) {
++            vkr_log("device lost, found by a probe of queue family %u index %u",
++                    queue->family, queue->index);
++            dev->lost.lost = true;
++            break;
++         }
++      }
++   }
++   const bool lost = dev->lost.lost;
++   mtx_unlock(&dev->lost.mutex);
++
++   return lost;
++}
++
+ static void
+ vkr_dispatch_vkGetSemaphoreCounterValue(UNUSED struct vn_dispatch_context *dispatch,
+                                         struct vn_command_vkGetSemaphoreCounterValue *args)
+@@ -521,6 +603,8 @@ vkr_dispatch_vkGetSemaphoreCounterValue(UNUSED struct vn_dispatch_context *dispa
+ 
+    vn_replace_vkGetSemaphoreCounterValue_args_handle(args);
+    args->ret = vk->GetSemaphoreCounterValue(args->device, args->semaphore, args->pValue);
++   if (args->ret == VK_SUCCESS && vkr_device_check_lost(dev))
++      args->ret = VK_ERROR_DEVICE_LOST;
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_queue.h b/src/venus/vkr_queue.h
+index 6a3a909..5bf7c9f 100644
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -48,6 +48,12 @@ struct vkr_queue {
+       thrd_t thread;
+       bool join;
+    } sync_thread;
++
++   /* An empty submission whose only purpose is to learn whether the device is
++    * lost, see vkr_device_check_lost. Protected by vkr_device::lost.mutex.
++    */
++   VkFence probe_fence;
++   bool probe_pending;
+ };
+ VKR_DEFINE_OBJECT_CAST(queue, VK_OBJECT_TYPE_QUEUE, VkQueue)
+ 
