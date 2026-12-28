@@ -5940,6 +5940,12 @@ static id xcmNewRenderPSO(id self, MTLRenderPipelineDescriptor *desc, MTLPipelin
                 vlayouts.push_back(xl);
             }
         }
+        // A layout no attribute names is no part of the pipeline, but the translator refuses it. Blender's polyline
+        // shaders read their vertices from a storage buffer and still leave layout 0 with a stride.
+        vlayouts.erase(std::remove_if(vlayouts.begin(), vlayouts.end(), [&](const Xm2vVertexLayout &l) {
+            return std::none_of(vattrs.begin(), vattrs.end(),
+                                [&](const Xm2vVertexAttribute &a) { return a.buffer_index == l.index; });
+        }), vlayouts.end());
     }
     rd.vertex_attributes = vattrs.empty() ? nullptr : vattrs.data();
     rd.vertex_attribute_count = (uint32_t)vattrs.size();
