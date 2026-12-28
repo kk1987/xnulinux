@@ -1,0 +1,148 @@
+From: xnulinux
+Subject: [PATCH] nfs: reclaim waits for the thread that returns delegations
+
+The mount's socket thread takes nodes from nm_dreturnq, and in state recovery from nm_delegations, and uses them without
+a reference on the vnode. nfs4_delegation_return takes the node off the queue and then still locks its n_openlock, twice.
+nfs_vnop_reclaim only looked whether the node was on a list, so it could destroy n_openlock and free the node under that
+thread. This is the likely cause of a panic, "Invalid/destroyed mutex" in lck_mtx_destroy on the n_openlock of a
+sillyrenamed file: the printed lock was intact and free, so another thread had held it for a moment. Which thread it was
+the log does not tell.
+
+Record the node the thread is using, and let reclaim wait until it is done, as it already does for nm_monlist. A
+reference would not do: dropping the last one runs nfs_vnop_inactive in the socket thread, which may wait for the state
+recovery that this same thread performs. The walk of nm_delegations also kept a pointer to the next node while it had the
+list unlocked; look for the next node afterwards.
+---
+diff --git a/kext/nfs4_subs.c b/kext/nfs4_subs.c
+index 1859d67..4ccd960 100644
+--- a/kext/nfs4_subs.c
++++ b/kext/nfs4_subs.c
+@@ -3336,13 +3336,19 @@ reclaim_locks:
+ 			lck_mtx_unlock(&nmp->nm_lock);
+ 			lck_mtx_lock(&nmp->nm_deleg_lock);
+ recheckdeleg:
+-			TAILQ_FOREACH_SAFE(np, &nmp->nm_delegations, n_dlink, nextnp) {
++			for (np = TAILQ_FIRST(&nmp->nm_delegations); np; np = nextnp) {
++				/* no reference on the vnode: reclaim waits for nm_dexpirednp */
++				nmp->nm_dexpirednp = np;
+ 				lck_mtx_unlock(&nmp->nm_deleg_lock);
+ 				nfs4_expired_check_delegation(np, vfs_context_kernel());
+ 				lck_mtx_lock(&nmp->nm_deleg_lock);
+-				if (nextnp == NFSNOLIST) {
++				nmp->nm_dexpirednp = NULL;
++				wakeup(&nmp->nm_dexpirednp);
++				/* the next node may have gone meanwhile, so only look for it now */
++				if (np->n_dlink.tqe_next == NFSNOLIST) {
+ 					goto recheckdeleg;
+ 				}
++				nextnp = TAILQ_NEXT(np, n_dlink);
+ 			}
+ 			lck_mtx_unlock(&nmp->nm_deleg_lock);
+ 			lck_mtx_lock(&nmp->nm_lock);
+diff --git a/kext/nfs_node.c b/kext/nfs_node.c
+index 7c5e7f2..2771a95 100644
+--- a/kext/nfs_node.c
++++ b/kext/nfs_node.c
+@@ -960,6 +960,40 @@ out_free:
+ 	return 0;
+ }
+ 
++#if CONFIG_NFS4
++/*
++ * Take a node that is being reclaimed off the delegation lists, and wait for
++ * the mount's socket thread to let go of it.  That thread uses the nodes it
++ * takes from the lists without a reference on the vnode.
++ * Don't hold n_openlock here, the thread needs it to finish.
++ */
++static void
++nfs4_reclaim_delegation_wait(struct nfsmount *nmp, nfsnode_t np)
++{
++	struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
++
++	lck_mtx_lock(&nmp->nm_lock);
++	while (nmp->nm_dreturnnp == np) {
++		msleep(&nmp->nm_dreturnnp, &nmp->nm_lock, PZERO - 1, "nfsreclaimdreturn", &ts);
++	}
++	if (np->n_dreturn.tqe_next != NFSNOLIST) {
++		TAILQ_REMOVE(&nmp->nm_dreturnq, np, n_dreturn);
++		np->n_dreturn.tqe_next = NFSNOLIST;
++	}
++	lck_mtx_unlock(&nmp->nm_lock);
++
++	lck_mtx_lock(&nmp->nm_deleg_lock);
++	while (nmp->nm_dexpirednp == np) {
++		msleep(&nmp->nm_dexpirednp, &nmp->nm_deleg_lock, PZERO - 1, "nfsreclaimexpired", &ts);
++	}
++	if (np->n_dlink.tqe_next != NFSNOLIST) {
++		TAILQ_REMOVE(&nmp->nm_delegations, np, n_dlink);
++		np->n_dlink.tqe_next = NFSNOLIST;
++	}
++	lck_mtx_unlock(&nmp->nm_deleg_lock);
++}
++#endif
++
+ /*
+  * Reclaim an nfsnode so that it can be used for other purposes.
+  */
+@@ -984,6 +1018,12 @@ nfs_vnop_reclaim(
+ 	NFS_KDBG_ENTRY(NFSDBG_VN_RECLAIM, NFSNODE_FILEID(np), vp, np, np->n_flag);
+ 	force = (!mp || vfs_isforce(mp) || nfs_mount_gone(nmp));
+ 
++#if CONFIG_NFS4
++	if (nmp && (nmp->nm_vers >= NFS_VER4)) {
++		nfs4_reclaim_delegation_wait(nmp, np);
++	}
++#endif
++
+ 	/* There shouldn't be any open or lock state at this point */
+ 	lck_mtx_lock(&np->n_openlock);
+ 
+@@ -1095,6 +1135,13 @@ nfs_vnop_reclaim(
+ 	}
+ 	lck_mtx_unlock(&np->n_openlock);
+ 
++#if CONFIG_NFS4
++	/* state recovery may have queued the node again while it had open files */
++	if (nmp && (nmp->nm_vers >= NFS_VER4)) {
++		nfs4_reclaim_delegation_wait(nmp, np);
++	}
++#endif
++
+ 	if (np->n_commit.tqe_next != NFSNOLIST) {
+ 		lck_mtx_lock(get_lck_mtx(NLM_COMMITD));
+ 		while (np->n_cflag & NCOMMITINPROG) {
+diff --git a/kext/nfs_socket.c b/kext/nfs_socket.c
+index 3e77ea9..1b109f7 100644
+--- a/kext/nfs_socket.c
++++ b/kext/nfs_socket.c
+@@ -2240,9 +2240,17 @@ nfs_mount_sock_thread(void *arg, __unused wait_result_t wr)
+ 		while ((nmp->nm_vers >= NFS_VER4) && !(nmp->nm_state & (NFSSTA_FORCE | NFSSTA_DEAD)) &&
+ 		    (nmp->nm_sockflags & NMSOCK_READY) && !(nmp->nm_state & NFSSTA_RECOVER) &&
+ 		    ((np = TAILQ_FIRST(&nmp->nm_dreturnq)))) {
++			/*
++			 * We have no reference on the vnode, and dropping one here
++			 * could run nfs_vnop_inactive, which may wait for this
++			 * thread.  Reclaim waits for nm_dreturnnp instead.
++			 */
++			nmp->nm_dreturnnp = np;
+ 			lck_mtx_unlock(&nmp->nm_lock);
+ 			nfs4_delegation_return(np, R_RECOVER, thd, nmp->nm_mcred);
+ 			lck_mtx_lock(&nmp->nm_lock);
++			nmp->nm_dreturnnp = NULL;
++			wakeup(&nmp->nm_dreturnnp);
+ 		}
+ #endif
+ 		/* do resends, if necessary/possible */
+diff --git a/kext/nfsmount.h b/kext/nfsmount.h
+index b773284..5d72858 100644
+--- a/kext/nfsmount.h
++++ b/kext/nfsmount.h
+@@ -350,6 +350,8 @@ struct nfsmount {
+ 	TAILQ_HEAD(, nfs_open_owner) nm_open_owners; /* list of open owners */
+ 	lck_mtx_t nm_open_owners_lock;  /* open owners list lock */
+ 	lck_mtx_t nm_deleg_lock;        /* NFSv4 delegations list lock */
++	nfsnode_t nm_dreturnnp;         /* node taken from nm_dreturnq, in use without a reference (nm_lock) */
++	nfsnode_t nm_dexpirednp;        /* node taken from nm_delegations, likewise (nm_deleg_lock) */
+ 	uint32_t nm_stateinuse;         /* state in use counter */
+ 	uint32_t nm_stategenid;         /* state generation counter */
+ 	time_t  nm_recover_start;       /* recover start time */
