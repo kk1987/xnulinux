@@ -1,0 +1,47 @@
+From: xnulinux
+Subject: [PATCH] nfs: connect sets the function tables of the version
+
+mountnfs set nm_funcs and nm_funcs4 once, before nfs_mount_connect. nm_funcs4 is in nm_un, and when the setup of a first
+connection fails (the server refuses SETCLIENTID, for one because the client's address is not in the export),
+nfs_connect clears nm_un to undo the setup. The next try, two seconds later in nfs_mount_connect_thread, then called
+nf4_create_clientid through a null nm_funcs4 and the kernel died. So a server that refuses the mount took the whole
+system down at every boot. Set both tables in nfs_connect, once the version of the connection is known.
+---
+diff --git a/kext/nfs_socket.c b/kext/nfs_socket.c
+index 3536301..3e77ea9 100644
+--- a/kext/nfs_socket.c
++++ b/kext/nfs_socket.c
+@@ -217,6 +217,13 @@ void    nfs_connect_search_socket_reap(struct nfsmount *, struct nfs_socket_sear
+ int     nfs_connect_search_check(struct nfsmount *, struct nfs_socket_search *, struct timeval *);
+ int     nfs_reconnect(struct nfsmount *);
+ int     nfs_connect_setup(struct nfsmount *);
++
++/* the version-specific function tables (nfs_vfsops.c) */
++extern const struct nfs_funcs nfs3_funcs;
++#if CONFIG_NFS4
++extern const struct nfs_funcs nfs4_funcs;
++extern const struct nfs4_funcs nfs40_funcs, nfs41_funcs;
++#endif
+ void    nfs_mount_sock_thread(void *, wait_result_t);
+ void    nfs_udp_rcv(socket_t, void*, int);
+ void    nfs_tcp_rcv(socket_t, void*, int);
+@@ -1839,7 +1846,19 @@ keepsearching:
+ 			}
+ #endif
+ 		}
++		/*
++		 * Set the function tables for the version of this connection.
++		 * mountnfs() set them before the version was negotiated, and a
++		 * connection whose setup failed has cleared nm_un, nm_funcs4 in it.
++		 */
++		if (nmp->nm_vers < NFS_VER4) {
++			nmp->nm_funcs = &nfs3_funcs;
++		}
+ #if CONFIG_NFS4
++		else {
++			nmp->nm_funcs = &nfs4_funcs;
++			nmp->nm_funcs4 = NM_VERS41(nmp) ? &nfs41_funcs : &nfs40_funcs;
++		}
+ 		/* do some version-specific pre-mount set up */
+ 		if (nmp->nm_vers >= NFS_VER4) {
+ 			microtime(&now);
