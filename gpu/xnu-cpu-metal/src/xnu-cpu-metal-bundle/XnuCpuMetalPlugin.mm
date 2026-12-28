@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -130,28 +131,6 @@ static void xcmOnLargeStack(void (^body)(void)) {
 
 static std::string gXcmCacheDir;
 
-// The LC_UUID of the image that holds `addr`, in hex, or "" where it has none. The linker derives it from the
-// image's contents, so it changes with every build of a library and stays with an unchanged one.
-static std::string xcmImageUUID(const void *addr) {
-    Dl_info info = {};
-    if (!addr || !dladdr(addr, &info) || !info.dli_fbase) return {};
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
-    if (mh->magic != MH_MAGIC_64) return {};
-    const uint8_t *at = (const uint8_t *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const struct load_command *lc = (const struct load_command *)at;
-        if (lc->cmd == LC_UUID) {
-            static const char kHex[] = "0123456789abcdef";
-            const uint8_t *u = ((const struct uuid_command *)lc)->uuid;
-            std::string hex;
-            for (int b = 0; b < 16; b++) hex += kHex[u[b] >> 4], hex += kHex[u[b] & 0xf];
-            return hex;
-        }
-        at += lc->cmdsize;
-    }
-    return {};
-}
-
 // A whole metallib: "MTLB" and the file size its header states (at 16) is its length. A cache file cut short
 // by a crash between its write and its rename is not.
 static bool xcmWholeMetallib(const void *bytes, size_t length) {
@@ -215,12 +194,76 @@ static void xcmPruneCaches() {
     });
 }
 
-static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &request, NSString **failure) {
+// The compiler runs in com.apple.MTLCompilerService, as it does for Apple's own devices, and not in the process
+// that asks. Apple's LLVM exports C++ templates as weak symbols, and dyld binds those to the first image that has
+// them: in an app that links an LLVM of its own (Blender's liboslexec) MTLCompiler ran half on the app's LLVM and
+// crashed at the first shader.
+static const char *xcmCompilerVersion() {
+    static char version[16] = "32023";
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char link[PATH_MAX];
+        ssize_t n = readlink("/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions/Current", link,
+                             sizeof(link) - 1);
+        if (n <= 0) return;
+        link[n] = 0;
+        if (unsigned long v = strtoul(link, nullptr, 10)) snprintf(version, sizeof(version), "%lu", v);
+    });
+    return version;
+}
+
+// One request to the service. False where this process cannot reach it (a sandbox without the lookup); a compiler
+// that crashes is a failure the reply reports, since the same request would crash this process too.
+// The caller holds the compile lock: one request at a time.
+static bool xcmServiceRequest(uint32_t type, const std::vector<uint8_t> &request, XcmCodeGenReply reply) {
+    static xpc_connection_t connection = nullptr;
+    static uint64_t generation = 0;
+    static bool unreachable = getenv("XNU_CPU_METAL_COMPILE_IN_PROCESS") != nullptr;
+    if (unreachable) return false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!connection) {
+            connection = xpc_connection_create("com.apple.MTLCompilerService", nullptr);
+            if (!connection) break;
+            xpc_connection_set_event_handler(connection, ^(xpc_object_t) {});
+            xpc_connection_resume(connection);
+            generation++;
+        }
+        xpc_object_t message = xpc_dictionary_create(nullptr, nullptr, 0);
+        xpc_dictionary_set_uint64(message, "requestType", type);
+        xpc_dictionary_set_data(message, "data", request.data(), request.size());
+        xpc_dictionary_set_uint64(message, "llvmVersion", strtoul(xcmCompilerVersion(), nullptr, 10));
+        // The service keeps its state per connection in a table of 64
+        xpc_dictionary_set_uint64(message, "connectionId", ((uint64_t)getpid() + generation) % 64);
+        xpc_dictionary_set_string(message, "client_name", getprogname() ?: "xnu-cpu-metal");
+        xpc_object_t answer = xpc_connection_send_message_with_reply_sync(connection, message);
+        if (xpc_get_type(answer) == XPC_TYPE_DICTIONARY) {
+            size_t length = 0;
+            const void *bytes = xpc_dictionary_get_data(answer, "reply", &length);
+            reply((int32_t)xpc_dictionary_get_uint64(answer, "error"), bytes, length,
+                  xpc_dictionary_get_string(answer, "errorMessage"));
+            return true;
+        }
+        bool interrupted = xpc_equal(answer, XPC_ERROR_CONNECTION_INTERRUPTED);
+        xpc_connection_cancel(connection);
+        connection = nullptr;
+        if (!interrupted) break;
+        if (attempt) {
+            reply(-1, nullptr, 0, "The Metal compiler service exited during the request");
+            return true;
+        }
+    }
+    unreachable = true;
+    os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no com.apple.MTLCompilerService here, compiling in the process");
+    return false;
+}
+
+static NSString *xcmQuoteArg(NSString *text);
+
+// The same request to MTLCompiler loaded into this process, for one that cannot reach the service.
+static bool xcmInProcessRequest(uint32_t type, std::vector<uint8_t> request, XcmCodeGenReply reply) {
     static void *service = nullptr;
     static void (*build)(void *, void *, uint32_t, const void *, size_t, XcmCodeGenReply) = nullptr;
-    static std::string compilerId;
     static dispatch_once_t once;
-    static std::mutex lock;
     dispatch_once(&once, ^{
         static const char kFramework[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework";
         std::string path = std::string(kFramework) + "/MTLCompiler";
@@ -267,17 +310,38 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
                           dlsym(lib, "MTLCodeGenServiceBuildRequest")
                     : nullptr;
         service = (create && build) ? create("xnu-cpu-metal") : nullptr;
-        // The compiler's path is the same in every macOS release: its LC_UUID and the OS build tell them apart,
-        // so a cached library never outlives the compiler (and metal_stdlib) that made it.
+    });
+    if (!service) return false;
+    if (type == 13 && request.size() > 16) {
+        // Source: the module cache goes where this process may write. The service has a place of its own.
+        NSString *cache = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"];
+        NSString *arg = [@" " stringByAppendingString:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:cache])];
+        const char *text = arg.UTF8String;
+        request.pop_back();  // the arguments' NUL
+        request.insert(request.end(), text, text + strlen(text) + 1);
+        uint64_t optionBytes = 0;
+        memcpy(&optionBytes, request.data() + 8, 8);
+        optionBytes += strlen(text);
+        memcpy(request.data() + 8, &optionBytes, 8);
+    }
+    const void *bytes = request.data();
+    size_t length = request.size();
+    xcmOnLargeStack(^{ build(service, nullptr, type, bytes, length, reply); });
+    return true;
+}
+
+static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &request, NSString **failure) {
+    static std::string compilerId;
+    static dispatch_once_t once;
+    static std::mutex lock;
+    dispatch_once(&once, ^{
+        // The OS build tells one macOS release's compiler (and metal_stdlib) from another's, so a cached library
+        // never outlives them.
         char osBuild[64] = "";
         size_t osBuildLen = sizeof(osBuild);
         sysctlbyname("kern.osversion", osBuild, &osBuildLen, nullptr, 0);
-        compilerId = path + "\n" + xcmImageUUID((const void *)build) + "\n" + osBuild;
+        compilerId = std::string("MTLCompiler\n") + xcmCompilerVersion() + "\n" + osBuild;
     });
-    if (!service) {
-        if (failure) *failure = @"MTLCompiler.framework not available";
-        return nil;
-    }
 
     static bool cacheEnabled = getenv("XNU_CPU_METAL_NO_MSL_CACHE") == nullptr;
     static std::mutex memCacheLock;
@@ -370,24 +434,23 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
     __block bool called = false;
     {
         std::lock_guard<std::mutex> guard(lock);
-        xcmOnLargeStack(^{
-            build(service, nullptr, type, request.data(), request.size(),
-                  ^(int32_t status, const void *reply, size_t length, const char *why) {
-                      called = true;
-                      uint32_t hdr = 0, warn = 0;
-                      if (reply && length >= 16) {
-                          memcpy(&hdr, (const uint8_t *)reply + 8, 4);
-                          memcpy(&warn, (const uint8_t *)reply + 12, 4);
-                      }
-                      if (status || !reply || length < 16 || (uint64_t)hdr + warn > length) {
-                          message = (why && *why) ? @(why)
-                                                  : [NSString stringWithFormat:@"MTLCompiler failed (status %d)", status];
-                          return;
-                      }
-                      metallib = [NSData dataWithBytes:(const uint8_t *)reply + hdr + warn
-                                                length:length - hdr - warn];
-                  });
-        });
+        XcmCodeGenReply take = ^(int32_t status, const void *reply, size_t length, const char *why) {
+            called = true;
+            uint32_t hdr = 0, warn = 0;
+            if (reply && length >= 16) {
+                memcpy(&hdr, (const uint8_t *)reply + 8, 4);
+                memcpy(&warn, (const uint8_t *)reply + 12, 4);
+            }
+            if (status || !reply || length < 16 || (uint64_t)hdr + warn > length) {
+                message = (why && *why) ? @(why) : [NSString stringWithFormat:@"MTLCompiler failed (status %d)", status];
+                return;
+            }
+            metallib = [NSData dataWithBytes:(const uint8_t *)reply + hdr + warn length:length - hdr - warn];
+        };
+        if (!xcmServiceRequest(type, request, take) && !xcmInProcessRequest(type, request, take)) {
+            if (failure) *failure = @"MTLCompiler.framework not available";
+            return nil;
+        }
     }
     if (!called) message = @"MTLCompiler did not respond";
     if (failure) *failure = message;
@@ -5509,7 +5572,6 @@ static NSString *xcmCompileArguments(MTLCompileOptions *options) {
     [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSObject *value, BOOL *) {
         [args addObject:xcmQuoteArg([NSString stringWithFormat:@"-D%@=%@", name, value])];
     }];
-    [args addObject:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"]])];
     // Arguments a framework passes as they are, in the compiler's own syntax (MTLCompileOptions' private
     // additionalCompilerArguments). Core Image's CIKL kernels need them: their Metal source carries Core Image's
     // headers inline and -D__BUILDING_RUNTIME_COMPILE_HEADER__ turns off the #include of the files, which no
