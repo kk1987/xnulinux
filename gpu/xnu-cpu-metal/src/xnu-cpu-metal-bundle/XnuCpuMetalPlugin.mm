@@ -6129,8 +6129,25 @@ static id xcmDev_newSampler(id self, SEL, MTLSamplerDescriptor *desc) {
     sd.lod_max_clamp = desc.lodMaxClamp;
     sd.normalized_coordinates = desc.normalizedCoordinates;
     sd.border_color = (uint64_t)desc.borderColor;
+    // One sampler for equal descriptors while it lives. A sampler takes one of the device's 3,999 indices, and an app
+    // may ask for the same few over and over: Blender makes about 7,500 at launch, 194 of them different.
+    static std::mutex lock;
+    static std::unordered_map<std::string, __weak XcmSampler *> samplers;
+    std::string key;
+    auto add = [&](const auto &field) { key.append((const char *)&field, sizeof(field)); };
+    add(sd.min_filter); add(sd.mag_filter); add(sd.mip_filter);
+    add(sd.s_address_mode); add(sd.t_address_mode); add(sd.r_address_mode);
+    add(sd.max_anisotropy); add(sd.compare_function); add(sd.lod_min_clamp); add(sd.lod_max_clamp);
+    add(sd.normalized_coordinates); add(sd.border_color);
+    const void *owner = (__bridge const void *)self;
+    add(owner);
+    std::lock_guard<std::mutex> guard(lock);
+    if (XcmSampler *kept = samplers[key]) return kept;
     Xm2vSampler *s = xm2v_sampler_new(gXm2vDevice, &sd);
-    return s ? [[XcmSampler alloc] initWithHandle:s device:self] : nil;
+    if (!s) return nil;
+    XcmSampler *made = [[XcmSampler alloc] initWithHandle:s device:self];
+    samplers[key] = made;
+    return made;
 }
 static id xcmDev_newDepthStencil(id self, SEL, MTLDepthStencilDescriptor *desc) {
     if (!gXm2vDevice || !desc) return nil;
