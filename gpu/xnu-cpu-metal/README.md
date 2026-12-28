@@ -98,6 +98,9 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
   addresses read at a run-time index. `patches/metal2vulkan/0009` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- Blender binds textures at slots and, from sixteen samplers on, puts the samplers in an argument buffer (EEVEE's deferred
+  lights). `patches/metal2vulkan/0018` samples the slot's image through such a sampler; without it lit surfaces are black.
+  `test/test_slot_argument_sampler.mm` reads the answers back.
 - Engines that compile their MSL at run time (3DMark's Steel Nomad) ask for a pipeline's reflection and bind each
   buffer and texture at the index it names; a nil reflection leaves every one at `0xFFFFFFFF`, and every draw empty.
   The plugin answers metal2vulkan's reflection (`xm2v_*_new_reflected`, JSON over the bridge) as `MTLBinding`
