@@ -1,0 +1,68 @@
+From: xnulinux
+Subject: [PATCH] nfs: do not invalidate a file with its directory busy
+
+nfs_vnop_lookup has the directory busy (shared) when nfs_dir_buf_cache_lookup gets the attributes of the file it found.
+If the file changed, nfs_getattr also invalidated its pages, and waited for the busy ones. A page can be busy for a
+pagein that waits for a reopen of the file (nfs_get_stateid, after a state recovery), and nfs4_open_rpc_internal needs
+the directory exclusively for that. So the three waited for each other, and every later open of the file for the
+invalidation: git and Claude Code hung on one repository's multi-pack-index for three hours, until the git in the pagein was
+killed. nfs_vnop_remove gets the attributes of the file with both nodes busy in the same way.
+
+Add NGA_NOINVAL, which gets the attributes and leaves the change recorded, and use it in both. The next nfs_getattr
+without it invalidates; nfs_vnop_open and nfs_bioread call it with nothing busy.
+---
+diff --git a/kext/nfs_vnops.c b/kext/nfs_vnops.c
+index 93bb9d0..a3b701d 100644
+--- a/kext/nfs_vnops.c
++++ b/kext/nfs_vnops.c
+@@ -1987,7 +1987,11 @@ nfsmout:
+ 				}
+ 			}
+ 		}
+-		if (NFS_CHANGED(nfsvers, np, nvap)) {
++		/*
++		 * With NGA_NOINVAL the change stays recorded (n_change is not
++		 * updated), so the next getattr without it invalidates.
++		 */
++		if (!(flags & NGA_NOINVAL) && NFS_CHANGED(nfsvers, np, nvap)) {
+ 			NFS_KDBG_INFO(NFSDBG_OP_GETATTR_INTERNAL, 0xabc003, NFSTOV(np), vtype, error);
+ 			if (vtype == VDIR) {
+ 				if (NFS_VNOP_DBG_ENABLED()) {
+@@ -4745,7 +4749,8 @@ again:
+ 		goto out;
+ 	}
+ 	if (!gotattr) {
+-		if (nfs_getattr(np, nvattr, ctx, NGA_CACHED)) {
++		/* no invalidation with dnp busy, see nfs_dir_buf_cache_lookup() */
++		if (nfs_getattr(np, nvattr, ctx, NGA_CACHED | NGA_NOINVAL)) {
+ 			nvattr->nva_nlink = 1;
+ 		}
+ 		gotattr = 1;
+@@ -6653,8 +6658,13 @@ done:
+ 		newnp->n_attrstamp = attrstamp;
+ 		*npp = newnp;
+ 		nfs_node_unlock(newnp);
+-		/* check if the dir buffer's attrs are out of date */
+-		if (!nfs_getattr(newnp, nvattr, ctx, NGA_CACHED) &&
++		/*
++		 * Check if the dir buffer's attrs are out of date.  The caller has
++		 * the directory busy, so don't invalidate a changed file here: that
++		 * waits for its busy pages, and the pagein that has one busy may be
++		 * reopening the file, which needs the directory.
++		 */
++		if (!nfs_getattr(newnp, nvattr, ctx, NGA_CACHED | NGA_NOINVAL) &&
+ 		    (newnp->n_attrstamp != attrstamp)) {
+ 			/* they are, so update them */
+ 			error = nfs_buf_get(dnp, lbn, NFS_DIRBLKSIZ, thd, NBLK_READ | NBLK_ONLYVALID, &bp);
+diff --git a/kext/nfsnode.h b/kext/nfsnode.h
+index 70d1fab..757098c 100644
+--- a/kext/nfsnode.h
++++ b/kext/nfsnode.h
+@@ -372,6 +372,7 @@ struct nfs_vattr {
+ #define NGA_ACL         0x0004  /* fetch ACL */
+ #define NGA_MONITOR     0x0008  /* vnode monitor attr update poll */
+ #define NGA_SOFT        0x0010  /* use cached attributes if ETIMEOUT */
++#define NGA_NOINVAL     0x0020  /* leave the buffers and pages of a changed node to the next getattr */
+ 
+ /* macros for initting/cleaning up nfs_vattr structures */
+ #define NVATTR_INIT(NVAP) \
