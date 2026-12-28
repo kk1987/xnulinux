@@ -1,0 +1,726 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: log what the faulting address belonged to
+
+The address of a fault alone does not tell a read of memory that was freed from one of an address that never was, or
+from one past a buffer's end.
+
+Enable VK_EXT_device_address_binding_report on each device that has VK_EXT_device_fault and it, and keep the GPU address
+ranges the driver reports: those bound now, and the last 65536 memory allocations and the last 65536 other objects
+unbound. With the address of an invalid read or write, log the ranges it is in, those it was in and how long before
+they were freed, and where it is in no live memory the nearest on each side. The report needs a messenger of
+VK_EXT_debug_utils, so the instance has that extension enabled where the loader has it. The client sees neither.
+
+The messages do not tell the device, so the ranges are of all devices of the context; their number is logged.
+
+---
+
+diff --git a/src/meson.build b/src/meson.build
+index 1603fef..7f2aaf1 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -71,6 +71,7 @@ vrend_venus_interop_sources = [
+ 
+ venus_sources = [
+    'venus/vkr_acceleration_structure.c',
++   'venus/vkr_address_map.c',
+    'venus/vkr_allocator.c',
+    'venus/vkr_buffer.c',
+    'venus/vkr_command_buffer.c',
+diff --git a/src/venus/vkr_address_map.c b/src/venus/vkr_address_map.c
+new file mode 100644
+index 0000000..2e3da6a
+--- /dev/null
++++ b/src/venus/vkr_address_map.c
+@@ -0,0 +1,326 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vkr_address_map.h"
++
++#include <inttypes.h>
++#include <time.h>
++
++/* how many unbound ranges are remembered, a power of two */
++#define VKR_ADDRESS_MAP_HISTORY 65536
++
++/* how many bound and how many unbound ranges are logged for an address */
++#define VKR_ADDRESS_MAP_LOG_MAX 8
++
++struct vkr_address_range {
++   /* the key: no padding */
++   struct {
++      uint64_t type;
++      uint64_t handle;
++      uint64_t base;
++      uint64_t size;
++   } key;
++
++   uint64_t bound_ns; /* 0 when the driver did not report it */
++   uint64_t unbound_ns;
++};
++
++/* the last ranges unbound: ranges[(count - 1) % VKR_ADDRESS_MAP_HISTORY] is the latest */
++struct vkr_address_history {
++   struct vkr_address_range *ranges;
++   uint64_t count;
++};
++
++struct vkr_address_map {
++   mtx_t mutex;
++
++   /* of vkr_address_range, each its own key */
++   struct hash_table *bound;
++
++   /* Only the end of a VkDeviceMemory makes an address invalid, so buffers and images,
++    * which come and go more often, do not push memory out.
++    */
++   struct vkr_address_history memory;
++   struct vkr_address_history others;
++
++   uint32_t device_count;
++
++   /* ranges not recorded for want of host memory */
++   uint32_t dropped;
++};
++
++static uint32_t
++vkr_address_range_hash(const void *key)
++{
++   return _mesa_hash_data(key, sizeof(((struct vkr_address_range *)0)->key));
++}
++
++static bool
++vkr_address_range_equal(const void *a, const void *b)
++{
++   return !memcmp(a, b, sizeof(((struct vkr_address_range *)0)->key));
++}
++
++static void
++vkr_address_range_free(struct hash_entry *entry)
++{
++   free(entry->data);
++}
++
++static uint64_t
++vkr_address_map_now(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++}
++
++struct vkr_address_map *
++vkr_address_map_create(void)
++{
++   struct vkr_address_map *map = calloc(1, sizeof(*map));
++   if (!map)
++      return NULL;
++
++   /* the pages are used as the ranges come */
++   map->memory.ranges = calloc(VKR_ADDRESS_MAP_HISTORY, sizeof(*map->memory.ranges));
++   map->others.ranges = calloc(VKR_ADDRESS_MAP_HISTORY, sizeof(*map->others.ranges));
++   map->bound =
++      _mesa_hash_table_create(NULL, vkr_address_range_hash, vkr_address_range_equal);
++   if (!map->memory.ranges || !map->others.ranges || !map->bound ||
++       mtx_init(&map->mutex, mtx_plain) != thrd_success) {
++      if (map->bound)
++         _mesa_hash_table_destroy(map->bound, NULL);
++      free(map->memory.ranges);
++      free(map->others.ranges);
++      free(map);
++      return NULL;
++   }
++
++   return map;
++}
++
++void
++vkr_address_map_destroy(struct vkr_address_map *map)
++{
++   _mesa_hash_table_destroy(map->bound, vkr_address_range_free);
++   free(map->memory.ranges);
++   free(map->others.ranges);
++   mtx_destroy(&map->mutex);
++   free(map);
++}
++
++void
++vkr_address_map_count_device(struct vkr_address_map *map)
++{
++   mtx_lock(&map->mutex);
++   map->device_count++;
++   mtx_unlock(&map->mutex);
++}
++
++static void
++vkr_address_map_bind(struct vkr_address_map *map, const struct vkr_address_range *range)
++{
++   /* NVIDIA's driver reports some ranges twice, and their end once */
++   if (_mesa_hash_table_search(map->bound, &range->key))
++      return;
++
++   struct vkr_address_range *bound = malloc(sizeof(*bound));
++   if (!bound) {
++      map->dropped++;
++      return;
++   }
++
++   *bound = *range;
++   bound->bound_ns = vkr_address_map_now();
++   if (!_mesa_hash_table_insert(map->bound, &bound->key, bound)) {
++      free(bound);
++      map->dropped++;
++   }
++}
++
++static void
++vkr_address_map_unbind(struct vkr_address_map *map, const struct vkr_address_range *range)
++{
++   struct vkr_address_history *history =
++      range->key.type == VK_OBJECT_TYPE_DEVICE_MEMORY ? &map->memory : &map->others;
++   struct vkr_address_range *unbound =
++      &history->ranges[history->count++ % VKR_ADDRESS_MAP_HISTORY];
++
++   *unbound = *range;
++
++   struct hash_entry *entry = _mesa_hash_table_search(map->bound, &range->key);
++   if (entry) {
++      struct vkr_address_range *bound = entry->data;
++      unbound->bound_ns = bound->bound_ns;
++      _mesa_hash_table_remove(map->bound, entry);
++      free(bound);
++   }
++
++   unbound->unbound_ns = vkr_address_map_now();
++}
++
++VkBool32 VKAPI_ATTR
++vkr_address_map_callback(UNUSED VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++                         UNUSED VkDebugUtilsMessageTypeFlagsEXT types,
++                         const VkDebugUtilsMessengerCallbackDataEXT *data,
++                         void *user_data)
++{
++   struct vkr_address_map *map = user_data;
++
++   const VkDeviceAddressBindingCallbackDataEXT *binding = data->pNext;
++   while (binding && binding->sType !=
++                        VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT)
++      binding = binding->pNext;
++   if (!binding)
++      return VK_FALSE;
++
++   struct vkr_address_range range = {
++      .key = {
++         .base = binding->baseAddress,
++         .size = binding->size,
++      },
++   };
++   if (data->objectCount) {
++      range.key.type = data->pObjects[0].objectType;
++      range.key.handle = data->pObjects[0].objectHandle;
++   }
++
++   mtx_lock(&map->mutex);
++   if (binding->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT)
++      vkr_address_map_bind(map, &range);
++   else
++      vkr_address_map_unbind(map, &range);
++   mtx_unlock(&map->mutex);
++
++   return VK_FALSE;
++}
++
++static bool
++vkr_address_range_overlaps(const struct vkr_address_range *range,
++                           uint64_t first,
++                           uint64_t last)
++{
++   return range->key.size && range->key.base <= last &&
++          range->key.base + (range->key.size - 1) >= first;
++}
++
++static void
++vkr_address_range_log(const struct vkr_address_range *range,
++                      const char *what,
++                      uint64_t address,
++                      uint64_t now)
++{
++   const char *type;
++   switch (range->key.type) {
++   case VK_OBJECT_TYPE_DEVICE_MEMORY:
++      type = "memory";
++      break;
++   case VK_OBJECT_TYPE_BUFFER:
++      type = "buffer";
++      break;
++   case VK_OBJECT_TYPE_IMAGE:
++      type = "image";
++      break;
++   default:
++      type = "object";
++      break;
++   }
++
++   char life[96];
++   if (range->unbound_ns && range->bound_ns)
++      snprintf(life, sizeof(life), "freed %.3f ms ago after %.3f ms",
++               (now - range->unbound_ns) / 1e6,
++               (range->unbound_ns - range->bound_ns) / 1e6);
++   else if (range->unbound_ns)
++      snprintf(life, sizeof(life), "freed %.3f ms ago", (now - range->unbound_ns) / 1e6);
++   else
++      snprintf(life, sizeof(life), "made %.3f ms ago", (now - range->bound_ns) / 1e6);
++
++   /* the address may be below the base, by its precision or as a neighbour's */
++   const bool below = address < range->key.base;
++   vkr_log("device fault: %s %s 0x%" PRIx64 " (type %" PRIu64 ") at 0x%" PRIx64
++           "+0x%" PRIx64 ", the address is base%s0x%" PRIx64 ", %s",
++           what, type, range->key.handle, range->key.type, range->key.base,
++           range->key.size, below ? "-" : "+",
++           below ? range->key.base - address : address - range->key.base, life);
++}
++
++/* Log the last ranges unbound at [first, last], the latest first; returns their number. */
++static uint32_t
++vkr_address_history_log(const struct vkr_address_history *history,
++                        uint64_t first,
++                        uint64_t last,
++                        uint64_t address,
++                        uint64_t now)
++{
++   const uint64_t kept = MIN2(history->count, VKR_ADDRESS_MAP_HISTORY);
++   uint32_t found = 0;
++
++   for (uint64_t i = 1; i <= kept; i++) {
++      const struct vkr_address_range *range =
++         &history->ranges[(history->count - i) % VKR_ADDRESS_MAP_HISTORY];
++      if (!vkr_address_range_overlaps(range, first, last))
++         continue;
++      if (found++ < VKR_ADDRESS_MAP_LOG_MAX)
++         vkr_address_range_log(range, "freed", address, now);
++   }
++
++   return found;
++}
++
++void
++vkr_address_map_log(struct vkr_address_map *map, uint64_t address, uint64_t precision)
++{
++   /* the precision is a power of two */
++   const uint64_t mask = precision ? precision - 1 : 0;
++   const uint64_t first = address & ~mask;
++   const uint64_t last = address | mask;
++
++   mtx_lock(&map->mutex);
++
++   const uint64_t now = vkr_address_map_now();
++   const struct vkr_address_range *below = NULL;
++   const struct vkr_address_range *above = NULL;
++   uint32_t bound = 0;
++   uint32_t bound_memory = 0;
++
++   hash_table_foreach (map->bound, entry) {
++      const struct vkr_address_range *range = entry->data;
++      const bool is_memory = range->key.type == VK_OBJECT_TYPE_DEVICE_MEMORY;
++
++      if (vkr_address_range_overlaps(range, first, last)) {
++         if (bound++ < VKR_ADDRESS_MAP_LOG_MAX)
++            vkr_address_range_log(range, "live", address, now);
++         bound_memory += is_memory;
++      } else if (is_memory && range->key.base < first) {
++         if (!below || range->key.base + range->key.size > below->key.base + below->key.size)
++            below = range;
++      } else if (is_memory) {
++         if (!above || range->key.base < above->key.base)
++            above = range;
++      }
++   }
++
++   const uint32_t freed_memory =
++      vkr_address_history_log(&map->memory, first, last, address, now);
++   const uint32_t freed_others =
++      vkr_address_history_log(&map->others, first, last, address, now);
++
++   if (!bound_memory) {
++      if (below)
++         vkr_address_range_log(below, "next below, live", address, now);
++      if (above)
++         vkr_address_range_log(above, "next above, live", address, now);
++   }
++
++   vkr_log("device fault: at 0x%" PRIx64 " %u live ranges (%u memory), freed %u memory and "
++           "%u others; known: %u live, freed %" PRIu64 " memory and %" PRIu64
++           " others (the last %u of each kept), %u dropped, of %u devices",
++           first, bound, bound_memory, freed_memory, freed_others,
++           _mesa_hash_table_num_entries(map->bound), map->memory.count, map->others.count,
++           VKR_ADDRESS_MAP_HISTORY, map->dropped, map->device_count);
++
++   mtx_unlock(&map->mutex);
++}
+diff --git a/src/venus/vkr_address_map.h b/src/venus/vkr_address_map.h
+new file mode 100644
+index 0000000..6a07b2e
+--- /dev/null
++++ b/src/venus/vkr_address_map.h
+@@ -0,0 +1,40 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_ADDRESS_MAP_H
++#define VKR_ADDRESS_MAP_H
++
++#include "vkr_common.h"
++
++/* The GPU address ranges of a context's memory, buffers and images: those bound now, and
++ * the last ones unbound.  Kept from what the driver reports through
++ * VK_EXT_device_address_binding_report, to tell what a faulting address belongs or
++ * belonged to.
++ */
++struct vkr_address_map;
++
++struct vkr_address_map *
++vkr_address_map_create(void);
++
++void
++vkr_address_map_destroy(struct vkr_address_map *map);
++
++/* A device that reports its ranges was made. */
++void
++vkr_address_map_count_device(struct vkr_address_map *map);
++
++/* for a messenger of VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT, with the
++ * map as its pUserData
++ */
++VkBool32 VKAPI_ATTR
++vkr_address_map_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++                         VkDebugUtilsMessageTypeFlagsEXT types,
++                         const VkDebugUtilsMessengerCallbackDataEXT *data,
++                         void *user_data);
++
++/* Log what is and what was at an address the driver reported with that precision. */
++void
++vkr_address_map_log(struct vkr_address_map *map, uint64_t address, uint64_t precision);
++
++#endif /* VKR_ADDRESS_MAP_H */
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 5a467cc..c066260 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -7,10 +7,12 @@
+ 
+ #include "vn_protocol_renderer_device.h"
+ 
++#include "vkr_address_map.h"
+ #include "vkr_command_buffer.h"
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_instance.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
+ 
+@@ -136,6 +138,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
+    ext_count += physical_dev->EXT_device_fault;
++   ext_count += physical_dev->EXT_device_address_binding_report;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -164,6 +167,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
+       if (physical_dev->EXT_device_fault)
+          exts[ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
++      if (physical_dev->EXT_device_address_binding_report)
++         exts[ext_count++] = VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME;
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+@@ -179,7 +184,16 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkCreateDevice_args_handle(args);
+ 
+-   /* the extension is not in the protocol, so the client's chain cannot have it */
++   /* these extensions are not in the protocol, so the client's chain cannot have them */
++   const void *client_next = args->pCreateInfo->pNext;
++   VkPhysicalDeviceAddressBindingReportFeaturesEXT report_features = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT,
++      .pNext = (void *)client_next,
++      .reportAddressBinding = VK_TRUE,
++   };
++   if (physical_dev->EXT_device_address_binding_report)
++      ((VkDeviceCreateInfo *)args->pCreateInfo)->pNext = &report_features;
++
+    VkPhysicalDeviceFaultFeaturesEXT fault_features = {
+       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
+       .pNext = (void *)args->pCreateInfo->pNext,
+@@ -190,9 +204,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+-   /* fault_features does not outlive this function, args may */
+-   if (physical_dev->EXT_device_fault)
+-      ((VkDeviceCreateInfo *)args->pCreateInfo)->pNext = fault_features.pNext;
++   /* the features do not outlive this function, args may */
++   ((VkDeviceCreateInfo *)args->pCreateInfo)->pNext = client_next;
+    if (args->ret != VK_SUCCESS) {
+       free(exts);
+       free(dev);
+@@ -216,6 +229,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          dev->base.handle.device, "vkGetDeviceFaultInfoEXT");
+    }
+ 
++   if (physical_dev->EXT_device_address_binding_report) {
++      dev->address_map = ctx->instance->address_map;
++      vkr_address_map_count_device(dev->address_map);
++   }
++
+    free(exts);
+ 
+    args->ret = vkr_device_create_queues(ctx, dev, args->pCreateInfo->queueCreateInfoCount,
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 6bc8fbb..045fd3d 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -39,6 +39,9 @@ struct vkr_device {
+ 
+    /* set when EXT_device_fault is supported */
+    PFN_vkGetDeviceFaultInfoEXT GetDeviceFaultInfoEXT;
++
++   /* the instance's, set when EXT_device_address_binding_report is supported */
++   struct vkr_address_map *address_map;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+ 
+diff --git a/src/venus/vkr_instance.c b/src/venus/vkr_instance.c
+index 21b1d82..1ce5ba9 100644
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -7,6 +7,7 @@
+ 
+ #include "vn_protocol_renderer_instance.h"
+ 
++#include "vkr_address_map.h"
+ #include "vkr_context.h"
+ #include "vkr_physical_device.h"
+ 
+@@ -102,6 +103,65 @@ vkr_validation_callback(UNUSED VkDebugUtilsMessageSeverityFlagBitsEXT messageSev
+    return true;
+ }
+ 
++static bool
++vkr_instance_has_debug_utils(struct vn_global_proc_table *vk)
++{
++   uint32_t count = 0;
++   if (vk->EnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS)
++      return false;
++
++   VkExtensionProperties *exts = calloc((size_t)count + 1, sizeof(*exts));
++   if (!exts)
++      return false;
++
++   bool found = false;
++   if (vk->EnumerateInstanceExtensionProperties(NULL, &count, exts) == VK_SUCCESS) {
++      for (uint32_t i = 0; i < count && !found; i++)
++         found = !strcmp(exts[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
++   }
++
++   free(exts);
++   return found;
++}
++
++/* Have the address ranges of the instance's devices recorded, for vkr_device_log_fault.
++ * The client does not depend on it: without it a fault is logged as an address alone.
++ */
++static void
++vkr_instance_init_address_map(struct vkr_instance *instance)
++{
++   VkInstance handle = instance->base.handle.instance;
++
++   instance->create_debug_utils_messenger =
++      (PFN_vkCreateDebugUtilsMessengerEXT)instance->get_proc_addr(
++         handle, "vkCreateDebugUtilsMessengerEXT");
++   instance->destroy_debug_utils_messenger =
++      (PFN_vkDestroyDebugUtilsMessengerEXT)instance->get_proc_addr(
++         handle, "vkDestroyDebugUtilsMessengerEXT");
++   if (!instance->create_debug_utils_messenger || !instance->destroy_debug_utils_messenger)
++      return;
++
++   instance->address_map = vkr_address_map_create();
++   if (!instance->address_map)
++      return;
++
++   const VkDebugUtilsMessengerCreateInfoEXT create_info = {
++      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
++      .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
++                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
++                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
++                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
++      .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT,
++      .pfnUserCallback = vkr_address_map_callback,
++      .pUserData = instance->address_map,
++   };
++   if (instance->create_debug_utils_messenger(handle, &create_info, NULL,
++                                              &instance->address_messenger) != VK_SUCCESS) {
++      vkr_address_map_destroy(instance->address_map);
++      instance->address_map = NULL;
++   }
++}
++
+ static inline void
+ vkr_instance_init_proc_table(struct vkr_instance *instance, struct vkr_context *ctx)
+ {
+@@ -198,6 +258,10 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+       create_info->pNext = &messenger_create_info;
+    }
+ 
++   const bool has_debug_utils = vkr_instance_has_debug_utils(vk);
++   if (has_debug_utils && ctx->validate_level == VKR_CONTEXT_VALIDATE_NONE)
++      ext_names[ext_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
++
+ #ifdef __APPLE__
+    if (vkr_library_has_portability_enumeration(
+           vk->EnumerateInstanceExtensionProperties)) {
+@@ -264,6 +328,9 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+       }
+    }
+ 
++   if (has_debug_utils)
++      vkr_instance_init_address_map(instance);
++
+    vkr_context_add_instance(ctx, instance, app_info.pApplicationName);
+ }
+ 
+@@ -287,9 +354,17 @@ vkr_instance_destroy(struct vkr_context *ctx,
+                                               instance->validation_messenger, NULL);
+    }
+ 
++   if (instance->address_map) {
++      instance->destroy_debug_utils_messenger(instance->base.handle.instance,
++                                              instance->address_messenger, NULL);
++   }
++
+    if (destroy_vk || ctx->on_worker_thread)
+       vk->DestroyInstance(instance->base.handle.instance, NULL);
+ 
++   if (instance->address_map)
++      vkr_address_map_destroy(instance->address_map);
++
+    free(instance->physical_device_handles);
+    free(instance->physical_devices);
+ 
+diff --git a/src/venus/vkr_instance.h b/src/venus/vkr_instance.h
+index edd2ec0..70fae35 100644
+--- a/src/venus/vkr_instance.h
++++ b/src/venus/vkr_instance.h
+@@ -21,6 +21,10 @@ struct vkr_instance {
+    PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger;
+    VkDebugUtilsMessengerEXT validation_messenger;
+ 
++   /* set when EXT_debug_utils is supported */
++   struct vkr_address_map *address_map;
++   VkDebugUtilsMessengerEXT address_messenger;
++
+    uint32_t physical_device_count;
+    VkPhysicalDevice *physical_device_handles;
+    struct vkr_physical_device **physical_devices;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 9866d38..89cfc98 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -301,7 +301,8 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+ }
+ 
+ static void
+-vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
++vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev,
++                                    const struct vkr_instance *instance)
+ {
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+@@ -337,6 +338,9 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+          physical_dev->EXT_device_fault = true;
++      else if (!strcmp(props->extensionName,
++                       VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME))
++         physical_dev->EXT_device_address_binding_report = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
+ 
+@@ -381,6 +385,22 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+       physical_dev->EXT_device_fault = fault_features.deviceFault;
+    }
+ 
++   if (!physical_dev->EXT_device_fault || !instance->address_map)
++      physical_dev->EXT_device_address_binding_report = false;
++
++   if (physical_dev->EXT_device_address_binding_report) {
++      VkPhysicalDeviceAddressBindingReportFeaturesEXT report_features = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT,
++      };
++      VkPhysicalDeviceFeatures2 features2 = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++         .pNext = &report_features,
++      };
++      vk->GetPhysicalDeviceFeatures2(handle, &features2);
++      physical_dev->EXT_device_address_binding_report =
++         report_features.reportAddressBinding;
++   }
++
+    /* On macOS, VK_KHR_external_memory_fd is emulated with POSIX shm that is
+     * imported as host memory. Neither MoltenVK nor KosmicKrisp supports
+     * fd-based memory export natively.
+@@ -514,7 +534,7 @@ vkr_dispatch_vkEnumeratePhysicalDevices(struct vn_dispatch_context *dispatch,
+       vkr_physical_device_init_properties(physical_dev);
+       physical_dev->api_version =
+          MIN2(physical_dev->properties.apiVersion, instance->api_version);
+-      vkr_physical_device_init_extensions(physical_dev);
++      vkr_physical_device_init_extensions(physical_dev, instance);
+       vkr_physical_device_init_memory_properties(physical_dev);
+       vkr_physical_device_init_extra_properties(physical_dev);
+       vkr_physical_device_init_queue_family_properties(physical_dev);
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 932eba7..8286b85 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -33,6 +33,9 @@ struct vkr_physical_device {
+    /* with its deviceFault feature */
+    bool EXT_device_fault;
+ 
++   /* with its reportAddressBinding feature, and only with EXT_device_fault */
++   bool EXT_device_address_binding_report;
++
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    bool mem_type_spoof;
+    VkPhysicalDeviceIDProperties id_properties;
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index ebcdb1b..01705d5 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -10,6 +10,7 @@
+ 
+ #include "vn_protocol_renderer_queue.h"
+ 
++#include "vkr_address_map.h"
+ #include "vkr_context.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+@@ -636,6 +637,15 @@ vkr_device_log_fault(struct vkr_device *dev)
+       vkr_log("device fault: %s at 0x%" PRIx64 ", precision 0x%" PRIx64,
+               vkr_device_fault_address_type_name(addrs[i].addressType),
+               (uint64_t)addrs[i].reportedAddress, (uint64_t)addrs[i].addressPrecision);
++
++      /* a shader's code is in the driver's own memory, which it does not report */
++      const bool is_access =
++         addrs[i].addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT ||
++         addrs[i].addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT;
++      if (is_access && dev->address_map) {
++         vkr_address_map_log(dev->address_map, addrs[i].reportedAddress,
++                             addrs[i].addressPrecision);
++      }
+    }
+    for (uint32_t i = 0; i < counts.vendorInfoCount; i++) {
+       vkr_log("device fault: vendor \"%.*s\", code 0x%" PRIx64 ", data 0x%" PRIx64,
