@@ -35,12 +35,10 @@ patch. For the others the case only puts load on the same code, and passing it d
 | 0010 | deadlock: I/O waits for a recovery that waits for it | `truncate` | yes |
 | 0011 | a recalled delegation is returned five seconds late | `recall` | seen in use, not by this case |
 | 0012 | the state ID of a file that was made again goes to the old one | `create` | yes |
+| 0013 | nobody closes the open of a create whose open fails | `create` | yes, in some runs |
 
-## Known failure
+A leaked open shows only when the guest reclaims the vnode, so the tool looks for those after the unmount and reports
+them on a line of their own.
 
-`create` still leaks an open now and then: two in 70 seconds of it, none in most runs. The open file has a read-write
-count of one that nobody closes, and the tool reports it after the unmount ("the kernel still counted opens"). The file
-stays open on the server until the guest reclaims the vnode, which sends the CLOSE. Nothing hangs. The cause isn't known.
-
-In `create` a process may also get ENOENT for a file that it has just created, if another one deletes it before the open
-that follows the create. The case allows that.
+In `create` a process may get ENOENT or ESTALE for a file that it has just created or opened, if another one deletes it
+before the kernel counts the vnode as in use. The case allows that.

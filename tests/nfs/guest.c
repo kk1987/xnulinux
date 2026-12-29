@@ -39,7 +39,7 @@ static double now(void)
 
 static void fail(const char *what)
 {
-	if (gone_ok && errno == ENOENT)
+	if (gone_ok && (errno == ENOENT || errno == ESTALE))
 		return;
 	if (bad++ < 3)
 		fprintf(stderr, "%s %s: %s\n", what, path + strlen(dir) + 1, strerror(errno));

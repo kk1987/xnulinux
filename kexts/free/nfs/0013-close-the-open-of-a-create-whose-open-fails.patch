@@ -1,0 +1,288 @@
+From: xnulinux
+Subject: [PATCH] nfs: close the open of a create whose open fails
+
+nfs4_vnop_create() leaves the file open for the VNOP_OPEN that follows, and marks that with NFS_OPEN_FILE_CREATE. Two
+things left that open to nobody, and the file stayed open on the server until the vnode was reclaimed:
+
+- nfs_vnop_open() could fail before it looked at the mark. If another process has deleted the file by then, its node is
+  no longer hashed and nfs_node_lock() returns ENOENT. No one had a use count on the vnode yet, so nfs_vnop_inactive()
+  wasn't called either. Close the create's open when VNOP_OPEN fails.
+- The mark was set without nof_lock. A thread that wanted the file busy set NFS_OPEN_FILE_WANT at the same moment and
+  wrote the old flags back, and VNOP_OPEN then sent an open of its own. Change the flags only with the lock held.
+---
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -2583,6 +2583,18 @@ nfs_open_file_clear_busy(struct nfs_open_file *nofp)
+ 	}
+ }
+ 
++/*
++ * Set and clear flags of an open file.  Even with the open file busy this needs
++ * the lock, as a thread that wants it busy sets NFS_OPEN_FILE_WANT meanwhile.
++ */
++void
++nfs_open_file_update_flags(struct nfs_open_file *nofp, uint16_t set, uint16_t clear)
++{
++	lck_mtx_lock(&nofp->nof_lock);
++	nofp->nof_flags = (nofp->nof_flags | set) & ~clear;
++	lck_mtx_unlock(&nofp->nof_lock);
++}
++
+ static int
+ nfs_open_file_closing_wait(struct nfs_open_file *nofp, thread_t thd)
+ {
+@@ -3405,7 +3417,7 @@ restart:
+ 		}
+ #endif
+ 		if (!error) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_NEEDCLOSE;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_NEEDCLOSE, 0);
+ 		}
+ 		if (error) {
+ 			goto out;
+@@ -5972,15 +5984,15 @@ again:
+ 	nfsmout_if(error);
+ 
+ 	if (rflags & NFS_OPEN_RESULT_LOCKTYPE_POSIX) {
+-		nofp->nof_flags |= NFS_OPEN_FILE_POSIXLOCK;
++		nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_POSIXLOCK, 0);
+ 	}
+ 
+ 	if (NM_VERS41(nmp)) {
+ 		if (rflags & NFS_OPEN_RESULT_PRESERVE_UNLINKED) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_PRESERVE_UNLINKED;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_PRESERVE_UNLINKED, 0);
+ 		}
+ 		if (rflags & NFS_OPEN_RESULT_MAY_NOTIFY_LOCK) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_MAY_NOTIFY_LOCK;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_MAY_NOTIFY_LOCK, 0);
+ 		}
+ 	} else {
+ 		/* NFSv4.0 */
+@@ -6445,14 +6457,14 @@ nfs4_claim_delegated_open_rpc(
+ 	error = nfs_loadattrcache(np, nvattr, &xid, 1);
+ 	nfsmout_if(error);
+ 	if (rflags & NFS_OPEN_RESULT_LOCKTYPE_POSIX) {
+-		nofp->nof_flags |= NFS_OPEN_FILE_POSIXLOCK;
++		nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_POSIXLOCK, 0);
+ 	}
+ 	if (NM_VERS41(nmp)) {
+ 		if (rflags & NFS_OPEN_RESULT_PRESERVE_UNLINKED) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_PRESERVE_UNLINKED;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_PRESERVE_UNLINKED, 0);
+ 		}
+ 		if (rflags & NFS_OPEN_RESULT_MAY_NOTIFY_LOCK) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_MAY_NOTIFY_LOCK;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_MAY_NOTIFY_LOCK, 0);
+ 		}
+ 	}
+ nfsmout:
+@@ -6767,14 +6779,14 @@ nfs4_open_reclaim_rpc(
+ 	error = nfs_loadattrcache(np, nvattr, &xid, 1);
+ 	nfsmout_if(error);
+ 	if (rflags & NFS_OPEN_RESULT_LOCKTYPE_POSIX) {
+-		nofp->nof_flags |= NFS_OPEN_FILE_POSIXLOCK;
++		nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_POSIXLOCK, 0);
+ 	}
+ 	if (NM_VERS41(nmp)) {
+ 		if (rflags & NFS_OPEN_RESULT_PRESERVE_UNLINKED) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_PRESERVE_UNLINKED;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_PRESERVE_UNLINKED, 0);
+ 		}
+ 		if (rflags & NFS_OPEN_RESULT_MAY_NOTIFY_LOCK) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_MAY_NOTIFY_LOCK;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_MAY_NOTIFY_LOCK, 0);
+ 		}
+ 	}
+ nfsmout:
+@@ -7657,7 +7669,7 @@ restart:
+ 		}
+ #endif
+ 		if (!error) {
+-			nofp->nof_flags |= NFS_OPEN_FILE_NEEDCLOSE;
++			nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_NEEDCLOSE, 0);
+ 		}
+ 	}
+ 	if (nofp) {
+@@ -7847,8 +7859,10 @@ restart:
+ 	}
+ 	newnofp = NULL;
+ 	/* mark the node as holding a create-initiated open */
++	lck_mtx_lock(&nofp->nof_lock);
+ 	nofp->nof_flags |= NFS_OPEN_FILE_CREATE;
+ 	nofp->nof_creator = current_thread();
++	lck_mtx_unlock(&nofp->nof_lock);
+ out:
+ 	if (nofp && !busyerror) {
+ 		nfs_open_file_clear_busy(nofp);
+@@ -9156,7 +9170,7 @@ nfsmout:
+ 				newnofp = NULL;
+ 				nofpbusyerror = 0;
+ 				/* mark the node as holding a create-initiated open */
+-				nofp->nof_flags |= NFS_OPEN_FILE_CREATE;
++				nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_CREATE, 0);
+ 				nofp->nof_creator = current_thread();
+ 				if (nofpp) {
+ 					*nofpp = nofp;
+@@ -9633,7 +9647,7 @@ nfs4_vnop_setxattr(
+ 	}
+ 	/* grab the open state from the get/create/open */
+ 	if (nofp && !(error = nfs_open_file_set_busy(nofp, NULL))) {
+-		nofp->nof_flags &= ~NFS_OPEN_FILE_CREATE;
++		nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_CREATE);
+ 		nofp->nof_creator = NULL;
+ 		nfs_open_file_clear_busy(nofp);
+ 	}
+diff --git a/kext/nfs_client.h b/kext/nfs_client.h
+--- a/kext/nfs_client.h
++++ b/kext/nfs_client.h
+@@ -586,6 +586,7 @@ void    nfs_open_file_destroy(struct nfs_open_file *);
+ int     nfs_open_file_set_busy(struct nfs_open_file *, thread_t);
+ int     nfs_open_file_try_set_busy(struct nfs_open_file *, thread_t);
+ void    nfs_open_file_clear_busy(struct nfs_open_file *);
++void    nfs_open_file_update_flags(struct nfs_open_file *, uint16_t, uint16_t);
+ void    nfs_open_file_add_open(struct nfs_open_file *, uint32_t, uint32_t, int);
+ void    nfs_open_file_remove_open_find(struct nfs_open_file *, uint32_t, uint32_t, uint8_t *, uint8_t *, int *);
+ void    nfs_open_file_remove_open(struct nfs_open_file *, uint32_t, uint32_t);
+diff --git a/kext/nfs_node.c b/kext/nfs_node.c
+--- a/kext/nfs_node.c
++++ b/kext/nfs_node.c
+@@ -814,13 +814,13 @@ restart:
+ 				}
+ 				goto restart;
+ 			}
+-			nofp->nof_flags &= ~NFS_OPEN_FILE_CREATE;
++			nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_CREATE);
+ 			lck_mtx_unlock(&np->n_openlock);
+ 			error = nfs_close(np, nofp, NFS_OPEN_SHARE_ACCESS_BOTH, NFS_OPEN_SHARE_DENY_NONE, ctx);
+ 			if (error) {
+ 				NP(np, "nfs_vnop_inactive: create close error: %d", error);
+ 				if (error != NFSERR_NOENT) {
+-					nofp->nof_flags |= NFS_OPEN_FILE_CREATE;
++					nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_CREATE, 0);
+ 				}
+ 			}
+ 			nfs_open_file_clear_busy(nofp);
+@@ -835,9 +835,9 @@ restart:
+ 			 * If the file is marked as needing reopen, but this was the only
+ 			 * open on the file, just drop the open.
+ 			 */
+-			nofp->nof_flags &= ~NFS_OPEN_FILE_NEEDCLOSE;
++			nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_NEEDCLOSE);
+ 			if ((nofp->nof_flags & NFS_OPEN_FILE_REOPEN) && (nofp->nof_opencnt == 1)) {
+-				nofp->nof_flags &= ~NFS_OPEN_FILE_REOPEN;
++				nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_REOPEN);
+ 				nofp->nof_r--;
+ 				nofp->nof_opencnt--;
+ 				nofp->nof_access = 0;
+@@ -867,7 +867,7 @@ restart:
+ 				if (error) {
+ 					NP(np, "nfs_vnop_inactive: need close error: %d", error);
+ 					if (error != NFSERR_NOENT) {
+-						nofp->nof_flags |= NFS_OPEN_FILE_NEEDCLOSE;
++						nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_NEEDCLOSE, 0);
+ 					}
+ 				}
+ 				nfs_open_file_clear_busy(nofp);
+diff --git a/kext/nfs_vnops.c b/kext/nfs_vnops.c
+--- a/kext/nfs_vnops.c
++++ b/kext/nfs_vnops.c
+@@ -806,6 +806,58 @@ out_return:
+ }
+ 
+ 
++#if CONFIG_NFS4
++/*
++ * nfs4_vnop_create() leaves the file open for the VNOP_OPEN that follows.  If
++ * that one fails before it takes the open over, for one because another process
++ * deleted the file, close it here.  Nobody has a use count on the vnode yet, so
++ * nfs_vnop_inactive() won't be called to do it.
++ */
++static void
++nfs4_close_create_open(nfsnode_t np, vfs_context_t ctx)
++{
++	struct nfsmount *nmp = NFSTONMP(np);
++	struct nfs_open_owner *noop;
++	struct nfs_open_file *nofp;
++	int error, closeerror;
++
++	if (nfs_mount_gone(nmp) || !(noop = nfs_open_owner_find(nmp, vfs_context_ucred(ctx), vfs_context_proc(ctx), 0))) {
++		return;
++	}
++restart:
++	nofp = NULL;
++	closeerror = 0;
++	if (nfs_mount_state_in_use_start(nmp, NULL)) {
++		goto out;
++	}
++	error = nfs_open_file_find(np, noop, &nofp, 0, 0, 0);
++	if (!error && (nofp->nof_flags & NFS_OPEN_FILE_REOPEN)) {
++		nfs_mount_state_in_use_end(nmp, 0);
++		if (!nfs4_reopen(nofp, NULL)) {
++			goto restart;
++		}
++		goto out;
++	}
++	if (!error && !nfs_open_file_set_busy(nofp, NULL)) {
++		if ((nofp->nof_flags & NFS_OPEN_FILE_CREATE) && (nofp->nof_creator == current_thread())) {
++			closeerror = nfs_close(np, nofp, NFS_OPEN_SHARE_ACCESS_BOTH, NFS_OPEN_SHARE_DENY_NONE, ctx);
++			if (closeerror) {
++				NP(np, "nfs4_close_create_open: close error %d, %d", closeerror, kauth_cred_getuid(noop->noo_cred));
++			}
++			if (!nfs_mount_state_error_should_restart(closeerror)) {
++				nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_CREATE);
++			}
++		}
++		nfs_open_file_clear_busy(nofp);
++	}
++	if (nfs_mount_state_in_use_end(nmp, closeerror)) {
++		goto restart;
++	}
++out:
++	nfs_open_owner_rele(noop);
++}
++#endif
++
+ /*
+  * NFS open vnode op
+  *
+@@ -1053,7 +1105,7 @@ restart:
+ 				NP(np, "nfs_vnop_open: create close error %d, %d", error, kauth_cred_getuid(nofp->nof_owner->noo_cred));
+ 			}
+ 			if (!nfs_mount_state_error_should_restart(closeerror)) {
+-				nofp->nof_flags &= ~NFS_OPEN_FILE_CREATE;
++				nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_CREATE);
+ 			}
+ 		}
+ 	}
+@@ -1085,6 +1137,11 @@ out:
+ 	}
+ 
+ out_return:
++#if CONFIG_NFS4
++	if (error && nmp && (nmp->nm_vers >= NFS_VER4) && (vnode_vtype(vp) == VREG)) {
++		nfs4_close_create_open(np, ctx);
++	}
++#endif
+ 	NFS_KDBG_EXIT(NFSDBG_VN_OPEN, NFSNODE_FILEID(np), vp, np, error);
+ 	return NFS_MAPERR(error);
+ }
+@@ -2339,7 +2396,7 @@ restart:
+ 					/* we don't have the file open for write access, so open it */
+ 					error = nfs4_open(np, nofp, NFS_OPEN_SHARE_ACCESS_WRITE, NFS_OPEN_SHARE_DENY_NONE, ctx);
+ 					if (!error) {
+-						nofp->nof_flags |= NFS_OPEN_FILE_SETATTR;
++						nfs_open_file_update_flags(nofp, NFS_OPEN_FILE_SETATTR, 0);
+ 					}
+ 					if (nfs_mount_state_error_should_restart(error)) {
+ 						nfs_open_file_clear_busy(nofp);
+@@ -2593,7 +2650,7 @@ restart:
+ 					if (err) {
+ 						NP(np, "nfs_vnop_setattr: close error: %d", err);
+ 					}
+-					nofp->nof_flags &= ~NFS_OPEN_FILE_SETATTR;
++					nfs_open_file_update_flags(nofp, 0, NFS_OPEN_FILE_SETATTR);
+ 				}
+ 				nfs_open_file_clear_busy(nofp);
+ 				nofp = NULL;
