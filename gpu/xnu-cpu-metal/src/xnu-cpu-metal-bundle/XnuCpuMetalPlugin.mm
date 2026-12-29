@@ -212,10 +212,48 @@ static const char *xcmCompilerVersion() {
     return version;
 }
 
+static NSString *xcmQuoteArg(NSString *text);
+
+// Where the compiler keeps the built metal_stdlib module (8 MB for each set of language options), and the token that
+// lets the service write there: as Metal.framework sends for Apple's own devices, and in a place that Chromium's GPU
+// sandbox lets a token be issued for. Without -fmodules-cache-path the service built the module again for every
+// library, 150 to 280 ms each time, against 5 ms with the module there.
+struct XcmModuleCache {
+    NSString *path;
+    const char *token;
+};
+static const XcmModuleCache &xcmServiceModuleCache() {
+    static XcmModuleCache cache = {};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        auto where = (NSString *(*)(void))dlsym(RTLD_DEFAULT, "MTLGetModulesCachePath");
+        auto issue = (char *(*)(const char *, const char *, uint32_t))dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
+        cache.path = where ? [where() copy] : nil;
+        if (!cache.path.length || !issue) return;
+        [[NSFileManager defaultManager] createDirectoryAtPath:cache.path withIntermediateDirectories:YES attributes:nil error:nil];
+        cache.token = issue("com.apple.app-sandbox.read-write", cache.path.fileSystemRepresentation, 0);
+    });
+    return cache;
+}
+
+// A request to compile source (type 13), with the module cache's place added to its arguments.
+static std::vector<uint8_t> xcmWithModuleCache(std::vector<uint8_t> request, NSString *cache) {
+    NSString *arg = [@" " stringByAppendingString:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:cache])];
+    const char *text = arg.UTF8String;
+    request.pop_back();  // the arguments' NUL
+    request.insert(request.end(), text, text + strlen(text) + 1);
+    uint64_t optionBytes = 0;
+    memcpy(&optionBytes, request.data() + 8, 8);
+    optionBytes += strlen(text);
+    memcpy(request.data() + 8, &optionBytes, 8);
+    return request;
+}
+
 // One request to the service. False where this process cannot reach it (a sandbox without the lookup); a compiler
 // that crashes is a failure the reply reports, since the same request would crash this process too.
 // The caller holds the compile lock: one request at a time.
-static bool xcmServiceRequest(uint32_t type, const std::vector<uint8_t> &request, XcmCodeGenReply reply) {
+static bool xcmServiceRequest(uint32_t type, const std::vector<uint8_t> &request, const char *token,
+                              XcmCodeGenReply reply) {
     static xpc_connection_t connection = nullptr;
     static uint64_t generation = 0;
     static bool unreachable = getenv("XNU_CPU_METAL_COMPILE_IN_PROCESS") != nullptr;
@@ -235,6 +273,11 @@ static bool xcmServiceRequest(uint32_t type, const std::vector<uint8_t> &request
         // The service keeps its state per connection in a table of 64
         xpc_dictionary_set_uint64(message, "connectionId", ((uint64_t)getpid() + generation) % 64);
         xpc_dictionary_set_string(message, "client_name", getprogname() ?: "xnu-cpu-metal");
+        if (token) {
+            xpc_object_t tokens = xpc_array_create(nullptr, 0);
+            xpc_array_set_string(tokens, XPC_ARRAY_APPEND, token);
+            xpc_dictionary_set_value(message, "sandboxTokens", tokens);
+        }
         xpc_object_t answer = xpc_connection_send_message_with_reply_sync(connection, message);
         if (xpc_get_type(answer) == XPC_TYPE_DICTIONARY) {
             size_t length = 0;
@@ -256,8 +299,6 @@ static bool xcmServiceRequest(uint32_t type, const std::vector<uint8_t> &request
     os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no com.apple.MTLCompilerService here, compiling in the process");
     return false;
 }
-
-static NSString *xcmQuoteArg(NSString *text);
 
 // The same request to MTLCompiler loaded into this process, for one that cannot reach the service.
 static bool xcmInProcessRequest(uint32_t type, std::vector<uint8_t> request, XcmCodeGenReply reply) {
@@ -312,18 +353,9 @@ static bool xcmInProcessRequest(uint32_t type, std::vector<uint8_t> request, Xcm
         service = (create && build) ? create("xnu-cpu-metal") : nullptr;
     });
     if (!service) return false;
-    if (type == 13 && request.size() > 16) {
-        // Source: the module cache goes where this process may write. The service has a place of its own.
-        NSString *cache = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"];
-        NSString *arg = [@" " stringByAppendingString:xcmQuoteArg([@"-fmodules-cache-path=" stringByAppendingString:cache])];
-        const char *text = arg.UTF8String;
-        request.pop_back();  // the arguments' NUL
-        request.insert(request.end(), text, text + strlen(text) + 1);
-        uint64_t optionBytes = 0;
-        memcpy(&optionBytes, request.data() + 8, 8);
-        optionBytes += strlen(text);
-        memcpy(request.data() + 8, &optionBytes, 8);
-    }
+    // The module cache goes where this process may write
+    if (type == 13 && request.size() > 16)
+        request = xcmWithModuleCache(std::move(request), [NSTemporaryDirectory() stringByAppendingPathComponent:@"xcm-msl"]);
     const void *bytes = request.data();
     size_t length = request.size();
     xcmOnLargeStack(^{ build(service, nullptr, type, bytes, length, reply); });
@@ -447,7 +479,16 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
             }
             metallib = [NSData dataWithBytes:(const uint8_t *)reply + hdr + warn length:length - hdr - warn];
         };
-        if (!xcmServiceRequest(type, request, take) && !xcmInProcessRequest(type, request, take)) {
+        const XcmModuleCache none = {}, &modules = type == 13 && request.size() > 16 ? xcmServiceModuleCache() : none;
+        bool reached = xcmServiceRequest(type, modules.path ? xcmWithModuleCache(request, modules.path) : request,
+                                         modules.token, take);
+        // A module cache the service cannot write fails the compile: without one it is slow, and works
+        if (reached && modules.path && !metallib &&
+            ([message containsString:@".pcm"] || [message containsString:@"build module"])) {
+            message = nil;
+            reached = xcmServiceRequest(type, request, nullptr, take);
+        }
+        if (!reached && !xcmInProcessRequest(type, request, take)) {
             if (failure) *failure = @"MTLCompiler.framework not available";
             return nil;
         }
@@ -6901,6 +6942,13 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         }
         if (!ok && confstr(_CS_DARWIN_USER_TEMP_DIR, darwinCache, sizeof(darwinCache) - 32) > 0) {
             strlcat(darwinCache, "xnu-cpu-metal-m2v", sizeof(darwinCache));
+            ok = tryCacheDir(darwinCache);
+        }
+        // Chromium's GPU process (Edge, Electron apps) may write nothing of the above, but may write in here
+        if (!ok && confstr(_CS_DARWIN_USER_TEMP_DIR, darwinCache, sizeof(darwinCache) - 40) > 0) {
+            strlcat(darwinCache, "TemporaryItems", sizeof(darwinCache));
+            mkdir(darwinCache, 0700);
+            strlcat(darwinCache, "/xnu-cpu-metal-m2v", sizeof(darwinCache));
             ok = tryCacheDir(darwinCache);
         }
         if (!ok) {
