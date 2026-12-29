@@ -1,0 +1,43 @@
+From: xnulinux
+Subject: [PATCH] nfs: let a file be opened again after its state was lost
+
+The open file of a node keeps NFS_OPEN_FILE_LOST for as long as the node exists, so every later open of the file failed
+with EIO, also by new processes, until the vnode was reclaimed. Forget the lost open when the node goes inactive, which
+is when nfs_vnop_inactive already clears NREVOKE.
+---
+diff --git a/kext/nfs_node.c b/kext/nfs_node.c
+index 818e918..9537757 100644
+--- a/kext/nfs_node.c
++++ b/kext/nfs_node.c
+@@ -764,6 +764,31 @@ restart:
+ 			continue;
+ 		}
+ 		if ((np->n_flag & NREVOKE) || (nofp->nof_flags & NFS_OPEN_FILE_LOST)) {
++			if (!force) {
++				/*
++				 * Whoever had the file open has seen the errors and is gone.
++				 * Forget the lost open, or no one could open the file again
++				 * for as long as we have the node.
++				 */
++				lck_mtx_lock(&nofp->nof_lock);
++				nofp->nof_flags &= ~(NFS_OPEN_FILE_LOST | NFS_OPEN_FILE_CREATE | NFS_OPEN_FILE_NEEDCLOSE |
++				    NFS_OPEN_FILE_SETATTR | NFS_OPEN_FILE_REOPEN);
++				nofp->nof_creator = NULL;
++				memset(&nofp->nof_stateid, 0, sizeof(nofp->nof_stateid));
++				nofp->nof_opencnt = 0;
++				nofp->nof_access = nofp->nof_deny = 0;
++				nofp->nof_mmap_access = nofp->nof_mmap_deny = 0;
++				nofp->nof_r = nofp->nof_d_r = 0;
++				nofp->nof_w = nofp->nof_d_w = 0;
++				nofp->nof_rw = nofp->nof_d_rw = 0;
++				nofp->nof_r_dw = nofp->nof_d_r_dw = 0;
++				nofp->nof_w_dw = nofp->nof_d_w_dw = 0;
++				nofp->nof_rw_dw = nofp->nof_d_rw_dw = 0;
++				nofp->nof_r_drw = nofp->nof_d_r_drw = 0;
++				nofp->nof_w_drw = nofp->nof_d_w_drw = 0;
++				nofp->nof_rw_drw = nofp->nof_d_rw_drw = 0;
++				lck_mtx_unlock(&nofp->nof_lock);
++			}
+ 			nfs_open_file_clear_busy(nofp);
+ 			continue;
+ 		}
