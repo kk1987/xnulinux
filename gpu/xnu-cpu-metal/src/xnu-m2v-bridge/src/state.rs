@@ -10,7 +10,7 @@ use metal2vulkan::pipeline::{FunctionDescriptor, LinkedFunction, NumberedSampler
 use metal2vulkan_runtime::{
     Block, Buffer, CommandBuffer, CommandQueue, ComputePipelineState, Device, Error,
     IndexClass, Instance, RenderPipelineState, SamplerState, SharedEvent, Texture,
-    TileRenderPipelineState, YCbCrMatrix, YCbCrRange,
+    YCbCrMatrix, YCbCrRange,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -238,7 +238,6 @@ impl Sha256 {
 enum FinishJob {
     Compute(Weak<ComputePipelineState>),
     Render(Weak<RenderPipelineState>),
-    Tile(Weak<TileRenderPipelineState>),
 }
 
 struct FinishQueue {
@@ -306,11 +305,6 @@ impl FinishPool {
                                     let _ = pso.finish_pipeline();
                                 }
                             }
-                            Some(FinishJob::Tile(w)) => {
-                                if let Some(pso) = w.upgrade() {
-                                    let _ = pso.finish_pipeline();
-                                }
-                            }
                             None => {}
                         }
                     }
@@ -340,17 +334,6 @@ impl FinishPool {
         self.ensure_started();
         let (ref mtx, ref cv) = *self.state;
         lock(mtx).jobs.push_back(FinishJob::Render(Arc::downgrade(pso)));
-        cv.notify_one();
-    }
-
-    pub fn submit_tile(&self, pso: &Arc<TileRenderPipelineState>) {
-        if self.sync_mode {
-            let _ = pso.finish_pipeline();
-            return;
-        }
-        self.ensure_started();
-        let (ref mtx, ref cv) = *self.state;
-        lock(mtx).jobs.push_back(FinishJob::Tile(Arc::downgrade(pso)));
         cv.notify_one();
     }
 }
@@ -787,11 +770,6 @@ pub struct Xm2vRenderPipeline {
     pub pso: Arc<RenderPipelineState>,
 }
 
-/// C handle `Xm2vTilePipeline`: the state of a tile function, which no draw reads.
-pub struct Xm2vTilePipeline {
-    pub pso: Arc<TileRenderPipelineState>,
-}
-
 /// Completion waiter for `xm2v_command_buffer_wait_until_completed` with a finite timeout.
 pub struct CompletionLatch {
     done: Mutex<bool>,
@@ -891,9 +869,8 @@ pub fn ycbcr_range_matrix(
 }
 
 /// The `MTLGPUFamily` values the device answers yes to. Apple7 is what programs ask for before they use simdgroup
-/// matrices and reductions (llama.cpp, MPS), which the translator lowers. Of the families from Apple4 on, tile render
-/// pipelines are there only in part: a multisampled one, and imageblock data or threadgroup memory shared with fragment
-/// functions, are refused. Metal3 stays no: it promises mesh shaders.
+/// matrices and reductions (llama.cpp, MPS), which the translator lowers. One feature of the families from Apple4 on is
+/// not there: a tile render pipeline is refused. Metal3 stays no: it promises mesh shaders.
 pub fn supports_family(_dev: &DeviceInner, family: i64) -> bool {
     matches!(
         family,

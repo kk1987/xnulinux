@@ -1,17 +1,24 @@
-From 789702232ff73d4cf8c31650c34b35c5ae0fece6 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: kk1987 <kk1987@gmail.com>
-Date: Mon, 21 Dec 2026 11:52:04 -0800
-Subject: [PATCH 08/10] port: 0026-narrow-int-llvm-intrinsics
+Date: Tue, 29 Dec 2026 13:00:52 -0800
+Subject: [PATCH 4/7] lower: narrow integer operations canonicalization leaves
+ are computed
 
+A shader can hold llvm.bitreverse.i4 of a value only the run knows. It
+is computed in the integer's container, as an i8 operation is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
 ---
  .../metal2vulkan-air/src/intrinsics/llvm.rs   |   5 +-
  crates/metal2vulkan/src/lower/arith/mod.rs    |   6 +-
  crates/metal2vulkan/src/lower/select.rs       |  12 +-
- .../src/tests/engine_bit_manipulation.rs      | 135 ++++++++++++++++++
- 4 files changed, 146 insertions(+), 12 deletions(-)
+ crates/metal2vulkan/src/tests/engine_arith.rs |  10 +-
+ .../src/tests/engine_bit_manipulation.rs      | 134 ++++++++++++++++++
+ 5 files changed, 148 insertions(+), 19 deletions(-)
 
 diff --git a/crates/metal2vulkan-air/src/intrinsics/llvm.rs b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
-index 433158ba3..334956023 100644
+index bdfa528ea..c788b3685 100644
 --- a/crates/metal2vulkan-air/src/intrinsics/llvm.rs
 +++ b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
 @@ -237,8 +237,9 @@ pub enum LlvmIntrinsic {
@@ -27,36 +34,37 @@ index 433158ba3..334956023 100644
          /// The operation.
          op: LlvmIntOp,
 diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
-index 77f3fca6d..c529e7586 100644
+index 3a7f3f381..641829b12 100644
 --- a/crates/metal2vulkan/src/lower/arith/mod.rs
 +++ b/crates/metal2vulkan/src/lower/arith/mod.rs
-@@ -1637,7 +1637,7 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
-             LlvmFloatOp::Sqrt => FloatFn::Sqrt,
-             LlvmFloatOp::CopySign => FloatFn::CopySign,
+@@ -1744,7 +1744,7 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
+             LlvmFloatOp::Exp => FloatFn::Exp,
+             LlvmFloatOp::Log => FloatFn::Log,
          }),
 -        LlvmIntrinsic::Int { op, .. } => Fun::Int(match op {
 +        LlvmIntrinsic::Int { op, .. } | LlvmIntrinsic::NarrowInt { op, .. } => Fun::Int(match op {
              LlvmIntOp::SMax => IntFn::Max(Sign::Signed),
              LlvmIntOp::SMin => IntFn::Min(Sign::Signed),
              LlvmIntOp::UMax => IntFn::Max(Sign::Unsigned),
-@@ -1655,9 +1655,7 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
+@@ -1762,10 +1762,8 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
          LlvmIntrinsic::Abs { .. } => Fun::Int(IntFn::Abs),
          LlvmIntrinsic::Cttz { .. } => Fun::Int(IntFn::Ctz),
          LlvmIntrinsic::Ctlz { .. } => Fun::Int(IntFn::Clz),
 -        // An operation on a narrow integer that constant propagation did not fold.
 -        LlvmIntrinsic::NarrowInt { .. }
--        | LlvmIntrinsic::Memset { .. }
-+        LlvmIntrinsic::Memset { .. }
+         // Canonicalization replaces each.
+-        | LlvmIntrinsic::Overflowing { .. }
++        LlvmIntrinsic::Overflowing { .. }
+         | LlvmIntrinsic::Memset { .. }
          | LlvmIntrinsic::Memcpy { .. }
-         | LlvmIntrinsic::Memmove { .. }
          | LlvmIntrinsic::Agx(_) => return Err(not_lowered()),
 diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
-index ef2ce0fe7..e523741ec 100644
+index 1c727df63..350e14948 100644
 --- a/crates/metal2vulkan/src/lower/select.rs
 +++ b/crates/metal2vulkan/src/lower/select.rs
-@@ -831,12 +831,12 @@ fn route_llvm(op: &LlvmIntrinsic) -> Route {
-             Route::Family(LowerFamily::Access)
-         }
+@@ -912,12 +912,12 @@ fn route_llvm(op: &LlvmIntrinsic) -> Route {
+     match op {
+         L::Memset { .. } | L::Memcpy { .. } => Route::Family(LowerFamily::Access),
          L::Agx(_) => Route::Family(LowerFamily::Simd),
 -        L::Float { .. } | L::Int { .. } | L::Abs { .. } | L::Cttz { .. } | L::Ctlz { .. } => {
 -            Route::Family(LowerFamily::Arith)
@@ -70,14 +78,41 @@ index ef2ce0fe7..e523741ec 100644
 +        | L::Abs { .. }
 +        | L::Cttz { .. }
 +        | L::Ctlz { .. } => Route::Family(LowerFamily::Arith),
+         // Canonicalization replaces each by the arithmetic it is.
+         L::Overflowing { .. } => Route::Refuse(not_lowered(LowerFamily::Arith)),
      }
- }
- 
+diff --git a/crates/metal2vulkan/src/tests/engine_arith.rs b/crates/metal2vulkan/src/tests/engine_arith.rs
+index 40c29060a..c9a8406bf 100644
+--- a/crates/metal2vulkan/src/tests/engine_arith.rs
++++ b/crates/metal2vulkan/src/tests/engine_arith.rs
+@@ -2465,19 +2465,15 @@ fn packed_float_stores_are_computed_on_their_bits() {
+ fn unlowered_arithmetic_refuses_as_not_implemented() {
+     let cases = [
+         k(
+-            "the_bits_of_a_narrow_integer_reversed",
++            "the_bits_of_eight_flags",
+             format!(
+-                "{}  %w = bitcast float %a to i32\n  %n = trunc i32 %w to i7\n  %b = call i7 @llvm.bitreverse.i7(i7 %n)\n  %r = zext i7 %b to i32\n",
++                "{}  %v = insertelement <8 x float> zeroinitializer, float %a, i32 0\n  %c = fcmp ogt <8 x float> %v, zeroinitializer\n  %n = bitcast <8 x i1> %c to i8\n  %r = zext i8 %n to i32\n",
+                 of("a", 1.0)
+             ),
+             0,
+         ),
+     ];
+-    let text = module(&cases).replace(
+-        DECLS,
+-        &format!("{DECLS}declare i7 @llvm.bitreverse.i7(i7)\n"),
+-    );
+-    let bitcode = llvm_assemble_text(&text);
++    let bitcode = llvm_assemble_text(&module(&cases));
+     let p = profile("moltenvk-m3").expect("profile");
+     for kk in &cases {
+         match compile(&bitcode, kk.name, &p) {
 diff --git a/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs b/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
-index 33e250e45..dd2a6a25f 100644
+index 4c702fba7..63caa7f63 100644
 --- a/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
 +++ b/crates/metal2vulkan/src/tests/engine_bit_manipulation.rs
-@@ -607,3 +607,138 @@ fn fshl_answers_its_definition_at_every_width() {
+@@ -662,3 +662,137 @@ fn fshl_answers_its_definition_at_every_width() {
  fn fshr_answers_its_definition_at_every_width() {
      family(Op::Fshr);
  }
@@ -129,7 +164,13 @@ index 33e250e45..dd2a6a25f 100644
 +            .max(if op.funnel() { amounts(n).len() } else { 0 })
 +    };
 +    for &n in widths {
-+        s.push_str(&narrow_kernel(&format!("k_i{n}"), op, n, storage(n), count(n)));
++        s.push_str(&narrow_kernel(
++            &format!("k_i{n}"),
++            op,
++            n,
++            storage(n),
++            count(n),
++        ));
 +    }
 +    for &n in widths {
 +        s.push_str(&declaration(op, n, 1));
@@ -143,15 +184,8 @@ index 33e250e45..dd2a6a25f 100644
 +    for (i, n) in widths.iter().enumerate() {
 +        s.push_str(&format!("!{} = !{{ptr @k_i{n}, !10, !11}}\n", 20 + i));
 +    }
-+    let bc = match llvm_assemble_text(&s) {
-+        Ok(bc) => bc,
-+        Err(AssembleError::Missing(why)) => {
-+            eprintln!("SKIPPED: {why}");
-+            return;
-+        }
-+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the {op:?} module: {why}"),
-+    };
-+    for (stem, p) in profiles() {
++    let bc = llvm_assemble_text(&s);
++    for (stem, p) in committed_profiles().expect("profiles") {
 +        for &n in widths {
 +            let (count, bytes) = (count(n), (storage(n) / 8) as usize);
 +            let name = format!("k_i{n}");

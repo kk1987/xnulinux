@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Mon, 21 Dec 2026 11:51:47 -0800
+Subject: [PATCH 1/7] reflection: rasterization rate map data has a size and no
+ members
+
+A pipeline whose function takes a rasterization_rate_map_data buffer was
+refused its reflection. Metal answers the buffer with a size and a
+pointee without members.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
+---
+ crates/metal2vulkan/src/reflection/derive.rs | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/crates/metal2vulkan/src/reflection/derive.rs b/crates/metal2vulkan/src/reflection/derive.rs
+index 746ec8e2e..88a2af6f9 100644
+--- a/crates/metal2vulkan/src/reflection/derive.rs
++++ b/crates/metal2vulkan/src/reflection/derive.rs
+@@ -346,6 +346,12 @@ struct Cx<'a> {
+     tables: &'a BTreeSet<u32>,
+ }
+ 
++/// Whether `ty` is the rasterization-rate map's parameter data, of which AIR states neither the
++/// size nor the members (`canon::rate_map_data` holds its layout: 24,624 bytes of 32-bit words).
++fn rate_map_data(ty: &ArgTypeInfo) -> bool {
++    (ty.name.as_ref()).is_some_and(|name| name.to_string() == "metal::rasterization_rate_map_data")
++}
++
+ impl Cx<'_> {
+     /// The refusal of a binding of parameter `param` whose type `ty` Metal's answer was not
+     /// measured for.
+@@ -387,6 +393,9 @@ impl Cx<'_> {
+     /// The size and alignment of a pointee: 0 and 0 for `void`, of which AIR states neither, and
+     /// Metal answers both 0.
+     fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
++        if rate_map_data(ty) {
++            return Ok((24_624, 4));
++        }
+         match (ty.size, ty.align) {
+             (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
+             (None, None) if self.type_name(param, ty)? == NO_POINTEE => Ok((0, 0)),
+@@ -584,6 +593,10 @@ impl Cx<'_> {
+         argument_buffer: bool,
+         reached: &mut Reached,
+     ) -> Result<(DataType, TypeDetail), Error> {
++        // The decoder's parameter data is opaque in AIR: a struct with no member layout to state.
++        if rate_map_data(ty) {
++            return Ok((DataType::Struct, TypeDetail::Plain));
++        }
+         match layout {
+             Some(r) => Ok((DataType::Struct, reached.place(r, argument_buffer))),
+             None => {

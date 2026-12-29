@@ -1,94 +1,89 @@
-From d5a62e574ba8be57775c8bbe5884c38c09ac2037 Mon Sep 17 00:00:00 2001
-Date: Tue, 22 Dec 2026 21:35:13 -0800
-Subject: [PATCH 14/14] access: a half2 load at 2 mod 4 reads its address
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 13:00:52 -0800
+Subject: [PATCH 5/7] access: a half2 load at 2 mod 4 reads its address
 
-The AIR of a load of two 16-bit lanes says align 4, and it was read as
-the word at offset / 4, so one at 2 mod 4 gave the lanes 2 bytes below.
-llama.cpp reads the rows of a half mask as half2, and an odd row of an
-odd length starts there: its operator test of that shape passes on an
-Apple M4 in the project's CI and failed here.
-
-Such a load from device or constant memory is now two 16-bit units where
-the offset is not proven a multiple of 4 (joined words without 16-bit
-storage). SEMANTICS_VERSION goes up, so cached shaders are made again.
+llama.cpp's kernel_flash_attn_ext reads the rows of a half mask as half2,
+and an odd row of an odd length starts at 2 mod 4. An M4 reads the two
+halves at that address; the load read the word below.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_017ure7Sx9HK5QogyiGgJbnu
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
 ---
- crates/metal2vulkan/src/cache/mod.rs          |  2 +-
- .../metal2vulkan/src/lower/access/dynamic.rs  |  6 +-
+ .../metal2vulkan/src/lower/access/dynamic.rs  |  3 +-
+ .../metal2vulkan/src/lower/access/joined.rs   |  4 +-
  crates/metal2vulkan/src/lower/access/mod.rs   |  5 +-
  crates/metal2vulkan/src/memory/leaf.rs        | 48 ++++++++++++++-
- .../metal2vulkan/src/tests/engine_access.rs   | 60 +++++++++++++++++++
- 5 files changed, 114 insertions(+), 7 deletions(-)
+ .../metal2vulkan/src/tests/engine_access.rs   | 58 +++++++++++++++++++
+ 5 files changed, 111 insertions(+), 7 deletions(-)
 
-diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 6c8a6d8e5..dc1de353a 100644
---- a/crates/metal2vulkan/src/cache/mod.rs
-+++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,7 +60,7 @@ mod tests;
- /// unchanged version, and its bless records the version. Independent of the crate's version and of
- /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
- /// history.
--pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2477;
-+pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2478;
- 
- /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
- /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/access/dynamic.rs b/crates/metal2vulkan/src/lower/access/dynamic.rs
-index b8a269936..92e80ae9c 100644
+index 17ec629fc..99e519e2d 100644
 --- a/crates/metal2vulkan/src/lower/access/dynamic.rs
 +++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
-@@ -679,14 +679,16 @@ pub fn select(
-             atomic: None,
-             ..
-         } if wide(cx, *ptr).is_some() && !is_ptr_ty(cx, inst.ty) => {
-+            let proven = cx.memory.proven_align(cx.entry, *ptr);
-             let leaf = leaf::leaf_of(
-                 cx.entry,
-                 cx.profile,
-                 &cx.memory.layouts,
+@@ -676,7 +676,8 @@ pub fn select(
                  inst.ty,
                  align_of(*align),
--                cx.memory.proven_align(cx.entry, *ptr),
+                 cx.proven_align(*ptr),
 -            )?;
-+                proven,
 +            )?
-+            .placed_load(proven);
-             DynStrategy::Load(WideAccess {
-                 ptr: plan_deref(cx, *ptr)?,
-                 value: None,
++            .placed_load();
+             DynStrategy::Load(WideAccess::of(cx, *ptr, leaf)?)
+         }
+         InstKind::Store {
+diff --git a/crates/metal2vulkan/src/lower/access/joined.rs b/crates/metal2vulkan/src/lower/access/joined.rs
+index 346e8fe56..c265b936c 100644
+--- a/crates/metal2vulkan/src/lower/access/joined.rs
++++ b/crates/metal2vulkan/src/lower/access/joined.rs
+@@ -138,7 +138,7 @@ fn joinable(cx: &SelectCx<'_>, plan: &AccessPlan, a: &Access) -> Option<(usize,
+         || a.speculative
+         || a.blob
+         || a.coherence.is_some()
+-        || a.leaf.path == Path::Bytes
++        || matches!(a.leaf.path, Path::Halves | Path::Bytes)
+     {
+         return None;
+     }
+@@ -154,7 +154,7 @@ fn through(
+     a: &WideAccess,
+     m: &mut Meter,
+ ) -> Result<Option<((ValueId, WideGepTerms), u32)>, Error> {
+-    if !a.unwritten() || a.leaf.path == Path::Bytes {
++    if !a.unwritten() || matches!(a.leaf.path, Path::Halves | Path::Bytes) {
+         return Ok(None);
+     }
+     let (mut root, mut offset, mut terms) = (a.ptr, 0u64, WideGepTerms::new());
 diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
-index 440757ce9..302677724 100644
+index f6ba4473c..cd5aedaa1 100644
 --- a/crates/metal2vulkan/src/lower/access/mod.rs
 +++ b/crates/metal2vulkan/src/lower/access/mod.rs
-@@ -1840,7 +1840,10 @@ fn select_access(
-     let (targets, null, blob) = blob_roots(cx, ptr, value.is_some(), m)?;
+@@ -1855,7 +1855,10 @@ fn select_access(
+     let roots = blob_roots(cx, ptr, value.is_some(), m)?;
      let align = align.map_or(1, |a| a.bytes());
-     let proven = cx.memory.proven_align(cx.entry, ptr);
+     let proven = cx.proven_align(ptr);
 -    let leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
 +    let mut leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
 +    if value.is_none() {
-+        leaf = leaf.placed_load(proven);
++        leaf = leaf.placed_load();
 +    }
-     access_with_leaf(cx, (ptr, value), leaf, targets, (null, blob, speculative))
- }
- 
+     let access = access_with_leaf(cx, ptr, leaf, roots, (value.is_some(), speculative))?;
+     Ok(Access {
+         value: value.map(|v| cx.value_operand(v)).transpose()?,
 diff --git a/crates/metal2vulkan/src/memory/leaf.rs b/crates/metal2vulkan/src/memory/leaf.rs
-index b0c38389c..2304ed4f7 100644
+index b79755ce2..25539aceb 100644
 --- a/crates/metal2vulkan/src/memory/leaf.rs
 +++ b/crates/metal2vulkan/src/memory/leaf.rs
-@@ -30,6 +30,9 @@
- //!   `off/4 .. off/4 + ceil(n/4)`.
- //! - [`Path::OneWord`] (`n <= 2` and `a >= n`): the leaf lies inside one word at a dynamic byte
- //!   shift.
+@@ -33,6 +33,9 @@
+ //!   the alignment of a whole packed vector on an access of one of its lanes, whichever lane it is
+ //!   (`c[i] = x` of a `packed_uchar4 c` is a `store i8` of `align 4`), so an alignment of 4 or
+ //!   more says nothing of a leaf this narrow.
 +//! - [`Path::Halves`] (a load of two 16-bit lanes from device or constant memory, `a >= 4`, and the
 +//!   offset not proven a multiple of 4, [`Leaf::placed_load`]): the two 2-byte units at `off/2` and
 +//!   the next where the memory has them ([`Units::u16`]), else [`Path::Bytes`].
  //! - [`Path::Bytes`] (anything less aligned): the `ceil(n/4)` words at the offset's word and bit
  //!   shift, and the word after them only when the leaf reaches into it (decided at translation
  //!   time for a constant offset, else by a branch on the shift), each value word joined from two
-@@ -114,6 +117,13 @@
+@@ -117,6 +120,13 @@
  //! | `half4` store (`align 8`): device (M3 Max) | 2 mod 4 | the multiple of 4 below |
  //! | `uchar4` store (`align 4`): device (M3 Max) | odd | the multiple of 4 below |
  //! | `float4 *` buffer bound at offset 4 (M3 Max) | 4 mod 16 | at the address |
@@ -102,7 +97,7 @@ index b0c38389c..2304ed4f7 100644
  //!
  //! Metal's API validation fails that last bind ("must be a multiple of 16"): a buffer's bind
  //! offset is a multiple of its argument's `air.arg_type_align_size`. An alignment of at least 4
-@@ -244,6 +254,9 @@ pub enum Path {
+@@ -264,6 +274,9 @@ pub enum Path {
      Aligned,
      /// A 1- or 2-byte leaf inside one word.
      OneWord,
@@ -112,17 +107,17 @@ index b0c38389c..2304ed4f7 100644
      /// Joined from the words the leaf's bytes touch at a dynamic shift.
      Bytes,
  }
-@@ -275,6 +288,21 @@ impl Leaf {
+@@ -299,6 +312,21 @@ impl Leaf {
              && matches!(self.path, Path::Vec4 | Path::Vec2 | Path::Aligned)
      }
  
-+    /// This leaf as a load from device or constant memory at an offset proven a multiple of
-+    /// `proven` bytes: two 16-bit lanes stated `align 4` are read at their address, which is only
-+    /// a multiple of 2 where the program put them so (the module doc's placement).
-+    pub fn placed_load(self, proven: u64) -> Leaf {
++    /// This leaf as a load from device or constant memory: two 16-bit lanes stated `align 4` at an
++    /// offset not proven a multiple of 4 are read at their address, which is only a multiple of 2
++    /// where the program put them so (the module doc's placement).
++    pub fn placed_load(self) -> Leaf {
 +        let halves = self.path == Path::Aligned && self.form.lanes == 2 && self.bytes == 4;
 +        Leaf {
-+            path: if halves && proven < 4 {
++            path: if halves && !self.on_word {
 +                Path::Halves
 +            } else {
 +                self.path
@@ -134,7 +129,7 @@ index b0c38389c..2304ed4f7 100644
      /// Whether the value is a chunked vector.
      pub fn chunked(&self) -> bool {
          self.form.lanes > 4
-@@ -312,7 +340,7 @@ impl Leaf {
+@@ -337,7 +365,7 @@ impl Leaf {
          let per = match self.path {
              Path::Vec4 | Path::Vec2 | Path::Aligned => 48 * self.words(),
              Path::OneWord => 96,
@@ -143,7 +138,7 @@ index b0c38389c..2304ed4f7 100644
          };
          // Conversion between the words and the register form: a few instructions per lane, plus
          // the exact format-bit sequence of a narrow float held widened.
-@@ -503,6 +531,10 @@ pub fn leaf_units(leaf: &Leaf, store: bool) -> Units {
+@@ -535,6 +563,10 @@ pub fn leaf_units(leaf: &Leaf, store: bool) -> Units {
              u8: leaf.bytes == 1,
              ..Units::NONE
          },
@@ -165,7 +160,7 @@ index b0c38389c..2304ed4f7 100644
 +            let low = mem.read_unit(fb, 2, index)?;
 +            let next = add(fb, index, 1)?;
 +            let high = mem.read_unit(fb, 2, next)?;
-+            let sixteen = k32(fb, 16)?;
++            let sixteen = fb.u32_value(16)?;
 +            let high = u32_op(fb, BinOp::ShiftLeftLogical, high, sixteen)?;
 +            vec![u32_op(fb, BinOp::BitwiseOr, low, high)?]
 +        }
@@ -183,10 +178,10 @@ index b0c38389c..2304ed4f7 100644
              // `off`'s bit shift; the word after the leaf's words only when the leaf reaches into
              // it.
 diff --git a/crates/metal2vulkan/src/tests/engine_access.rs b/crates/metal2vulkan/src/tests/engine_access.rs
-index 1dcf663ee..79e12fee6 100644
+index 4d85ae9f0..d4e607472 100644
 --- a/crates/metal2vulkan/src/tests/engine_access.rs
 +++ b/crates/metal2vulkan/src/tests/engine_access.rs
-@@ -1788,3 +1788,63 @@ fn a_float4_aligned_only_to_its_lanes_is_placed_at_its_address() {
+@@ -1824,3 +1824,61 @@ fn a_float4_aligned_only_to_its_lanes_is_placed_at_its_address() {
          }
      }
  }
@@ -222,9 +217,7 @@ index 1dcf663ee..79e12fee6 100644
 +/// (`memory::leaf`'s placement table).
 +#[test]
 +fn a_half2_load_aligned_only_to_its_lanes_is_placed_at_its_address() {
-+    let Some(bc) = assemble_text("half2_pairs", &format!("{HEADER}{HALF2_PAIRS}")) else {
-+        return;
-+    };
++    let bc = llvm_assemble_text(&format!("{HEADER}{HALF2_PAIRS}"));
 +    let halves: Vec<u16> = (0..9).map(|i| 0x3C00 + i).collect();
 +    let data: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
 +    let want: Vec<u8> = (0..8)
@@ -250,6 +243,3 @@ index 1dcf663ee..79e12fee6 100644
 +        }
 +    }
 +}
--- 
-2.56.1
-

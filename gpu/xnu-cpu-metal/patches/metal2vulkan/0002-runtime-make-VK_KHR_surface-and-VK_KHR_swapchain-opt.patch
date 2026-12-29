@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 12:54:40 -0800
+Subject: [PATCH 2/7] runtime: make VK_KHR_surface and VK_KHR_swapchain
+ optional
+
+A driver opened without a loader or without a display (Venus, lavapipe)
+has neither, and nothing but presenting to a layer needs them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
+---
+ crates/metal2vulkan-runtime/README.md         |  4 ++--
+ crates/metal2vulkan-runtime/src/floor.rs      | 17 ++++++++------
+ crates/metal2vulkan-runtime/src/instance.rs   |  3 ++-
+ .../metal2vulkan-runtime/src/tests/device.rs  |  2 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  9 ++++----
+ .../src/tests/instance_calls.rs               | 23 +++++++++++--------
+ 6 files changed, 33 insertions(+), 25 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 4a73c247e..7f80cf07e 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -12223,8 +12223,8 @@ Presenting runs on the runtime's own device.
+ 
+ | Extension | Where | Used for |
+ |---|---|---|
+-| `VK_KHR_surface` | instance | presenting |
+-| `VK_KHR_swapchain` | device | presenting |
++| `VK_KHR_surface` | instance, where offered | presenting |
++| `VK_KHR_swapchain` | device, where listed | presenting |
+ | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
+ | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
+ | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 7ce0754b3..5722d3a2c 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -17,20 +17,22 @@ use std::fmt;
+ /// device.
+ pub const VERSION: u32 = vk::API_VERSION_1_3;
+ 
+-/// No Metal counterpart: the instance extensions the runtime requires: presenting goes through a
+-/// swapchain on the runtime's own device.
+-pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
++/// No Metal counterpart: the instance extensions the runtime requires.
++pub const INSTANCE_EXTENSIONS: &[&CStr] = &[];
+ 
+ /// No Metal counterpart: the instance extensions instance creation enables where the loader offers
+-/// them: the listing of portability devices, which the floor then checks as it checks any device.
+-pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
++/// them: presenting (`VK_KHR_surface`, which a headless driver has not) and the listing of
++/// portability devices, which the floor then checks as it checks any device.
++pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[
++    ash::khr::surface::NAME,
++    ash::khr::portability_enumeration::NAME,
++];
+ 
+-/// The device extensions the runtime requires and device creation enables: presenting, null
++/// The device extensions the runtime requires and device creation enables: null
+ /// descriptors and image reads out of range answered by the device, and lines drawn
+ /// by Bresenham's rule, Metal's at one sample a pixel (`VK_EXT_line_rasterization`'s
+ /// `bresenhamLines`).
+ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+-    ash::khr::swapchain::NAME,
+     ash::ext::robustness2::NAME,
+     ash::ext::line_rasterization::NAME,
+ ];
+@@ -85,6 +87,7 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+ /// and `VK_EXT_shader_image_atomic_int64`, with its `shaderImageInt64Atomics` feature where the
+ /// device reports it, through which a texture atomic updates a `ulong` texel.
+ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
++    ash::khr::swapchain::NAME,
+     ash::khr::shader_maximal_reconvergence::NAME,
+     ash::khr::shader_subgroup_uniform_control_flow::NAME,
+     ash::khr::shader_quad_control::NAME,
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 07b5a4c62..29b701e30 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -394,7 +394,8 @@ fn each_once(extensions: &[&CStr], offered: impl Fn(&CStr, bool) -> bool) -> Vec
+     let mut names: Vec<CString> = (floor::INSTANCE_EXTENSIONS.iter())
+         .map(|&name| name.to_owned())
+         .collect();
+-    let optional = (floor::OPTIONAL_INSTANCE_EXTENSIONS.iter()).map(|&name| (name, true));
++    let optional = (floor::OPTIONAL_INSTANCE_EXTENSIONS.iter())
++        .map(|&name| (name, name == ash::khr::portability_enumeration::NAME));
+     let asked = extensions.iter().map(|&name| (name, false));
+     for (name, in_the_loader) in optional.chain(asked) {
+         if offered(name, in_the_loader) && !names.iter().any(|named| named.as_c_str() == name) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index 6f3d4d5fe..0ae669a3a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -549,7 +549,7 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
+         surface[0],
+         missing,
+         surface[1],
+-        floor::INSTANCE_EXTENSIONS[0],
++        floor::OPTIONAL_INSTANCE_EXTENSIONS[0],
+         surface[0],
+     ]);
+     let (entry, vk_instance) = instance.raw();
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 1ec454785..85772db88 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -420,7 +420,7 @@ fn an_instance_enables_what_the_loader_or_the_drivers_offer_and_direct_loading_w
+     // loading too, though the loader offers it.
+     assert_eq!(
+         names(enabled(&loader, &[], &[metal], false)),
+-        owned(&[surface, portability])
++        owned(&[portability])
+     );
+     // Drivers: what they list counts, each name once, direct loading among them.
+     assert_eq!(
+@@ -443,7 +443,7 @@ fn an_instance_enables_what_the_loader_or_the_drivers_offer_and_direct_loading_w
+     let loader = owned(&[direct, portability, headless]);
+     assert_eq!(
+         names(enabled(&loader, &[], &[headless], false)),
+-        owned(&[surface, portability, headless])
++        owned(&[portability, headless])
+     );
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[headless], true)),
+@@ -1425,7 +1425,6 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.missing,
+         [
+-            Missing::Extension(ash::khr::swapchain::NAME),
+             Missing::Extension(ash::ext::robustness2::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+@@ -1448,7 +1447,7 @@ fn every_missing_item_is_named_at_once() {
+     );
+     assert_eq!(
+         below.to_string(),
+-        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
++        "the device is below the runtime's floor: it lacks \
+          VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+@@ -2390,6 +2389,8 @@ fn the_floor_profile_states_exactly_the_floor() {
+         .collect();
+     let code: BTreeSet<String> = DEVICE_EXTENSIONS
+         .iter()
++        // The profile states what a device that presents lists too.
++        .chain([&ash::khr::swapchain::NAME])
+         .map(|name| name.to_string_lossy().into_owned())
+         .collect();
+     assert_eq!(stated, code, "the profile's extensions");
+diff --git a/crates/metal2vulkan-runtime/src/tests/instance_calls.rs b/crates/metal2vulkan-runtime/src/tests/instance_calls.rs
+index 2d5e28ef0..d8e13d95a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/instance_calls.rs
++++ b/crates/metal2vulkan-runtime/src/tests/instance_calls.rs
+@@ -19,7 +19,7 @@ use std::time::Duration;
+ 
+ /// The threads, each making and dropping an instance of its own at once.
+ const THREADS: usize = 4;
+-/// The floor's instance extension, and the optional one.
++/// The optional instance extensions.
+ const SURFACE: &CStr = ash::khr::surface::NAME;
+ const PORTABILITY: &CStr = ash::khr::portability_enumeration::NAME;
+ /// How long each call of the loader takes.
+@@ -66,7 +66,7 @@ unsafe fn named(info: *const vk::InstanceCreateInfo<'_>) -> Vec<CString> {
+     }
+ }
+ 
+-/// Refuses each extension but the floor's, as this loader's list is empty.
++/// Refuses each extension, as this loader's list is empty.
+ unsafe extern "system" fn create(
+     info: *const vk::InstanceCreateInfo<'_>,
+     _allocator: *const vk::AllocationCallbacks<'_>,
+@@ -74,7 +74,7 @@ unsafe extern "system" fn create(
+ ) -> vk::Result {
+     called(1);
+     // SAFETY: the creation's information is the caller's.
+-    if unsafe { named(info) } != [SURFACE.to_owned()] {
++    if !unsafe { named(info) }.is_empty() {
+         return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+     }
+     // SAFETY: the handle is the caller's. Nothing but this loader reads it.
+@@ -436,7 +436,7 @@ fn an_instance_refused_an_extension_is_made_with_the_offered_ones() {
+ }
+ 
+ /// Another error of the creation is returned as it is, with no listing and no second creation; and a
+-/// loader without the floor's extension still refuses the instance.
++/// loader without `VK_KHR_surface`, a headless one's, makes the instance without it.
+ #[test]
+ fn an_instance_refused_for_another_reason_is_not_made_again() {
+     let offered = [SURFACE, PORTABILITY];
+@@ -449,11 +449,14 @@ fn an_instance_refused_for_another_reason_is_not_made_again() {
+     assert_eq!(calls, [Call::Create(owned(&offered), true)]);
+ 
+     let (enabled, calls) = started(&[PORTABILITY], vk::Result::SUCCESS, &[]);
+-    let missing = vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+-    assert!(
+-        matches!(enabled, Err(Error::Vulkan { result, .. }) if result == missing),
+-        "{enabled:?}"
++    let kept = owned(&[PORTABILITY]);
++    assert_eq!(enabled.expect("the instance"), kept);
++    assert_eq!(
++        calls,
++        [
++            Call::Create(owned(&offered), true),
++            Call::List,
++            Call::Create(kept, true)
++        ]
+     );
+-    let floor = || Call::Create(owned(&offered), true);
+-    assert_eq!(calls, [floor(), Call::List, floor()]);
+ }

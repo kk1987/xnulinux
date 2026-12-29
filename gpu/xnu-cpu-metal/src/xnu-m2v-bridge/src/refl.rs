@@ -58,11 +58,11 @@ pub fn json_bindings(j: &mut String, bindings: &[Binding]) {
             json_num(j, "dataType", u64::from(buf.buffer_data_type().as_raw()));
             if let Some(st) = buf.buffer_struct_type() {
                 json_key(j, "struct");
-                json_struct(j, st);
+                json_struct(j, &st);
             }
             if let Some(pt) = buf.buffer_pointer_type() {
                 json_key(j, "pointer");
-                json_pointer(j, pt);
+                json_pointer(j, &pt);
             }
             j.push('}');
         }
@@ -96,7 +96,7 @@ pub fn json_bindings(j: &mut String, bindings: &[Binding]) {
 
 fn json_struct(j: &mut String, st: &StructType) {
     j.push_str("{\"members\":[");
-    for (n, m) in st.members().iter().enumerate() {
+    for (n, m) in st.members().enumerate() {
         if n > 0 {
             j.push(',');
         }
@@ -108,11 +108,11 @@ fn json_struct(j: &mut String, st: &StructType) {
         json_num(j, "argumentIndex", u64::from(m.argument_index()));
         if let Some(s) = m.struct_type() {
             json_key(j, "struct");
-            json_struct(j, s);
+            json_struct(j, &s);
         }
         if let Some(a) = m.array_type() {
             json_key(j, "array");
-            json_array(j, a);
+            json_array(j, &a);
         }
         if let Some(t) = m.texture_reference_type() {
             json_key(j, "textureReference");
@@ -120,7 +120,7 @@ fn json_struct(j: &mut String, st: &StructType) {
         }
         if let Some(p) = m.pointer_type() {
             json_key(j, "pointer");
-            json_pointer(j, p);
+            json_pointer(j, &p);
         }
         j.push('}');
     }
@@ -135,11 +135,11 @@ fn json_array(j: &mut String, a: &ArrayType) {
     json_num(j, "argumentIndexStride", u64::from(a.argument_index_stride()));
     if let Some(s) = a.element_struct_type() {
         json_key(j, "struct");
-        json_struct(j, s);
+        json_struct(j, &s);
     }
     if let Some(e) = a.element_array_type() {
         json_key(j, "array");
-        json_array(j, e);
+        json_array(j, &e);
     }
     if let Some(t) = a.element_texture_reference_type() {
         json_key(j, "textureReference");
@@ -147,7 +147,7 @@ fn json_array(j: &mut String, a: &ArrayType) {
     }
     if let Some(p) = a.element_pointer_type() {
         json_key(j, "pointer");
-        json_pointer(j, p);
+        json_pointer(j, &p);
     }
     j.push('}');
 }
@@ -161,11 +161,11 @@ fn json_pointer(j: &mut String, p: &PointerType) {
     json_bool(j, "elementIsArgumentBuffer", p.element_is_argument_buffer());
     if let Some(s) = p.element_struct_type() {
         json_key(j, "struct");
-        json_struct(j, s);
+        json_struct(j, &s);
     }
     if let Some(a) = p.element_array_type() {
         json_key(j, "array");
-        json_array(j, a);
+        json_array(j, &a);
     }
     j.push('}');
 }

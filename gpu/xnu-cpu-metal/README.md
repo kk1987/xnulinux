@@ -39,8 +39,7 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - The device class must conform to `MTLDeviceSPI` (`MTLAddDevice` asserts it).
 - `targetDeviceArchitecture` must be an `MTLTargetDeviceArchitecture` (the AIR type here), or binary archives assert.
 - A browser's GPU process (Chrome's) may write no file but the system Metal cache's own, by name, so no directory takes
-  the shader cache: the device then opens with its shaders kept in memory (`patches/metal2vulkan/0006`), and says so
-  once. Its sandbox lets it open the bridge's user client because that hangs off an `IOAccelerator`.
+  the shader cache: the device then opens with its shaders kept in memory, and says so once. Its sandbox lets it open the bridge's user client because that hangs off an `IOAccelerator`.
 - That process is arm64e (Chrome's "Aperitif" helpers) and draws through ANGLE, Dawn and Skia Graphite, which need what
   CoreAnimation does not: multisample passes that resolve into a texture, store actions set by the encoder, depth bias,
   indirect draws, the copies with `options:`, the device's own answer to `supportsTextureSampleCount:`
@@ -49,26 +48,20 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   NVIDIA's ("unsupported due to scarcity of the hardware"), looks for the vendor from the device's parent upwards, and
   Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
 - NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
-  kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+  kernels (ANGLE's index conversion); metal2vulkan asks the same question another way since.
 - `supportsFamily:` answers by who asks. A program is told Apple7: llama.cpp asks for it before it puts matrix products on
   the GPU, and without it runs them on the CPU. The frameworks of the shared cache are told Apple2: with Apple7 SkyLight
-  asks a shared event for its `eventPort`, which there is not, and WindowServer aborts. A program that takes Apple4 and later at its word gets tile render pipelines and sparse textures
-  with the limits below. A test of the whole device needs a program's own calls (`test/llama_compare.sh`,
-  `test/mlx_compare.py`).
+  asks a shared event for its `eventPort`, which there is not, and WindowServer aborts. A program that takes Apple4 and later at
+  its word gets sparse textures with the limits below, and no tile render pipeline. A test of the whole device needs a
+  program's own calls (`test/llama_compare.sh`, `test/mlx_compare.py`).
 - Matrix products (llama.cpp's `kernel_mul_mm`, MLX's `steel_gemm`) work on arrays of matrices in small loops. NVIDIA's
-  driver runs those at a quarter of the speed of the same code written out, so `patches/metal2vulkan/0017` unrolls them,
+  driver runs those at a quarter of the speed of the same code written out, so `patches/metal2vulkan/0006` unrolls them,
   as far as the kernel stays small enough for the runtime to compile here. Change it with both tests at hand: a kernel
   that comes out too large is refused, which only MLX's showed.
 - RenderBox's `uber_vertex` pipeline is refused. RenderBox draws with it until the pipelines for the shapes at hand are
   compiled, and it reads the pixel it writes across overlapping fragments of one draw, which NVIDIA's Vulkan driver does
   not order. Icons and the lock screen's clock came out filled and in blocks, and the icon cache kept them.
-- A tile render pipeline is a compute pipeline that runs between two parts of the render pass, over copies of the
-  attachments its function reaches (`dispatchThreadsPerTile:`; `test/test_tile.mm`). A pipeline is refused, by name in
-  its `NSError` and in the system log, for more than one sample, for a fragment function as `tileFunction`, for an
-  attachment format with no integer form of its texel to store (R8, RG11B10Float, RGB9E5), and for an explicit
-  imageblock that is not the attachments', whose data would have to stay in tile memory between draws and dispatches.
-  Fragment functions with `[[imageblock_data]]` or `[[threadgroup(n)]]` are refused likewise. A dispatch that cannot
-  run (a side of 0 or past the tile, an odd side other than 1x1, a layered pass) says so on stderr, and the pass goes on.
+- A tile render pipeline is refused, with an `NSError` that says so: metal2vulkan dropped tile memory on 2026-12-23.
 - A sparse texture's tile is Vulkan's block of 64 KiB, for the 16 KiB page too (256 KiB for the 256 KiB page), and
   `sparseTileSize...`, `usedSize`, `tailSizeInBytes` and the regions of a mapping all count in it. A program that
   assumes Apple's 16 KiB tile (64x64 for a four-byte format) instead of asking maps the wrong regions. The mappings of an
@@ -96,15 +89,15 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - `newTextureViewWithDescriptor:` (macOS 26) ignores the descriptor's `minLOD` (macOS 27) and says so in the system log.
   `test/test_views_samplers.mm` checks views, samplers' border colours and `allocatedSize`; it passes on a Mac too.
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
-  addresses read at a run-time index. `patches/metal2vulkan/0009` keeps the two members' addresses apart there (each
+  addresses read at a run-time index. metal2vulkan keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
 - Blender binds textures at slots and, from sixteen samplers on, puts the samplers in an argument buffer (EEVEE's deferred
-  lights). `patches/metal2vulkan/0018` samples the slot's image through such a sampler; without it lit surfaces are black.
+  lights). metal2vulkan samples the slot's image through such a sampler; without that lit surfaces are black.
   `test/test_slot_argument_sampler.mm` reads the answers back.
 - Engines that compile their MSL at run time (3DMark's Steel Nomad) ask for a pipeline's reflection and bind each
   buffer and texture at the index it names; a nil reflection leaves every one at `0xFFFFFFFF`, and every draw empty.
   The plugin answers metal2vulkan's reflection (`xm2v_*_new_reflected`, JSON over the bridge) as `MTLBinding`
-  objects. SPIRV-Cross pads argument buffers with `constant void*`, whose reflection metal2vulkan refuses:
-  `patches/metal2vulkan/0004` answers its pointee as `MTLDataTypeNone`, and a reflection still refused makes the
+  objects. SPIRV-Cross pads argument buffers with `constant void*`, whose pointee
+  metal2vulkan answers as `MTLDataTypeNone`, and a reflection it refuses makes the
   pipeline without one. On this guest arm64 processes load the arm64e slice of `libxnu_m2v.dylib`, so both slices
   must carry the bridge's symbols.

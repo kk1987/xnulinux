@@ -1,7 +1,8 @@
-From 265df91c5b1d7d62f9bed634593c8f44c70a249f Mon Sep 17 00:00:00 2001
-Date: Wed, 23 Dec 2026 20:22:58 -0800
-Subject: [PATCH 17/17] air: unroll the loops that index a thread array by
- their counter
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kk1987 <kk1987@gmail.com>
+Date: Tue, 29 Dec 2026 13:03:35 -0800
+Subject: [PATCH 6/7] air: unroll the loops that index a thread array by their
+ counter
 
 A kernel that multiplies matrices keeps them in arrays and works on them
 in small loops, mc[i] += mb[i / 4] * ma[i % 4], which it asks to have
@@ -19,48 +20,44 @@ for each kind of edge, went past it. So the copies stay within an
 estimated weight, and a module still past the bound is specialized again
 with half of it, a quarter, and then none.
 
-On an N1X, old against new: the kernel of llama.cpp alone 38.4 to 8.6 ms
-for 2048x2048, MLX's f32 product of that size about 600 to 1180 GFLOPS.
-Results agree with the CPU as before (llama_compare.sh, mlx_compare.py).
 SEMANTICS_VERSION goes up, so cached shaders are made again.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_017ure7S4AuLTonZ67yrMmSv
+Claude-Session: https://claude.ai/code/session_017ure7SBWuzis2MrKgJfT96
 ---
- crates/metal2vulkan-air/src/canon/mod.rs      |  50 ++++--
+ crates/metal2vulkan-air/src/canon/mod.rs      |  45 +++--
  .../src/canon/tests/unrolling.rs              | 141 ++++++++++++++++
- crates/metal2vulkan-air/src/canon/unroll.rs   | 152 ++++++++++++++++--
+ crates/metal2vulkan-air/src/canon/unroll.rs   | 154 ++++++++++++++++--
  crates/metal2vulkan-air/src/lib.rs            |  12 ++
  crates/metal2vulkan-air/tests/api_surface.txt |   3 +
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
  .../src/lower/simd/uniform/tests.rs           |   1 +
  crates/metal2vulkan/src/memory/plan/tests.rs  |   1 +
- crates/metal2vulkan/src/pipeline/compile.rs   |  63 +++++++-
- .../src/pipeline/compile/stage_bound.rs       |  32 +++-
- .../src/pipeline/compile/tests.rs             |  36 +++++
+ crates/metal2vulkan/src/pipeline/compile.rs   |  67 +++++++-
+ .../src/pipeline/compile/stage_bound.rs       |  35 +++-
+ .../src/pipeline/compile/tests.rs             |  32 ++++
  crates/metal2vulkan/src/tests/engine_nuw.rs   |  10 +-
  .../src/tests/engine_private_memory.rs        |   7 +-
  .../src/tests/engine_simd_matrix.rs           |  12 +-
- crates/metal2vulkan/tests/api_signatures.tsv  |   4 +
+ .../metal2vulkan/src/tests/engine_xr_srgb.rs  |   4 +-
  docs/ARCHITECTURE.md                          |   3 +-
- 16 files changed, 476 insertions(+), 53 deletions(-)
+ 16 files changed, 474 insertions(+), 55 deletions(-)
 
 diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
-index 66f049cc9..441dbab39 100644
+index dbebf07d7..7d2270cf1 100644
 --- a/crates/metal2vulkan-air/src/canon/mod.rs
 +++ b/crates/metal2vulkan-air/src/canon/mod.rs
-@@ -178,6 +178,8 @@ use crate::ir::{Const, ConstTable, ModuleParts, Type, TypeId, TypeTable, Value};
- use crate::ir::{InstKind, Module};
+@@ -240,6 +240,7 @@ use crate::ir::{Const, ConstTable, ModuleParts, Type, TypeId, TypeTable, Value};
  use crate::metal::DataType;
  
+ pub use global_binding::program_scope;
 +pub use unroll::ELEMENTS_WEIGHT;
-+
- pub use command_writes::CommandWrites;
  pub use link::{imports_dynamically, DynamicLinks, DynamicModule};
  use link::{Item, Stub, Stubs};
-@@ -303,6 +305,9 @@ pub struct Entry {
-     /// no measurement says whether it speculates them (an arm of an instruction, size or shape no
-     /// probe covers). Such a branch keeps the AIR's lanes; Metal's may be the block's.
+ pub use link::{LinkedModule, LinkedName};
+@@ -368,6 +369,9 @@ pub struct Entry {
+     /// probe covers, a counted loop a `break` leaves). Such a branch keeps the AIR's lanes; Metal's
+     /// may be the block's.
      pub unmeasured_speculation: bool,
 +    /// Whether a loop was unrolled for an element of thread memory its counter picks, so that
 +    /// [`specialize_within`] a smaller weight makes a lighter entry.
@@ -68,7 +65,7 @@ index 66f049cc9..441dbab39 100644
  }
  
  /// An entry's explicit call stack: what its recursion through visible functions runs on. Its stacks
-@@ -476,7 +481,20 @@ pub fn specialize_dynamic(
+@@ -525,7 +529,20 @@ pub fn specialize_dynamic(
      module: Module,
      abi: &AirAbi,
      req: &SpecRequest,
@@ -90,9 +87,9 @@ index 66f049cc9..441dbab39 100644
      m: &mut Meter,
  ) -> Result<Entry, Error> {
      // What the module still needs from outside is what any module needs (constants, linked
-@@ -685,19 +703,24 @@ pub fn specialize_dynamic(
-         resolved
-     };
+@@ -817,17 +834,22 @@ pub fn specialize_dynamic(
+     }
+     m.release(arguments.bytes());
      // Loops whose trip count the constants decided, unrolled where their counters decide a texel
 -    // offset of their body, in nests of at most `unroll::OFFSET_TRIPS` runs, and kept: every
 -    // offset is then a constant. SCCP after each round folds the copies' offsets.
@@ -105,11 +102,9 @@ index 66f049cc9..441dbab39 100644
 -        let Some(unrolled) = unroll::round(&body, &mut parts, offsets, m)? else {
 -            break;
 -        };
--        let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
--        unrolled.release(m);
+-        let folded = solve(unrolled, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
 -        body.release(m);
--        body = solved.body;
--        undefined_reads.extend(solved.reads);
+-        body = folded;
 +    let mut unrolled_elements = false;
 +    let element = unroll::Decides::Element { within: elements };
 +    for decides in [unroll::Decides::Offset, element] {
@@ -118,17 +113,15 @@ index 66f049cc9..441dbab39 100644
 +                break;
 +            };
 +            unrolled_elements |= decides == element;
-+            let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
-+            unrolled.release(m);
++            let folded = solve(unrolled, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
 +            body.release(m);
-+            body = solved.body;
-+            undefined_reads.extend(solved.reads);
++            body = folded;
 +        }
      }
      // Loops whose trip count the constants decided, unrolled where their counters decide a branch
      // of their body; SCCP after each round folds what the copies decide. The unrolled body is
-@@ -926,6 +949,7 @@ pub fn specialize_dynamic(
-         lockstep: Lockstep::default(),
+@@ -1124,6 +1146,7 @@ pub fn specialize_dynamic(
+         bound_at_program_scope,
          call_stack,
          unmeasured_speculation,
 +        unrolled_elements,
@@ -136,12 +129,12 @@ index 66f049cc9..441dbab39 100644
      })
  }
 diff --git a/crates/metal2vulkan-air/src/canon/tests/unrolling.rs b/crates/metal2vulkan-air/src/canon/tests/unrolling.rs
-index 852e8f6b0..8497101cf 100644
+index d6d2362a0..81e2b1690 100644
 --- a/crates/metal2vulkan-air/src/canon/tests/unrolling.rs
 +++ b/crates/metal2vulkan-air/src/canon/tests/unrolling.rs
-@@ -257,3 +257,144 @@ fn a_loop_whose_branches_the_run_decides_stays() {
-     let text = body_text(&counted(Bound::Trips(3), Ops::Run, None).unwrap());
-     assert!(text.contains("switch"), "{text}");
+@@ -365,3 +365,144 @@ fn a_loop_whose_latch_is_also_a_nested_loops_stays() {
+         "{text}"
+     );
  }
 +
 +/// The address of element `i` of the array `ty` at `base`.
@@ -244,7 +237,7 @@ index 852e8f6b0..8497101cf 100644
 +    store(&mut f, picked, arg(0));
 +    f.ret(None);
 +    let k = f.finish();
-+    let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
++    let body = Arc::make_mut(m.func_mut(k).unwrap().body.as_mut().unwrap());
 +    for (phi, back) in [(i, next), (acc, x)] {
 +        let Value::Inst(phi) = phi else {
 +            unreachable!()
@@ -285,10 +278,10 @@ index 852e8f6b0..8497101cf 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan-air/src/canon/unroll.rs b/crates/metal2vulkan-air/src/canon/unroll.rs
-index 72f022b67..06ff79e62 100644
+index 692404425..250341919 100644
 --- a/crates/metal2vulkan-air/src/canon/unroll.rs
 +++ b/crates/metal2vulkan-air/src/canon/unroll.rs
-@@ -29,6 +29,20 @@
+@@ -30,6 +30,20 @@
  //! decided as above), within the same ceilings, and the copies are kept whatever their size, so
  //! every device reads each offset as a constant.
  //!
@@ -309,16 +302,19 @@ index 72f022b67..06ff79e62 100644
  //! Only the outermost qualifying loops are unrolled in a round; a loop nested in one is copied
  //! with it, and the next round, after SCCP, takes each copy whose counter now decides its body.
  //! There are at most [`ROUNDS`] rounds. The body all rounds leave, folded, replaces the entry's
-@@ -46,7 +60,7 @@
+@@ -47,9 +61,9 @@
  use crate::budget::Meter;
  use crate::error::Error;
  use crate::graph::{Cfg, LoopForest, LoopId};
 -use crate::intrinsics::{AirIntrinsic, TexRole};
 +use crate::intrinsics::{AirIntrinsic, SimdMatrix, TexRole};
  use crate::ir::{Arena, Block, BlockId, Body, CastOp, Const, ConstId, Constant, Global};
- use crate::ir::{Callee, GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
+-use crate::ir::{GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
++use crate::ir::{Callee, GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
  
-@@ -65,6 +79,16 @@ pub(super) const ROUNDS: u32 = 4;
+ use super::const_loads;
+ use super::fold::Folder;
+@@ -66,6 +80,16 @@ pub(super) const ROUNDS: u32 = 4;
  /// The most instructions evaluated to decide one iteration's exits.
  pub(super) const SLICE: u32 = 256;
  
@@ -335,7 +331,7 @@ index 72f022b67..06ff79e62 100644
  /// The most times a loop unrolled for its texel offsets runs with the loops nested in it.
  pub(super) const OFFSET_TRIPS: u64 = 25;
  
-@@ -75,6 +99,32 @@ pub(super) enum Decides {
+@@ -76,6 +100,32 @@ pub(super) enum Decides {
      Branch,
      /// A texel offset of the body.
      Offset,
@@ -368,7 +364,7 @@ index 72f022b67..06ff79e62 100644
  }
  
  /// No entry in a dense table.
-@@ -165,6 +215,8 @@ struct Plan {
+@@ -118,6 +168,8 @@ struct Plan {
      /// header alone when the header exits.
      copy_insts: u32,
      last_insts: u32,
@@ -377,7 +373,7 @@ index 72f022b67..06ff79e62 100644
  }
  
  impl Plan {
-@@ -271,6 +323,16 @@ fn unroll_in(
+@@ -224,6 +276,16 @@ fn unroll_in(
      let forest = cx.forest;
      let mut inside = filled(m, held, body.insts.len(), false)?;
      let mut plans: Vec<Plan> = Vec::new();
@@ -394,7 +390,7 @@ index 72f022b67..06ff79e62 100644
      // Loops come outer before inner: one nested in a planned loop is copied with it.
      let mut planned: Vec<LoopId> = Vec::new();
      for l in forest.loops() {
-@@ -289,10 +351,11 @@ fn unroll_in(
+@@ -238,10 +300,11 @@ fn unroll_in(
              l,
              (&mut folder, globals),
              &mut inside,
@@ -407,7 +403,7 @@ index 72f022b67..06ff79e62 100644
              let added =
                  u64::from(plan.trips - 1) * u64::from(plan.copy_insts) + u64::from(plan.last_insts);
              *grown = grown.saturating_add(added.saturating_sub(u64::from(plan.copy_insts)));
-@@ -544,7 +607,7 @@ fn plan(
+@@ -493,7 +556,7 @@ fn plan(
      l: LoopId,
      (folder, globals): (&mut Folder<'_>, &Arena<GlobalId, Global>),
      inside: &mut [bool],
@@ -416,20 +412,20 @@ index 72f022b67..06ff79e62 100644
      m: &mut Meter,
  ) -> Result<Option<Plan>, Error> {
      let (body, forest) = (cx.body, cx.forest);
-@@ -552,17 +615,16 @@ fn plan(
-         return Ok(None);
-     };
-     let (header, latch) = (s.header, s.latch);
+@@ -506,17 +569,16 @@ fn plan(
+     let shared = body
+         .successors(latch)
+         .any(|b| b != header && forest.contains(l, b));
 -    let disabled = body.terminator(latch).is_none_or(|term| {
 -        term.kind
 -            .loop_hints()
 -            .is_some_and(|h| h.unroll == Unroll::Disable)
 -    });
--    if disabled {
+-    if shared || disabled {
 +    let hint = body
 +        .terminator(latch)
 +        .map(|term| term.kind.loop_hints().map_or(Unroll::Default, |h| h.unroll));
-+    let Some(hint) = hint.filter(|&h| h != Unroll::Disable) else {
++    let Some(hint) = hint.filter(|&h| !shared && h != Unroll::Disable) else {
          s.release(m);
          return Ok(None);
 -    }
@@ -440,7 +436,7 @@ index 72f022b67..06ff79e62 100644
      for b in forest.blocks(l) {
          m.tick(1)?;
          let block = body
-@@ -570,6 +632,9 @@ fn plan(
+@@ -524,6 +586,9 @@ fn plan(
              .get(b)
              .ok_or_else(|| invariant("loop block out of range"))?;
          size += block.len() as u64;
@@ -450,7 +446,7 @@ index 72f022b67..06ff79e62 100644
          if size > UNROLLED {
              s.release(m);
              return Ok(None);
-@@ -633,6 +698,7 @@ fn plan(
+@@ -587,6 +652,7 @@ fn plan(
          exit,
          copy_insts,
          last_insts: copy_insts,
@@ -458,7 +454,7 @@ index 72f022b67..06ff79e62 100644
      };
      let last_insts = if plan.header_only_last() {
          header_insts
-@@ -640,15 +706,26 @@ fn plan(
+@@ -594,15 +660,26 @@ fn plan(
          copy_insts
      };
      let unrolled = u64::from(trips - 1) * u64::from(copy_insts) + u64::from(last_insts);
@@ -488,7 +484,7 @@ index 72f022b67..06ff79e62 100644
  /// each iteration once the loop and the loops nested in it are unrolled: computed by integer
  /// operations, element and member accesses and constant-global reads from constants and the PHIs
  /// of their headers (those PHIs included when all their entries are such values). The exits of
-@@ -731,14 +808,31 @@ fn profitable(
+@@ -667,14 +744,31 @@ fn profitable(
          }
      }
      let mut decided = false;
@@ -523,8 +519,8 @@ index 72f022b67..06ff79e62 100644
          for b in forest.blocks(l) {
              let Some(term) = body.terminator(b) else {
                  continue;
-@@ -768,6 +862,32 @@ fn profitable(
-     Ok(decided)
+@@ -726,6 +820,32 @@ fn evaluated(kind: &InstKind) -> bool {
+     }
  }
  
 +/// Whether address `v` is that of an `alloca` of no pointers, or one derived from it by
@@ -555,12 +551,12 @@ index 72f022b67..06ff79e62 100644
 +
  /// The texel offset a texture operation `inst` reads, if it reads one.
  fn texel_offset(inst: &Inst) -> Option<Value> {
-     let InstKind::Call(call) = &inst.kind else {
+     let (_, AirIntrinsic::Texture(t), call) = inst.kind.air_call()? else {
 diff --git a/crates/metal2vulkan-air/src/lib.rs b/crates/metal2vulkan-air/src/lib.rs
-index 85eaa60ac..533c43963 100644
+index 2f7464658..cc67ecb31 100644
 --- a/crates/metal2vulkan-air/src/lib.rs
 +++ b/crates/metal2vulkan-air/src/lib.rs
-@@ -101,3 +101,15 @@ pub fn specialize_dynamic(
+@@ -100,3 +100,15 @@ pub fn specialize_dynamic(
      let Decoded { module, abi, .. } = d;
      canon::specialize_dynamic(module, &abi, r, (linked, dynamic), m)
  }
@@ -577,7 +573,7 @@ index 85eaa60ac..533c43963 100644
 +    canon::specialize_within(module, &abi, r, (linked, dynamic, elements), m)
 +}
 diff --git a/crates/metal2vulkan-air/tests/api_surface.txt b/crates/metal2vulkan-air/tests/api_surface.txt
-index a73a092ff..67955c23b 100644
+index e5433c200..0739eb775 100644
 --- a/crates/metal2vulkan-air/tests/api_surface.txt
 +++ b/crates/metal2vulkan-air/tests/api_surface.txt
 @@ -124,6 +124,7 @@ canon ConstValue struct(E)
@@ -586,9 +582,9 @@ index a73a092ff..67955c23b 100644
  canon DynamicModule use(link::DynamicModule)
 +canon ELEMENTS_WEIGHT use(unroll::ELEMENTS_WEIGHT)
  canon Entry struct(E)
- canon LinkedCode use(link::LinkedCode)
  canon LinkedModule use(link::LinkedModule)
-@@ -141,6 +142,7 @@ canon select fn
+ canon LinkedName use(link::LinkedName)
+@@ -140,6 +141,7 @@ canon select fn
  canon specialize fn
  canon specialize_dynamic fn
  canon specialize_linked fn
@@ -596,7 +592,7 @@ index a73a092ff..67955c23b 100644
  canon static_values fn
  canon::discard_sink Facts struct(O)
  canon::discard_sink Placement enum(E)
-@@ -236,6 +238,7 @@ crate metal mod
+@@ -233,6 +235,7 @@ crate metal mod
  crate specialize fn
  crate specialize_dynamic fn
  crate specialize_linked fn
@@ -605,47 +601,47 @@ index a73a092ff..67955c23b 100644
  error AbiError enum(N)
  error Attachment enum(N)
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index fe00699c1..89fc3c535 100644
+index 48f797224..5cd7c5cf3 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,7 +60,7 @@ mod tests;
+@@ -58,7 +58,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2479;
-+pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2480;
+-pub const SEMANTICS_VERSION: u32 = 2730;
++pub const SEMANTICS_VERSION: u32 = 0x8000_0000 | 2730;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
-index ffe4dbce2..edc3e8381 100644
+index 040b400b4..f8ffe47d6 100644
 --- a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
 +++ b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
-@@ -171,6 +171,7 @@ fn entry(module: Module, func: FuncId, roles: Vec<ParamRole>) -> Entry {
-         lockstep: Default::default(),
-         call_stack: None,
+@@ -126,6 +126,7 @@ fn entry(module: Module, func: FuncId, roles: Vec<ParamRole>) -> Entry {
+         opencl_math: false,
+         bound_at_program_scope: Default::default(),
          unmeasured_speculation: false,
 +        unrolled_elements: false,
          module,
      }
  }
 diff --git a/crates/metal2vulkan/src/memory/plan/tests.rs b/crates/metal2vulkan/src/memory/plan/tests.rs
-index a74f856c2..c26bde7a8 100644
+index 83ff8623b..1a10117ba 100644
 --- a/crates/metal2vulkan/src/memory/plan/tests.rs
 +++ b/crates/metal2vulkan/src/memory/plan/tests.rs
-@@ -155,6 +155,7 @@ fn entry(
-         lockstep: Default::default(),
-         call_stack: None,
+@@ -150,6 +150,7 @@ fn entry(
+         opencl_math: false,
+         bound_at_program_scope: Default::default(),
          unmeasured_speculation: false,
 +        unrolled_elements: false,
          module,
      }
  }
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
-index a98cae40a..3a61fbbaa 100644
+index 367a9987b..b3368664b 100644
 --- a/crates/metal2vulkan/src/pipeline/compile.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile.rs
-@@ -505,13 +505,24 @@ fn specialize_request(
+@@ -507,13 +507,24 @@ fn specialize_request(
      req: &SpecRequest,
      r: &Request<'_>,
      m: &mut Meter,
@@ -661,7 +657,7 @@ index a98cae40a..3a61fbbaa 100644
 +    (r, elements): (&Request<'_>, u64),
 +    m: &mut Meter,
  ) -> Result<air::Entry, Error> {
-     let linked = linked_modules(&decoded.abi, r.linked, m)?;
+     let linked = linked_modules(&decoded.abi, r.linked, r.shared, m)?;
      let dynamic = dynamic_links(&decoded.module, &linked, &r.dynamic, m)?;
 -    Ok(air::specialize_dynamic(
 +    Ok(air::specialize_within(
@@ -672,7 +668,23 @@ index a98cae40a..3a61fbbaa 100644
          m,
      )?)
  }
-@@ -2959,11 +2970,27 @@ struct Specialized {
+@@ -2889,6 +2900,7 @@ impl Specialized {
+             bound_at_program_scope,
+             call_stack,
+             unmeasured_speculation,
++            unrolled_elements,
+         } = spec;
+         let sizes = |e: &air::Entry| {
+             let body = e.module.func(e.func).and_then(|f| f.body.as_ref());
+@@ -2918,6 +2930,7 @@ impl Specialized {
+             && *bound_at_program_scope == o.bound_at_program_scope
+             && *call_stack == o.call_stack
+             && *unmeasured_speculation == o.unmeasured_speculation
++            && *unrolled_elements == o.unrolled_elements
+             && *module == o.module
+     }
+ }
+@@ -2926,11 +2939,27 @@ impl Specialized {
  /// entry name, the specialized entry, and what its code read before. Its work weighs
  /// [`weights::SPECIALIZE`] whoever asks.
  fn specialize_one(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, Error> {
@@ -701,8 +713,8 @@ index a98cae40a..3a61fbbaa 100644
 +) -> Result<Specialized, Error> {
      #[cfg(test)]
      tests::inject::panic_if_armed();
-     let mut decoded = decoded_module(r, m)?;
-@@ -2983,7 +3010,7 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
+     let (decoded, req) = opened(r, m)?;
+@@ -2944,7 +2973,7 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
      } else {
          reflection::UnspecializedReads::default()
      };
@@ -711,7 +723,7 @@ index a98cae40a..3a61fbbaa 100644
      Ok(Specialized {
          air_hash: r.air_hash,
          entry: req.entry,
-@@ -3150,9 +3177,33 @@ impl Analyzed {
+@@ -3150,9 +3179,33 @@ impl Analyzed {
  /// [`plan_one`]'s reads before it selects ([`Analyzed`]).
  fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Analyzed, Error> {
      let ordered = ordered_entry(r, m)?;
@@ -743,11 +755,20 @@ index a98cae40a..3a61fbbaa 100644
      color_inputs_attached(spec, r.inputs)?;
 -    let cache = match r.shared {
 +    let cache = match shared {
-         Shared::Entry(entries, fd) => Some(UniformCache {
-             entries,
-             fd,
+         Shared::Entry(entries, ask) => Some((entries, ask)),
+         _ => None,
+     };
+@@ -3268,7 +3321,7 @@ fn lower_bounded<K>(
+         },
+         entry_weight,
+         own_pixel,
+-    ) = stage_bound::emit(analyzed, p, bounds, m)?;
++    ) = stage_bound::emit(r, analyzed, p, bounds, m)?;
+     let spec = &ordered.spec;
+     let function_tables = spec.function_tables.clone();
+     let reaches_command_buffers = spec.may_encode_indirect_commands();
 diff --git a/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs b/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
-index 91bbd57fc..6d42c31cc 100644
+index 256b8b301..1680da24a 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
 @@ -16,7 +16,10 @@
@@ -762,17 +783,17 @@ index 91bbd57fc..6d42c31cc 100644
  //! the one a re-plan takes where it still is among them, is made as it weighs: whoever creates its
  //! pipeline reads the weight against [`COMPILED_STAGE_WEIGHT`] (`metal2vulkan-runtime` compiles
  //! such a kernel only in a helper process the consumer caps).
-@@ -40,7 +43,8 @@
+@@ -44,7 +47,8 @@
  //!
  //! [`ModuleStats::entry_weight`]: crate::pipeline::ModuleStats::entry_weight
  
--use super::{analyze_one, Analyzed, Planned, Request};
-+use super::{analyze_lighter, analyze_one, Analyzed, Planned, Request};
+-use super::{Analyzed, Planned};
++use super::{analyze_lighter, Analyzed, Planned, Request};
 +use crate::air;
  use crate::budget::Meter;
  use crate::device::DeviceProfile;
  use crate::error::Error;
-@@ -58,6 +62,16 @@ use std::collections::BTreeMap;
+@@ -62,6 +66,16 @@ use std::collections::BTreeMap;
  /// [`ModuleStats::entry_weight`]: crate::pipeline::ModuleStats::entry_weight
  pub const COMPILED_STAGE_WEIGHT: u64 = 39_014;
  
@@ -789,14 +810,29 @@ index 91bbd57fc..6d42c31cc 100644
  /// The weight past which a kernel is planned again keeping its pin: the compiled one in
  /// production ([`StageBounds::MEASURED`]), another in a test, so it reaches the bound with a small
  /// module.
-@@ -87,8 +101,18 @@ pub(super) fn emit(
+@@ -78,7 +92,7 @@ impl StageBounds {
+     };
+ }
+ 
+-/// The function `analyzed` reads, planned and emitted with its repeated regions rolled, with its bound weight and,
++/// The function `analyzed` (of the request `r`) reads, planned and emitted with its repeated regions rolled, with its bound weight and,
+ /// for a fragment function, the texture slots it reads only at the fragment's own pixel
+ /// (`spirv::requirements::own_pixel_textures`; `None` for any other stage): where only the widest
+ /// mode's pin's emulation passed `bounds`, planned again keeping the pin and the lighter of the two
+@@ -86,13 +100,24 @@ impl StageBounds {
+ /// attachments (`LoweringInputs::input_attachments`) and its module reads such slots of a class an
+ /// input has, emitted again reading them in place ([`in_place`]).
+ pub(super) fn emit(
+-    analyzed: Analyzed,
++    r: &Request<'_>,
++    mut analyzed: Analyzed,
+     p: &DeviceProfile,
      bounds: StageBounds,
      m: &mut Meter,
  ) -> Result<(Planned, Emitted, u64, Option<Vec<u32>>), Error> {
--    let analyzed = analyze_one(r, p, m)?;
--    let weighed = made(&analyzed, p, WidestPin::Weighed, &BTreeMap::new(), m)?;
-+    let mut analyzed = analyze_one(r, p, m)?;
-+    let mut weighed = made(&analyzed, p, WidestPin::Weighed, &BTreeMap::new(), m)?;
+     let before = m.ledger();
+-    let weighed = made(&analyzed, p, (WidestPin::Weighed, bounds), m)?;
++    let mut weighed = made(&analyzed, p, (WidestPin::Weighed, bounds), m)?;
 +    for elements in LIGHTER {
 +        if weighed.weight <= bounds.compiled || !analyzed.spec().unrolled_elements {
 +            break;
@@ -805,18 +841,18 @@ index 91bbd57fc..6d42c31cc 100644
 +        drop(weighed);
 +        m.release(usize::try_from(held).unwrap_or(usize::MAX));
 +        analyzed = analyze_lighter(r, elements, p, m)?;
-+        weighed = made(&analyzed, p, WidestPin::Weighed, &BTreeMap::new(), m)?;
++        weighed = made(&analyzed, p, (WidestPin::Weighed, bounds), m)?;
 +    }
      if weighed.plan.stage == Stage::Fragment {
          let own = crate::spirv::requirements::own_pixel_textures(
              &weighed.emitted.module,
 diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-index d3f8fd2c0..39753363c 100644
+index 97082f61b..c315ffc94 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-@@ -3335,3 +3335,39 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
-         );
-     }
+@@ -3571,3 +3571,35 @@ fn a_filter_of_decoded_texels_passes_no_stage_bound() {
+     let kept = compiled(weight - 1);
+     assert!(kept < weight, "{kept} beside {weight}");
  }
 +
 +/// A kernel past the stage bound whose loops were unrolled for the elements they pick of its
@@ -828,12 +864,8 @@ index d3f8fd2c0..39753363c 100644
 +    use super::{compile_bounded, EntryRef, LinkedSource, LowerInputs, Request, StageBounds};
 +    use crate::metal::DataType;
 +    use crate::pipeline::testing::{meter, profile};
-+    let (Some(tiles), Some(functions)) = (
-+        fixture("private_reach_tiles"),
-+        fixture("private_reach_functions"),
-+    ) else {
-+        return;
-+    };
++    let tiles = engine_fixture("private_reach_tiles");
++    let functions = engine_fixture("private_reach_functions");
 +    let uint = |v: u32| FunctionConstantValue::new(DataType::UInt, v.to_le_bytes());
 +    let sizes = FunctionConstantValues::defaults()
 +        .with_index(0, uint(2))
@@ -855,10 +887,10 @@ index d3f8fd2c0..39753363c 100644
 +    }
 +}
 diff --git a/crates/metal2vulkan/src/tests/engine_nuw.rs b/crates/metal2vulkan/src/tests/engine_nuw.rs
-index d52fbe0fd..3c7a79c95 100644
+index c4a478e2c..134b53378 100644
 --- a/crates/metal2vulkan/src/tests/engine_nuw.rs
 +++ b/crates/metal2vulkan/src/tests/engine_nuw.rs
-@@ -27,7 +27,8 @@ use crate::spv::Op;
+@@ -28,7 +28,8 @@ use crate::spv::Op;
  const PROFILES: [&str; 4] = ["amd-780m-radv", "lavapipe", "runtime-floor", "moltenvk-m3"];
  
  /// Two loops over a private `[4 x i32]`, each counted by an `i<bits>` whose increment carries
@@ -868,7 +900,7 @@ index d52fbe0fd..3c7a79c95 100644
  fn loops(name: &str, bits: u8, flag: &str) -> String {
      format!(
          "define void @{name}(ptr addrspace(1) noundef \"air-buffer-no-alias\" %0) {{
-@@ -43,7 +44,7 @@ fill:
+@@ -44,7 +45,7 @@ fill:
    store i32 %v, ptr %p, align 4
    %i.next = add {flag} i{bits} %i, 1
    %i.done = icmp eq i{bits} %i.next, 4
@@ -877,7 +909,7 @@ index d52fbe0fd..3c7a79c95 100644
  sum:
    %j = phi i{bits} [ 0, %fill ], [ %j.next, %sum ]
    %acc = phi i32 [ 0, %fill ], [ %acc.next, %sum ]
-@@ -53,7 +54,7 @@ sum:
+@@ -54,7 +55,7 @@ sum:
    %acc.next = add i32 %acc, %x
    %j.next = add {flag} i{bits} %j, 1
    %j.done = icmp eq i{bits} %j.next, 4
@@ -886,7 +918,7 @@ index d52fbe0fd..3c7a79c95 100644
  exit:
    store i32 %acc.next, ptr addrspace(1) %0, align 4
    ret void
-@@ -160,7 +161,8 @@ fn module() -> String {
+@@ -161,7 +162,8 @@ fn module() -> String {
      ));
      let refs: Vec<String> = (0..KERNELS.len()).map(|i| format!("!{}", 20 + i)).collect();
      s.push_str(&format!(
@@ -897,10 +929,10 @@ index d52fbe0fd..3c7a79c95 100644
      ));
      s.push_str("!0 = !{i32 7, !\"air.max_device_buffers\", i32 31}\n!10 = !{}\n!11 = !{!12}\n!12 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"buf\"}\n!17 = !{i32 2, i32 8, i32 0}\n!18 = !{!\"Metal\", i32 4, i32 0, i32 0}\n");
 diff --git a/crates/metal2vulkan/src/tests/engine_private_memory.rs b/crates/metal2vulkan/src/tests/engine_private_memory.rs
-index 7491eb1b0..38d29b9f3 100644
+index 94f220aac..bc9b2fbc0 100644
 --- a/crates/metal2vulkan/src/tests/engine_private_memory.rs
 +++ b/crates/metal2vulkan/src/tests/engine_private_memory.rs
-@@ -425,8 +425,9 @@ fn fixture(stem: &str) -> Option<Vec<u8>> {
+@@ -419,8 +419,9 @@ fn an_array_its_bounded_indices_reach_in_part_keeps_only_that_part() {
  /// thread keeping `float acc[32][32][4][4][4]`, 256 KiB, and calling the visible function
  /// `postfix`) and `engine/private_reach_functions` (`postfix`), compiled from MSL by the Metal
  /// compiler. With the tile sizes 2 and 4 (function constants 0 and 1) `private_reach_tiles`
@@ -912,7 +944,7 @@ index 7491eb1b0..38d29b9f3 100644
  /// runs as often as a word of its input says, keeps the 256 KiB in the runtime's memory.
  #[test]
  fn a_tile_kernel_holds_only_the_corner_its_tile_sizes_reach() {
-@@ -456,7 +457,7 @@ fn a_tile_kernel_holds_only_the_corner_its_tile_sizes_reach() {
+@@ -448,7 +449,7 @@ fn a_tile_kernel_holds_only_the_corner_its_tile_sizes_reach() {
      };
      let a = kernel("private_reach_tiles").unwrap_or_else(|e| panic!("{e}"));
      link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));
@@ -922,10 +954,10 @@ index 7491eb1b0..38d29b9f3 100644
          !a.precision.contains(&PrecisionNote::FunctionStorageAssumed),
          "{:?}",
 diff --git a/crates/metal2vulkan/src/tests/engine_simd_matrix.rs b/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
-index 22b448f0e..097331ce7 100644
+index d288682a8..d06bec1a3 100644
 --- a/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
 +++ b/crates/metal2vulkan/src/tests/engine_simd_matrix.rs
-@@ -1036,7 +1036,8 @@ enum Index {
+@@ -1097,7 +1097,8 @@ enum Index {
  /// replaced by the last such product, read through a `phi` and a `select` against
  /// `zeroinitializer`, and each matrix `k` is stored as a block at `b1[64 k]`. With `spoil`, each
  /// product is stored with element 5 set to 1: the array holds more than fragments. `index` is how
@@ -935,7 +967,7 @@ index 22b448f0e..097331ce7 100644
  fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
      let nn = n * n;
      let arr = format!("[{n} x [{n} x {{ {{ <64 x float> }} }}]]");
-@@ -1089,7 +1090,7 @@ fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
+@@ -1150,7 +1151,7 @@ fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
           %p = getelementptr inbounds {arr}, ptr %acc, i32 0, i32 %r, i32 %c, i32 0\n  \
           store <64 x float> %d, ptr %p, align 256\n  \
           %i1 = add nuw i32 %i, 1\n  %fd = icmp eq i32 %i1, {nn}\n  \
@@ -944,7 +976,7 @@ index 22b448f0e..097331ce7 100644
           mul:\n  \
           %j = phi i32 [ 0, %fill ], [ %j1, %mul ]\n\
           {phi}  \
-@@ -1102,7 +1103,7 @@ fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
+@@ -1163,7 +1164,7 @@ fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
           %y2 = shufflevector <64 x float> %y1, <64 x float> %y, {mask}\n\
           {stored}  \
           %j1 = add nuw i32 %j, 1\n  %md = icmp eq i32 %j1, {nn}\n  \
@@ -953,7 +985,7 @@ index 22b448f0e..097331ce7 100644
           post:\n  \
           %last = phi <64 x float> [ %y2, %mul ]\n  \
           %keep = icmp ne i32 %t, 99\n  \
-@@ -1119,11 +1120,12 @@ fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
+@@ -1180,11 +1181,12 @@ fn fragment_kernel(name: &str, n: u32, spoil: bool, index: Index) -> String {
           %po = getelementptr inbounds float, ptr addrspace(1) %b1, i64 %oz\n  \
           tail call void @{STORE1}(<64 x float> %z, ptr addrspace(1) %po, {ext})\n  \
           %k1 = add nuw i32 %k, 1\n  %od = icmp eq i32 %k1, {nn}\n  \
@@ -968,44 +1000,26 @@ index 22b448f0e..097331ce7 100644
           declare <64 x float> @{MAC_F32}(<64 x float>, <64 x float>, <64 x float>)\n{}",
          block_decls()
      );
-diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 5f994aa94..080b09a6e 100644
---- a/crates/metal2vulkan/tests/api_signatures.tsv
-+++ b/crates/metal2vulkan/tests/api_signatures.tsv
-@@ -398,6 +398,7 @@ const	metal2vulkan-air::budget::STANDARD_DEADLINE	pub const STANDARD_DEADLINE: D
- const	metal2vulkan-air::budget::TYPE_COUNT	pub const TYPE_COUNT: u64
- const	metal2vulkan-air::budget::WHOLE_UNIT	pub const WHOLE_UNIT: u32
- const	metal2vulkan-air::budget::WORK_UNITS	pub const WORK_UNITS: u64
-+const	metal2vulkan-air::canon::ELEMENTS_WEIGHT	pub const ELEMENTS_WEIGHT: u64
- const	metal2vulkan-air::container::BITCODE_MAGIC	pub const BITCODE_MAGIC: [u8; 4]
- const	metal2vulkan-air::container::FAT_MAGIC	pub const FAT_MAGIC: [u8; 4]
- const	metal2vulkan-air::container::FAT_MAGIC_64	pub const FAT_MAGIC_64: [u8; 4]
-@@ -477,6 +478,7 @@ const-value	metal2vulkan-air::budget::STANDARD_DEADLINE	Duration::from_secs(20)
- const-value	metal2vulkan-air::budget::TYPE_COUNT	1 <<20
- const-value	metal2vulkan-air::budget::WHOLE_UNIT	16
- const-value	metal2vulkan-air::budget::WORK_UNITS	1 <<27
-+const-value	metal2vulkan-air::canon::ELEMENTS_WEIGHT	32_768
- const-value	metal2vulkan-air::container::BITCODE_MAGIC	[b'B', b'C', 0xC0, 0xDE]
- const-value	metal2vulkan-air::container::FAT_MAGIC	[0xCA, 0xFE, 0xBA, 0xBE]
- const-value	metal2vulkan-air::container::FAT_MAGIC_64	[0xCA, 0xFE, 0xBA, 0xBF]
-@@ -914,6 +916,7 @@ field	metal2vulkan-air::Entry.structs	pub structs: Vec<StructInfo>
- field	metal2vulkan-air::Entry.undefined_reads	pub undefined_reads: Vec<u32>
- field	metal2vulkan-air::Entry.unmeasured_speculation	pub unmeasured_speculation: bool
- field	metal2vulkan-air::Entry.unnumbered_linked_samplers	pub unnumbered_linked_samplers: bool
-+field	metal2vulkan-air::Entry.unrolled_elements	pub unrolled_elements: bool
- field	metal2vulkan-air::LinkedCode.abi	pub abi: AirAbi
- field	metal2vulkan-air::LinkedCode.module	pub module: Module
- field	metal2vulkan-air::LinkedModule.code	pub code: Result<LinkedCode, Error>
-@@ -3183,6 +3186,7 @@ fn	metal2vulkan-air::intrinsics::undecoded_feature	pub fn undecoded_feature(name
- fn	metal2vulkan-air::specialize	pub fn specialize(d: Decoded, r: &SpecRequest, m: &mut Meter) -> Result<Entry, Error>
- fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r: &SpecRequest, (linked, dynamic): (&[LinkedModule], &DynamicLinks), m: &mut Meter) -> Result<Entry, Error>
- fn	metal2vulkan-air::specialize_linked	pub fn specialize_linked(d: Decoded, r: &SpecRequest, linked: &[LinkedModule], m: &mut Meter) -> Result<Entry, Error>
-+fn	metal2vulkan-air::specialize_within	pub fn specialize_within(d: Decoded, r: &SpecRequest, (linked, dynamic, elements): (&[LinkedModule], &DynamicLinks, u64), m: &mut Meter) -> Result<Entry, Error>
- fn	metal2vulkan-runtime::floor::enable_set	pub fn enable_set() -> EnableSet
- fn	metal2vulkan-runtime::host_time	pub fn host_time() -> u64
- fn	metal2vulkan-runtime::serve_stage	pub fn serve_stage(instance: &Instance, mut options: DeviceOptions, mut from_parent: impl Read, mut to_parent: impl Write) -> io::Result<()>
+diff --git a/crates/metal2vulkan/src/tests/engine_xr_srgb.rs b/crates/metal2vulkan/src/tests/engine_xr_srgb.rs
+index 5336f7f16..45ee53733 100644
+--- a/crates/metal2vulkan/src/tests/engine_xr_srgb.rs
++++ b/crates/metal2vulkan/src/tests/engine_xr_srgb.rs
+@@ -214,10 +214,12 @@ fn a_bound_state_is_common_only_where_every_filtering_sampler_is() {
+ }
+ 
+ /// `hnq_half_layer_composite` with `n` implicit-level samples of its texture slot 0 in place of its
+-/// one, each at a coordinate of its own, added up.
++/// one, each at a coordinate of its own, added up. Its loops, whose bodies hold its `pow`, ask not to
++/// be unrolled.
+ fn samples_of_slot_0(n: u32) -> Vec<u8> {
+     let path = engine_dir().join("hnq_half_layer_composite.ll");
+     let text = std::fs::read_to_string(path).expect("the fixture");
++    let text = text.replace("llvm.loop.unroll.enable", "llvm.loop.unroll.disable");
+     let at = text.find("  %40 = tail call").expect("the sample");
+     let end = at + text[at..].find('\n').expect("its end") + 1;
+     let sample = &text[at..end];
 diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
-index 015c800e9..f00c7f93f 100644
+index 01f702e86..925dd4eee 100644
 --- a/docs/ARCHITECTURE.md
 +++ b/docs/ARCHITECTURE.md
 @@ -12,7 +12,8 @@ metallib | AIR bitcode
@@ -1018,6 +1032,3 @@ index 015c800e9..f00c7f93f 100644
                      leaves the entry no larger, private arrays
                      allocated as far as bounded indices reach,
                      linked functions resolved, pointee types erased,
--- 
-2.56.1
-
