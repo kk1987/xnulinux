@@ -1,0 +1,144 @@
+From: xnulinux
+Subject: [PATCH] nfs: do not recover the mount when I/O loses to a close
+
+Nothing holds off a CLOSE or DELEGRETURN while a READ or WRITE of the same file is on its way, and nfsd handles them in
+any order. When the READ came last, nfsd answered NFSERR_BAD_STATEID, and the client took that for lost state and
+recovered the whole mount: it reopened every file, and gave up on those with locks. A build with clang's module cache on
+the mount did that ten times in five minutes, and Gradle, dotnet and git got EIO on files that had nothing to do with it.
+
+Remember the state ID that a READ or WRITE was sent with. If we don't use it for the file anymore, take the error as
+NFSERR_OLD_STATEID, which only sends the I/O again. The same for a SETATTR of the size.
+---
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+index 4b9637d..852d186 100644
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -381,6 +381,7 @@ nfs4_read_rpc_async(
+ 	nfsm_chain_add_v4_op(error, &nmreq, nmp->nm_minor_vers, NFS_OP_READ);
+ 	nfs_get_stateid(np, thd, cred, &stateid, 0);
+ 	nfsm_chain_add_stateid(error, &nmreq, &stateid);
++	si.rsia_stateid = stateid;
+ 	nfsm_chain_add_64(error, &nmreq, offset);
+ 	nfsm_chain_add_32(error, &nmreq, len);
+ 	nfsm_chain_build_done(error, &nmreq);
+@@ -405,6 +406,7 @@ nfs4_read_rpc_async_finish(
+ 	size_t retlen = 0;
+ 	u_int64_t xid;
+ 	struct nfsm_chain nmrep;
++	nfs_stateid stateid = req->r_secinfo.rsia_stateid; /* req may be freed below */
+ 
+ 	nmp = NFSTONMP(np);
+ 	if (nfs_mount_gone(nmp)) {
+@@ -447,6 +449,9 @@ nfs4_read_rpc_async_finish(
+ 		*eofp = eof;
+ 	}
+ 	nfsm_chain_cleanup(&nmrep);
++	if ((error == NFSERR_BAD_STATEID) && !nfs4_stateid_in_use(np, &stateid)) {
++		error = NFSERR_OLD_STATEID;     /* just try again */
++	}
+ 	if (np->n_vattr.nva_flags & NFS_FFLAG_IS_ATTR) {
+ 		microuptime(&np->n_lastio);
+ 	}
+@@ -505,6 +510,7 @@ nfs4_write_rpc_async(
+ 	nfsm_chain_add_v4_op(error, &nmreq, nmp->nm_minor_vers, NFS_OP_WRITE);
+ 	nfs_get_stateid(np, thd, cred, &stateid, 1);
+ 	nfsm_chain_add_stateid(error, &nmreq, &stateid);
++	si.rsia_stateid = stateid;
+ 	nfsm_chain_add_64(error, &nmreq, uio_offset(uio));
+ 	nfsm_chain_add_32(error, &nmreq, iomode);
+ 	nfsm_chain_add_32(error, &nmreq, len);
+@@ -540,6 +546,7 @@ nfs4_write_rpc_async_finish(
+ 	u_int64_t xid, wverf;
+ 	mount_t mp;
+ 	struct nfsm_chain nmrep;
++	nfs_stateid stateid = req->r_secinfo.rsia_stateid; /* req may be freed below */
+ 
+ 	nmp = NFSTONMP(np);
+ 	if (nfs_mount_gone(nmp)) {
+@@ -604,6 +611,9 @@ nfsmout:
+ 		nfs_node_unlock(np);
+ 	}
+ 	nfsm_chain_cleanup(&nmrep);
++	if ((error == NFSERR_BAD_STATEID) && !nfs4_stateid_in_use(np, &stateid)) {
++		error = NFSERR_OLD_STATEID;     /* just try again */
++	}
+ 	if ((committed != NFS_WRITE_FILESYNC) && nfs_allow_async &&
+ 	    ((mp = NFSTOMP(np))) && (vfs_flags(mp) & MNT_ASYNC)) {
+ 		committed = NFS_WRITE_FILESYNC;
+@@ -1856,6 +1866,9 @@ nfsmout:
+ 	}
+ 	nfsm_chain_cleanup(&nmreq);
+ 	nfsm_chain_cleanup(&nmrep);
++	if ((error == NFSERR_BAD_STATEID) && VATTR_IS_ACTIVE(vap, va_data_size) && !nfs4_stateid_in_use(np, &stateid)) {
++		error = NFSERR_OLD_STATEID;     /* just try again */
++	}
+ 	if ((setattr_error == EINVAL) && VATTR_IS_ACTIVE(vap, va_acl) && VATTR_IS_ACTIVE(vap, va_mode) && !NMFLAG(nmp, ACLONLY)) {
+ 		/*
+ 		 * Some server's may not like ACL/mode combos that get sent.
+@@ -2938,6 +2951,46 @@ nfs_open_file_merge(struct nfs_open_file *nofp, struct nfs_open_file *newnofp, u
+ }
+ 
+ #if CONFIG_NFS4
++/*
++ * Do we still use the given state ID for the node?
++ *
++ * Nothing holds off a CLOSE or DELEGRETURN while a READ or WRITE is on its way,
++ * and a server may handle them in any order.  If the I/O comes last, the server
++ * says NFSERR_BAD_STATEID.  That doesn't mean it lost any state, so it needs no
++ * recovery: the I/O only has to be sent again with the state ID of the moment.
++ */
++int
++nfs4_stateid_in_use(nfsnode_t np, const nfs_stateid *sid)
++{
++	struct nfs_open_file *nofp;
++	struct nfs_lock_owner *nlop;
++	int inuse = 0;
++
++	lck_mtx_lock(&np->n_openlock);
++	if ((np->n_openflags & N_DELEG_MASK) && !(np->n_openflags & N_DELEG_RETURNING) &&
++	    !memcmp(&np->n_dstateid, sid, sizeof(*sid))) {
++		inuse = 1;
++	}
++	TAILQ_FOREACH(nofp, &np->n_opens, nof_link) {
++		if (nofp->nof_access && !(nofp->nof_flags & (NFS_OPEN_FILE_CLOSING | NFS_OPEN_FILE_LOST |
++		    NFS_OPEN_FILE_REOPEN | NFS_OPEN_FILE_REOPENING)) &&
++		    !memcmp(&nofp->nof_stateid, sid, sizeof(*sid))) {
++			inuse = 1;
++		}
++	}
++	TAILQ_FOREACH(nlop, &np->n_lock_owners, nlo_link) {
++		if (!TAILQ_EMPTY(&nlop->nlo_locks) && !memcmp(&nlop->nlo_stateid, sid, sizeof(*sid))) {
++			inuse = 1;
++		}
++	}
++	lck_mtx_unlock(&np->n_openlock);
++
++	if (!inuse) {
++		NP(np, "nfs4_stateid_in_use: state changed during I/O, no recovery needed");
++	}
++	return inuse;
++}
++
+ /*
+  * Get the current (delegation, lock, open, default) stateid for this node.
+  * If node has a delegation, use that stateid.
+diff --git a/kext/nfs_client.h b/kext/nfs_client.h
+index 81043c2..c232fea 100644
+--- a/kext/nfs_client.h
++++ b/kext/nfs_client.h
+@@ -191,6 +191,7 @@ struct nfsreq_secinfo_args {
+ 	u_char                  *rsia_fh;               /* alternate file handle */
+ 	uint32_t                rsia_namelen;           /* length of string */
+ 	uint32_t                rsia_fhsize;            /* length of fh */
++	nfs_stateid             rsia_stateid;           /* the state ID a READ or WRITE was sent with */
+ };
+ #define NFSREQ_SECINFO_SET(SI, NP, FH, FHSIZE, NAME, NAMELEN) \
+ 	do { \
+@@ -590,6 +591,7 @@ void    nfs_open_file_remove_open_find(struct nfs_open_file *, uint32_t, uint32_
+ void    nfs_open_file_remove_open(struct nfs_open_file *, uint32_t, uint32_t);
+ int     nfs_open_file_merge(struct nfs_open_file *, struct nfs_open_file *, uint32_t, uint32_t);
+ void    nfs_get_stateid(nfsnode_t, thread_t, kauth_cred_t, nfs_stateid *, int);
++int     nfs4_stateid_in_use(nfsnode_t, const nfs_stateid *);
+ int     nfs_check_for_locks(struct nfs_open_owner *, struct nfs_open_file *);
+ int     nfs_close(nfsnode_t, struct nfs_open_file *, uint32_t, uint32_t, vfs_context_t);
+ 
