@@ -1124,6 +1124,7 @@ EXPORT_SYMBOL(fki_input_read);
 static DEFINE_MUTEX(fki_pm_lock);
 static int (*fki_pm_on_suspend)(void);
 static void (*fki_pm_on_resume)(void);
+static bool fki_pm_paused;	/* parked by the parameter "pause", not for a host suspend */
 static atomic_t fki_pm_quiesce;
 static atomic_t fki_pm_parked;
 static DECLARE_WAIT_QUEUE_HEAD(fki_pm_resume_wq);
@@ -1191,11 +1192,63 @@ void fki_pm_unregister(void)
 	mutex_lock(&fki_pm_lock);
 	fki_pm_on_suspend = NULL;
 	fki_pm_on_resume = NULL;
+	fki_pm_paused = false;
 	atomic_set(&fki_pm_quiesce, 0);
 	wake_up_all(&fki_pm_resume_wq);
 	mutex_unlock(&fki_pm_lock);
 }
 EXPORT_SYMBOL(fki_pm_unregister);
+
+/* Both under fki_pm_lock */
+static int fki_pm_park_all(void)
+{
+	int err;
+
+	if (!fki_pm_on_suspend)
+		return 0;
+	/* Ensure any CPUs waking from a prior resume have exited fki_pm_park_body. */
+	for (int t = 0; atomic_read(&fki_pm_parked) > 0 && t < 200; t++)
+		msleep(5);
+	atomic_set(&fki_pm_quiesce, 1);
+	err = fki_pm_on_suspend();
+	if (err) {
+		atomic_set(&fki_pm_quiesce, 0);
+		wake_up_all(&fki_pm_resume_wq);
+	}
+	return err;
+}
+
+static void fki_pm_unpark_all(void)
+{
+	if (fki_pm_on_resume)
+		fki_pm_on_resume();
+	atomic_set(&fki_pm_quiesce, 0);
+	wake_up_all(&fki_pm_resume_wq);
+}
+
+/* The parameter "pause": 1 parks the foreign kernel's CPUs and leaves Linux running, 0 lets them go on */
+static int fki_pause_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int err = kstrtobool(val, &on);
+
+	if (err)
+		return err;
+	mutex_lock(&fki_pm_lock);
+	if (on && !fki_pm_on_suspend) {
+		err = -ENODEV;	/* no foreign kernel runs */
+	} else if (on && !fki_pm_paused) {
+		err = fki_pm_park_all();
+		fki_pm_paused = !err;
+	} else if (!on && fki_pm_paused) {
+		fki_pm_paused = false;
+		fki_pm_unpark_all();
+	}
+	mutex_unlock(&fki_pm_lock);
+	return err;
+}
+static const struct kernel_param_ops fki_pause_ops = { .set = fki_pause_set, .get = param_get_bool };
+module_param_cb(pause, &fki_pause_ops, &fki_pm_paused, 0644);
 
 static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -1206,25 +1259,14 @@ static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 		mutex_lock(&fki_pm_lock);
-		if (fki_pm_on_suspend) {
-			/* Ensure any CPUs waking from a prior resume have exited fki_pm_park_body. */
-			for (int t = 0; atomic_read(&fki_pm_parked) > 0 && t < 200; t++)
-				msleep(5);
-			atomic_set(&fki_pm_quiesce, 1);
-			err = fki_pm_on_suspend();
-			if (err) {
-				atomic_set(&fki_pm_quiesce, 0);
-				wake_up_all(&fki_pm_resume_wq);
-			}
-		}
+		if (!fki_pm_paused)	/* paused: its CPUs are parked already, and stay so after the resume */
+			err = fki_pm_park_all();
 		mutex_unlock(&fki_pm_lock);
 		return err ? notifier_from_errno(err) : NOTIFY_DONE;
 	case PM_POST_SUSPEND:
 		mutex_lock(&fki_pm_lock);
-		if (fki_pm_on_resume)
-			fki_pm_on_resume();
-		atomic_set(&fki_pm_quiesce, 0);
-		wake_up_all(&fki_pm_resume_wq);
+		if (!fki_pm_paused)
+			fki_pm_unpark_all();
 		mutex_unlock(&fki_pm_lock);
 		return NOTIFY_DONE;
 	case PM_HIBERNATION_PREPARE:

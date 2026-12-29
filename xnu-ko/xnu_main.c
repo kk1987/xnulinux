@@ -706,8 +706,9 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 }
 
 /*
- * Pausing the run for host s2idle: mirrors stop_park() so all active XNU CPUs leave XNU together
- * (preventing a CPU parked inside a spinlock from deadlocking another CPU spinning in XNU).
+ * Pausing the run for a host suspend, or for as long as the host asks (fki's pause parameter): mirrors stop_park() so
+ * all active XNU CPUs leave XNU together (preventing a CPU parked inside a spinlock from deadlocking another CPU
+ * spinning in XNU).
  * Once parked >= active, SUSPEND_COMMIT is set and every CPU enters fki_pm_park_cpu() (freezable sleep).
  */
 static inline int suspend_cas(unsigned old, unsigned new)
@@ -766,7 +767,7 @@ static int xnu_pm_suspend(void)
 		unsigned active = (READ_ONCE(stop_state) & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
 		if ((READ_ONCE(suspend_state) & SUSPEND_COMMIT) && fki_pm_parked_count() >= (int)active) {
 			fki_disk_drain();
-			logs("xnu: suspended for host s2idle (all CPUs parked)");
+			logs("xnu: suspended for the host (all CPUs parked)");
 			return 0;
 		}
 		kick_other_cpus(-1);
@@ -774,7 +775,7 @@ static int xnu_pm_suspend(void)
 	}
 	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
-	logs_alert("xnu: s2idle park timed out; aborting host suspend");
+	logs_alert("xnu: not all CPUs parked within 5 s: not suspended");
 	return -16;	/* -EBUSY */
 }
 
@@ -783,7 +784,7 @@ static void xnu_pm_resume(void)
 	__atomic_add_fetch(&suspend_gen, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&suspend_run, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&suspend_state, 0, __ATOMIC_RELEASE);
-	logs("xnu: resuming after host s2idle");
+	logs("xnu: resuming");
 }
 
 /*
@@ -1942,8 +1943,14 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		adt_prop_u64(&a, "timebase-frequency", fki_counter_frequency());
 		adt_prop_u32(&a, "cluster-type", (ecpus >> c) & 1 ? 'E' : 'P');	/* the AMP scheduler wants E/M/P, not SMP */
 	}
-	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
+	adt_node(&a, 2, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
+	/*
+	 * No system sleep: the root domain refuses every request for one (the Apple menu's, pmset sleepnow, an idle or low
+	 * battery sleep) with kIOReturnNotPermitted. Its CPUs cannot be taken down here: cpu_sleep() must not return, and
+	 * XnuCPU has nothing to stop a CPU with, so a sleep that went ahead would end in panic("zombie processor").
+	 */
+	adt_prop_u32(&a, "sleep-disabled", 1);
 	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
 	adt_prop_str(&a, "name", "product");
 	/*

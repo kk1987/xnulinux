@@ -51,7 +51,20 @@ stub lsblk <<'EOF'
 [ -e "$T/rotates" ] && echo 1 || echo 0
 EOF
 stub sync < /dev/null
-stub systemctl < /dev/null
+stub systemctl <<'EOF'	# xnudrmd's freezer, with what XNU's pause was at each change
+Z=$R/sys/module/fki/parameters/pause
+case "$*" in
+"freeze xnudrmd") echo "freeze pause=$(cat "$Z")" >> "$T/freezer"; : > "$T/frozen";;
+"thaw xnudrmd") echo "thaw pause=$(cat "$Z")" >> "$T/freezer"; rm -f "$T/frozen";;
+"show -P FreezerState xnudrmd") [ -e "$T/frozen" ] && echo frozen || echo running;;
+esac
+EOF
+stub tee <<'EOF'	# the kernel shows a bool parameter as Y or N
+case ${*: -1} in
+*/fki/parameters/pause) read -r v; [ "$v" = 1 ] && echo Y > "${*: -1}" || echo N > "${*: -1}";;
+*) PATH=${PATH#*:} exec tee "$@";;
+esac
+EOF
 stub systemd-run < /dev/null
 stub sleep <<'EOF'
 case $1 in 20) set -- 0.3;; 5) set -- 0.6;; 3|2|1) set -- 0.2;; esac	# the script's waits, shortened
@@ -92,7 +105,7 @@ EOF
 stub insmod <<'EOF'
 case $1 in
 *fki.ko)
-  mkdir -p "$R/sys/module/fki/parameters"; echo SRC1 > "$R/sys/module/fki/srcversion"; : > "$R/sys/module/fki/parameters/cpu_list"
+  mkdir -p "$R/sys/module/fki/parameters"; echo N > "$R/sys/module/fki/parameters/pause"; echo SRC1 > "$R/sys/module/fki/srcversion"; : > "$R/sys/module/fki/parameters/cpu_list"
   for a in "$@"; do case $a in carve_base=*|carve_mb=*) echo "${a#*=}" > "$R/sys/module/fki/parameters/${a%%=*}";; esac; done
   exit 0;;
 esac
@@ -176,6 +189,22 @@ boot stop
 host; echo 'IDLE_CMD=false' > "$R/etc/xnulinux.conf"; boot; s=$?
 check '... one that fails is reported and does not stop the start' eval '[ $s = 0 ] && is "$I" 1 && grep -q "^IDLE_CMD (false) failed" "$T/out"'
 boot stop
+
+# ---- pause and resume
+host; boot; I="$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable"; Z="$R/sys/module/fki/parameters/pause"
+rm -f "$T/freezer" "$T/frozen"; boot pause; s=$?
+check 'pause parks XNU, then freezes the GPU bridge, and gives the CPU its idle states back' \
+  eval '[ $s = 0 ] && is "$Z" Y && is "$T/freezer" "freeze pause=Y" && is "$I" 0'
+boot resume; s=$?
+check 'resume thaws the GPU bridge before XNU runs again, and takes the idle states back' \
+  eval '[ $s = 0 ] && is "$Z" N && [ "$(tail -1 "$T/freezer")" = "thaw pause=Y" ] && is "$I" 1'
+boot pause; boot stop; s=$?
+check 'a stop during a pause resumes first, then shuts down from inside' \
+  eval '[ $s = 0 ] && [ ! -e "$T/frozen" ] && [ ! -d "$R/sys/module/xnu" ] && ! grep -q "run stopped by the host" "$T/klog"'
+boot pause; s=$?
+check 'pause with no hosted system running: refused' [ $s = 1 ]
+boot pause now; s=$?
+check 'pause is said alone: status 2' [ $s = 2 ]
 
 # ---- a stop whose loginwindow shutdown an app holds up (STOP_WAIT s): shutdown -h
 host blocked; boot

@@ -436,6 +436,8 @@ long fki_sensor_read(unsigned int index, struct fki_sensor *out);
  * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
  * quiesce all active CPUs into fki_pm_park_cpu() (a freezable Linux sleep with IRQs on)
  * before freeze_processes() freezes the loading task and resume seamlessly after thaw.
+ * The same two calls pause the foreign kernel while Linux runs on: 1 in fki.ko's parameter "pause" parks it, 0 lets it
+ * go on (scripts/xnulinux-boot.sh pause, resume). A host suspend during a pause leaves it parked.
  */
 void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
 void fki_pm_unregister(void);

@@ -10,8 +10,10 @@
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
 #        xnulinux-boot.sh stop       end it: a shutdown from inside, forced (shutdown -h) after STOP_WAIT s, cut after
 #                                    STOP_FORCE_WAIT s more
+#        xnulinux-boot.sh pause      park its CPUs until resume (or stop): it keeps its memory, uses no CPU, answers nothing
+#        xnulinux-boot.sh resume     let it go on where it was
 #   with a start: --disk PATH (the disk, over any DISK), --disk2 PATH (the second disk, over any DISK2); any other argument
-#   is an error, and so is one beside stop
+#   is an error, and so is one beside stop, pause or resume
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
@@ -28,7 +30,7 @@
 #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
 #   MLB  MODEL_NUMBER  REGION_INFO (the board serial, order number and region of / in the device tree; unset: none)
 set -euo pipefail
-WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
+WAIT=0; DISK_ARG=; DISK2_ARG=	# the options of a start, wherever they stand ("stop", "pause" and "resume" are said alone)
 ARGS=("$@")
 for ((i = 0; i < ${#ARGS[@]}; i++)); do
   case ${ARGS[i]} in
@@ -39,7 +41,7 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
     --disk2)
       [ $((i + 1)) -lt ${#ARGS[@]} ] && [ -n "${ARGS[i + 1]}" ] || { echo "xnulinux-boot.sh: --disk2 needs a path" >&2; exit 2; }
       DISK2_ARG=${ARGS[i + 1]}; i=$((i + 1));;
-    stop) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: stop is said alone" >&2; exit 2; };;
+    stop|pause|resume) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: ${ARGS[i]} is said alone" >&2; exit 2; };;
     *) echo "xnulinux-boot.sh: unknown argument ${ARGS[i]}" >&2; exit 2;;
   esac
 done
@@ -62,12 +64,47 @@ irqs_back() {	# Linux's device interrupts back on the CPUs they had before the s
 }
 # The GPU bridge stopped, without waiting: its unit is ordered to stop after xnulinux.service, whose own stop this may be
 drm_stop() { sudo systemctl stop --no-block xnudrmd 2>/dev/null || true; }
+# XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
+# one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
+idle_states_off() {
+  XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:${CPUS:-1}] or list(range(${CPUS:-1})))))")
+  XIDLE=(); for c in $XLIST; do XIDLE+=("/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable"); done
+  write_each 1 "${XIDLE[@]}"
+  # IDLE_CMD (/etc/xnulinux.conf): a command run as root after that, which may let them back into some (the shallowest one
+  # while a laptop is on battery, say). Whatever calls it later, at a power source change, is the host's to set up.
+  if [ -n "${IDLE_CMD:-}" ]; then sudo $IDLE_CMD || echo "IDLE_CMD ($IDLE_CMD) failed: XNU's CPUs stay out of the deep idle states" >&2; fi
+}
+idle_states_on() { write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'; }	# XNU's CPUs are Linux's again
+# A pause (fki.ko's parameter): XNU's CPUs parked where they are, its memory kept, Linux running on. The GPU bridge is
+# frozen meanwhile (its render servers' threads poll every 10 ms each, whether anything draws or not) and the CPUs may
+# use every idle state. A resume takes the three back in the opposite order: XNU never runs without its GPU bridge.
+PAUSE=/sys/module/fki/parameters/pause
+paused() { [ "$(cat $PAUSE 2>/dev/null)" = Y ]; }
+resume() {
+  idle_states_off
+  if [ "$(systemctl show -P FreezerState xnudrmd 2>/dev/null)" = frozen ]; then sudo systemctl thaw xnudrmd; fi
+  echo 0 | sudo tee $PAUSE >/dev/null
+}
+case ${1:-} in
+pause)
+  [ -d /sys/module/xnu ] || { echo "no hosted system is running" >&2; exit 1; }
+  if paused; then echo "hosted system paused already"; exit 0; fi
+  echo 1 | sudo tee $PAUSE >/dev/null || { echo "the hosted system did not pause (journalctl -k)" >&2; exit 1; }
+  if systemctl is-active -q xnudrmd; then sudo systemctl freeze xnudrmd || echo "xnudrmd did not freeze: its render servers go on polling" >&2; fi
+  idle_states_on
+  echo "hosted system paused"; exit;;
+resume)
+  [ -d /sys/module/xnu ] || { echo "no hosted system is running" >&2; exit 1; }
+  if ! paused; then echo "hosted system not paused"; exit 0; fi
+  resume; echo "hosted system resumed"; exit;;
+esac
 if [ "${1:-}" = stop ]; then	# end the running hosted system (shut down from inside, else its disk synced and stopped) and remove xnu.ko
   if [ ! -d /sys/module/xnu ]; then
     drm_stop
     irqs_back
     echo "no hosted system is running"; exit 0
   fi
+  if paused; then resume; fi	# it takes the shutdown itself
   # typed into the hosted console (fki's channel 0, a root shell). A run that is over takes nothing (EPIPE), and one
   # whose console no longer reads (a hosted kernel that hangs) would keep the write waiting for good: 2 s, then the
   # console counts as gone and nothing more is typed (a ring with room takes a line at once)
@@ -115,7 +152,7 @@ EOF
   # (under systemd --wait's collect unloads it too, and may get there between this test and the rmmod: not a failed stop)
   if [ -d /sys/module/xnu ]; then e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }; fi
   drm_stop
-  write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'	# XNU's CPUs are Linux's again
+  idle_states_on
   irqs_back
   echo "hosted system stopped"
   exit
@@ -277,14 +314,7 @@ sys.exit(not ok)
 PY
 fi
 GPU_CPUS=${GPU_CPUS:-$HOSTCPUS}
-# XNU's CPUs stay out of Linux's deep idle states: a hosted CPU with nothing to run sleeps in Linux, and waking it from
-# one (a thread made runnable on another CPU: every Mach message) took 0.6 ms on average on a DGX Spark, 10 us without.
-XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
-XIDLE=(); for c in $XLIST; do XIDLE+=("/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable"); done
-write_each 1 "${XIDLE[@]}"
-# IDLE_CMD (/etc/xnulinux.conf): a command run as root after that, which may let them back into some (the shallowest one
-# while a laptop is on battery, say). Whatever calls it later, at a power source change, is the host's to set up.
-if [ -n "${IDLE_CMD:-}" ]; then sudo $IDLE_CMD || echo "IDLE_CMD ($IDLE_CMD) failed: XNU's CPUs stay out of the deep idle states" >&2; fi
+idle_states_off
 # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
 # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.
@@ -434,7 +464,7 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   if [ -d /sys/module/xnu ]; then sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2; fi
   drm_stop
   # XNU's CPUs are Linux's again, as after a stop: a run that ended by itself otherwise left them out of the deep idle states
-  write_each 0 '/sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable'
+  idle_states_on
   irqs_back
   sudo mkdir -p "$LOGDIR"
   LOG=$LOGDIR/run-$(date -d @"$START" +%Y%m%d-%H%M%S).log
