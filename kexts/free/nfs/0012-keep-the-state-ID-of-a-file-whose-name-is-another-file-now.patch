@@ -1,0 +1,204 @@
+From: xnulinux
+Subject: [PATCH] nfs: keep the state ID of a file whose name is another file now
+
+An OPEN goes by name. If another process deleted the file and created it again, the server opens the new file. By the
+time the client noticed that from the file handle, it had stored the new file's state ID in the open file of the old
+one, and then closed the new file and cleared it. When another process still had the old file open, its opens were left
+without a state ID: a lock was sent with a zero one, the server answered NFSERR_BAD_STATEID, and the client recovered
+the mount and tried again forever.
+
+Take the state ID over only when the file handle is the right one. Close the wrong file with an open file of its own.
+---
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -5711,13 +5711,13 @@
+ 	struct nfsm_chain nmreq, nmrep;
+ 	uint32_t bitmap[NFS_ATTR_BITMAP_LEN], bmlen;
+ 	uint32_t rflags, delegation, recall;
+-	struct nfs_stateid stateid, dstateid, *sid;
++	struct nfs_stateid stateid = {}, dstateid;
+ 	fhandle_t *fh;
+ 	struct nfsreq *req;
+ 	struct nfs_dulookup *dul;
+ 	struct kauth_ace ace;
+ 	struct nfsreq_secinfo_args si;
+-	int i, claim_fh = 0, exclusive4_1 = 0;
++	int i, claim_fh = 0, exclusive4_1 = 0, opened = 0;
+ 	int want_deleg, whynd, will_push_deleg, will_signal_avail;
+ 
+ 	if (create && !ctx) {
+@@ -5747,12 +5747,6 @@
+ 	} else {
+ 		exclusive = gotuid = gotgid = 0;
+ 	}
+-	if (nofp) {
+-		sid = &nofp->nof_stateid;
+-	} else {
+-		stateid.seqid = stateid.other[0] = stateid.other[1] = stateid.other[2] = 0;
+-		sid = &stateid;
+-	}
+ 	if (np && (share_access & NFS_OPEN_SHARE_ACCESS_WRITE)) {
+ 		nfs4_delegation_return_read(np, nmp->nm_vers, thd, cred);
+ 	}
+@@ -5891,7 +5885,12 @@
+ 	nfsmout_if(error);
+ 	nfsm_chain_op_check(error, &nmrep, NFS_OP_OPEN);
+ 	nfs_owner_seqid_increment(noop, NULL, error);
+-	nfsm_chain_get_stateid(error, &nmrep, sid);
++	/*
++	 * Keep the state ID here until we know what file it is for: the open file
++	 * may have opens, and another state ID, of the file that had this name.
++	 */
++	nfsm_chain_get_stateid(error, &nmrep, &stateid);
++	opened = !error;
+ 	if ((lockerror = nfs_node_lock(dnp))) {
+ 		error = lockerror;
+ 	}
+@@ -5956,7 +5955,8 @@
+ 		// XXX for the open case, what if fh doesn't match the vnode we think we're opening?
+ 		// Solaris Named Attributes may do this due to a bug.... so don't warn for named attributes.
+ 		if (!(np->n_vattr.nva_flags & NFS_FFLAG_IS_ATTR)) {
+-			error = nfs4_open_handle_fh_mismatch(dnp, nofp, cnp->cn_nameptr, cnp->cn_namelen, fh, nvattr, &xid, req->r_auth, thd, cred);
++			opened = 0;
++			error = nfs4_open_handle_fh_mismatch(dnp, noop, &stateid, cnp->cn_nameptr, cnp->cn_namelen, fh, nvattr, &xid, req->r_auth, thd, cred);
+ 			NP(np, "nfs4_open_rpc_internal: file handle mismatch detected %d", error);
+ 			error = ESTALE;
+ 			goto nfsmout;
+@@ -5992,7 +5992,7 @@
+ 			nfs_node_unlock(dnp);
+ 			lockerror = ENOENT;
+ 			NVATTR_CLEANUP(nvattr);
+-			error = nfs4_open_confirm_rpc(nmp, dnp, fh->fh_data, fh->fh_len, noop, sid, thd, cred, nvattr, &xid);
++			error = nfs4_open_confirm_rpc(nmp, dnp, fh->fh_data, fh->fh_len, noop, &stateid, thd, cred, nvattr, &xid);
+ 			nfsmout_if(error);
+ 			savedxid = xid;
+ 			if ((lockerror = nfs_node_lock(dnp))) {
+@@ -6002,6 +6002,11 @@
+ 	}
+ 
+ nfsmout:
++	if (opened) {
++		lck_mtx_lock(&nofp->nof_lock);
++		nofp->nof_stateid = stateid;
++		lck_mtx_unlock(&nofp->nof_lock);
++	}
+ 	nfsm_chain_cleanup(&nmreq);
+ 	nfsm_chain_cleanup(&nmrep);
+ 
+@@ -6154,7 +6159,8 @@
+  */
+ int
+ nfs4_open_handle_fh_mismatch(nfsnode_t dnp,
+-    struct nfs_open_file *nofp,
++    struct nfs_open_owner *noop,
++    const nfs_stateid *sid,
+     char *name,
+     int namelen,
+     fhandle_t *fh,
+@@ -6168,6 +6174,7 @@
+ 	nfsnode_t tmpnp = NULL;
+ 	struct componentname cn = {};
+ 	struct nfs_open_file *tmpnofp = NULL;
++	static const nfs_stateid zstateid = {};
+ 
+ 	cn.cn_nameptr = name;
+ 	cn.cn_namelen = namelen;
+@@ -6177,17 +6184,26 @@
+ 	error = nfs_nget(NFSTOMP(dnp), dnp, &cn, fh->fh_data, fh->fh_len, nvattr, xid, auth, NG_MAKEENTRY, &tmpnp);
+ 	if (!error && tmpnp) {
+ 		nfs_node_unlock(tmpnp);
+-		error = nfs_open_file_find(tmpnp, nofp->nof_owner, &tmpnofp, nofp->nof_access, nofp->nof_deny, 0);
+-		if (error) {
+-			/* open-file was not found, we should close the current one */
+-			error = nfs4_close_rpc(tmpnp, nofp, thd, cred, 0, 1);
+-		} else {
+-			/* open-file was found, we should update it's stateid with the one we just opened */
++		error = nfs_open_file_find(tmpnp, noop, &tmpnofp, 0, 0, 0);
++		if (!error) {
+ 			lck_mtx_lock(&tmpnofp->nof_lock);
+-			tmpnofp->nof_stateid = nofp->nof_stateid;
++			if (memcmp(&tmpnofp->nof_stateid, &zstateid, sizeof(zstateid))) {
++				/* we have that file open, and the server took this for one more open of it */
++				tmpnofp->nof_stateid = *sid;
++			} else {
++				error = ESRCH;
++			}
+ 			lck_mtx_unlock(&tmpnofp->nof_lock);
+-			memset(&nofp->nof_stateid, 0, sizeof(nofp->nof_stateid));
+-			nofp->nof_flags |= NFS_OPEN_FILE_REOPEN;
++		}
++		if (error) {
++			/* we don't have that file open, so close it with an open file of its own */
++			tmpnofp = NULL;
++			error = nfs_open_file_find_internal(NULL, noop, &tmpnofp, 0, 0, 1);
++			if (!error) {
++				tmpnofp->nof_stateid = *sid;
++				error = nfs4_close_rpc(tmpnp, tmpnofp, thd, cred, 0, 1);
++				nfs_open_file_destroy(tmpnofp);
++			}
+ 		}
+ 		nfs_vnode_put_deferred(NFSTOV(tmpnp)); /* dnp and the open owner are busy */
+ 	}
+@@ -6216,7 +6232,7 @@
+ 	uint32_t bitmap[NFS_ATTR_BITMAP_LEN], bmlen;
+ 	uint32_t rflags = 0, delegation, recall = 0;
+ 	fhandle_t *fh;
+-	struct nfs_stateid dstateid;
++	struct nfs_stateid stateid = {}, dstateid;
+ 	struct kauth_ace ace;
+ 	vnode_t dvp = NULL;
+ 	const char *vname = NULL;
+@@ -6226,7 +6242,7 @@
+ 	char *filename = NULL;
+ 	struct nfsreq_secinfo_args si;
+ 	struct nfsreq *req;
+-	int claim_deleg_cur_fh = 0;
++	int claim_deleg_cur_fh = 0, opened = 0;
+ 
+ 	nmp = NFSTONMP(np);
+ 	if (nfs_mount_gone(nmp)) {
+@@ -6356,7 +6372,8 @@
+ 	nfsmout_if(error);
+ 	nfsm_chain_op_check(error, &nmrep, NFS_OP_OPEN);
+ 	nfs_owner_seqid_increment(noop, NULL, error);
+-	nfsm_chain_get_stateid(error, &nmrep, &nofp->nof_stateid);
++	nfsm_chain_get_stateid(error, &nmrep, &stateid);
++	opened = !error;
+ 	if ((lockerror = nfs_node_lock(np))) {
+ 		error = lockerror;
+ 	}
+@@ -6418,7 +6435,8 @@
+ 		// XXX what if fh doesn't match the vnode we think we're re-opening?
+ 		// Solaris Named Attributes may do this due to a bug.... so don't warn for named attributes.
+ 		if (!(np->n_vattr.nva_flags & NFS_FFLAG_IS_ATTR)) {
+-			error = nfs4_open_handle_fh_mismatch(VTONFS(dvp), nofp, filename, namelen, fh, nvattr, &xid, req->r_auth, current_thread(), noop->noo_cred);
++			opened = 0;
++			error = nfs4_open_handle_fh_mismatch(VTONFS(dvp), noop, &stateid, filename, namelen, fh, nvattr, &xid, req->r_auth, current_thread(), noop->noo_cred);
+ 			printf("nfs4_claim_delegated_open_rpc: file handle mismatch of %s detected %d", filename ? filename : "???", error);
+ 			error = ESTALE;
+ 			goto nfsmout;
+@@ -6438,6 +6456,11 @@
+ 		}
+ 	}
+ nfsmout:
++	if (opened) {
++		lck_mtx_lock(&nofp->nof_lock);
++		nofp->nof_stateid = stateid;
++		lck_mtx_unlock(&nofp->nof_lock);
++	}
+ 	NVATTR_CLEANUP(nvattr);
+ 	zfree(get_zone(NFS_VATTR), nvattr);
+ 	NFS_ZFREE(get_zone(NFS_FILE_HANDLE_ZONE), fh);
+diff --git a/kext/nfs_client.h b/kext/nfs_client.h
+--- a/kext/nfs_client.h
++++ b/kext/nfs_client.h
+@@ -623,7 +623,7 @@
+ int     nfs4_open_confirm_rpc(struct nfsmount *, nfsnode_t, u_char *, int, struct nfs_open_owner *, nfs_stateid *, thread_t, kauth_cred_t, struct nfs_vattr *, uint64_t *);
+ int     nfs4_open_reopen_rpc(struct nfs_open_file *, thread_t, kauth_cred_t, struct componentname *, vnode_t, vnode_t *, int, int);
+ int     nfs4_open_reclaim_rpc(struct nfs_open_file *, int, int);
+-int     nfs4_open_handle_fh_mismatch(nfsnode_t, struct nfs_open_file *, char *, int, fhandle_t *, struct nfs_vattr *, u_int64_t *, uint32_t, thread_t, kauth_cred_t);
++int     nfs4_open_handle_fh_mismatch(nfsnode_t, struct nfs_open_owner *, const nfs_stateid *, char *, int, fhandle_t *, struct nfs_vattr *, u_int64_t *, uint32_t, thread_t, kauth_cred_t);
+ int     nfs4_claim_delegated_open_rpc(struct nfs_open_file *, int, int, int);
+ int     nfs4_claim_delegated_state_for_open_file(struct nfs_open_file *, int);
+ int     nfs4_claim_delegated_state_for_node(nfsnode_t, int);

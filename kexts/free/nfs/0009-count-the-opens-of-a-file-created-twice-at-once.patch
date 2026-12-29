@@ -1,0 +1,153 @@
+From: xnulinux
+Subject: [PATCH] nfs: count the opens of a file that is created twice at once
+
+All processes of a user share one open file per node, and three things made its counts wrong:
+
+- nfs_close() found that it was closing the last open, and only then waited for the open owner. A create of the same file
+  merges its open in with just the owner busy, so the CLOSE took that one away too and the counts were cleared. A lock on
+  the new open was sent with a zero state ID, and the mount was recovered for the BAD_STATEID again and again. Keep the
+  owner busy from the decision until the counts are cleared.
+- Only one create can be remembered until its VNOP_OPEN. When a second one came, nobody closed the first one's open, and
+  the file stayed open on the server until the vnode was reclaimed. Drop the second one's; its VNOP_OPEN sends its own.
+- A create that was opened for reading only counted as read-write but was closed as a read.
+---
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -7796,6 +7796,22 @@
+ 		goto out;
+ 	} else if (nofp != newnofp) {
+ 		busyerror = nfs_open_file_merge(nofp, newnofp, accessMode, denyMode);
++		if (!busyerror && (nofp->nof_flags & NFS_OPEN_FILE_CREATE) && nofp->nof_creator) {
++			/*
++			 * Another create of this file is waiting for its VNOP_OPEN, and
++			 * only one can be remembered.  Leave it that one's and drop our
++			 * open, or nobody would ever close it.  Our VNOP_OPEN will send
++			 * an open of its own.
++			 */
++			lck_mtx_lock(&nofp->nof_lock);
++			if (nofp->nof_rw > 1) {
++				nofp->nof_rw--;
++				nofp->nof_opencnt--;
++			}
++			lck_mtx_unlock(&nofp->nof_lock);
++			newnofp = NULL;
++			goto out;
++		}
+ 	}
+ 	newnofp = NULL;
+ 	/* mark the node as holding a create-initiated open */
+diff --git a/kext/nfs_vnops.c b/kext/nfs_vnops.c
+--- a/kext/nfs_vnops.c
++++ b/kext/nfs_vnops.c
+@@ -1002,8 +1002,15 @@
+ 	    (nofp->nof_creator == current_thread()) &&
+ 	    ((accessMode & ~nofp->nof_access) == 0) &&
+ 	    ((denyMode & ~nofp->nof_deny) == 0)) {
++		lck_mtx_lock(&nofp->nof_lock);
++		if ((accessMode == NFS_OPEN_SHARE_ACCESS_READ) && nofp->nof_rw) {
++			/* the close will be for reading only, so count it like that */
++			nofp->nof_rw--;
++			nofp->nof_r++;
++		}
+ 		nofp->nof_flags &= ~NFS_OPEN_FILE_CREATE;
+ 		nofp->nof_creator = NULL;
++		lck_mtx_unlock(&nofp->nof_lock);
+ 	} else {
+ #if CONFIG_NFS4
+ 		if (!opened) {
+@@ -1432,7 +1439,7 @@
+ #if CONFIG_NFS4
+ 	struct nfs_lock_owner *nlop;
+ #endif
+-	int error = 0, changed = 0, delegated = 0, closed = 0, downgrade = 0;
++	int error = 0, changed = 0, delegated = 0, closed = 0, downgrade = 0, owner_busy = 0;
+ 	uint8_t newAccessMode, newDenyMode;
+ 	struct nfsmount *nmp = NFSTONMP(np);
+ 
+@@ -1443,6 +1450,9 @@
+ 		    kauth_cred_getuid(nofp->nof_owner->noo_cred));
+ 	}
+ 
++#if CONFIG_NFS4
++recheck:
++#endif
+ 	/*
+ 	 * If we're closing a write-only open, we may not have a write-only count
+ 	 * if we also grabbed read access.  So, check the read-write count.
+@@ -1484,14 +1494,29 @@
+ 		 * No more access after this close, so clean up and close it.
+ 		 * Don't send a close RPC if we're closing a delegated open.
+ 		 */
+-		nfs_wait_bufs(np);
++		if (!owner_busy) {
++			nfs_wait_bufs(np);
++			if (!delegated && !(nofp->nof_flags & NFS_OPEN_FILE_LOST)) {
++				error = nfs_release_locks_for_open_owner(ctx, np, nofp);
++				if (error) {
++					NP(np, "nfs_close: nfs_release_locks_for_open_owner for nofp 0x%lx returned %d", nfs_kernel_hideaddr(nofp), error);
++				}
++			}
++			/*
++			 * A create of the same file merges its open into ours with only the
++			 * open owner busy (see nfs4_open_rpc_internal()).  Keep the owner busy
++			 * until the counts are cleared, and look again if this still is the
++			 * last open.  Or we would close the new open as well.
++			 */
++			if ((error = nfs_open_owner_set_busy(nofp->nof_owner, NULL))) {
++				goto v3close;
++			}
++			owner_busy = 1;
++			goto recheck;
++		}
+ 		closed = 1;
+ 		if (!delegated && !(nofp->nof_flags & NFS_OPEN_FILE_LOST)) {
+-			error = nfs_release_locks_for_open_owner(ctx, np, nofp);
+-			if (error) {
+-				NP(np, "nfs_close: nfs_release_locks_for_open_owner for nofp 0x%lx returned %d", nfs_kernel_hideaddr(nofp), error);
+-			}
+-			error = nfs4_close_rpc(np, nofp, vfs_context_thread(ctx), vfs_context_ucred(ctx), 0, 0);
++			error = nfs4_close_rpc(np, nofp, vfs_context_thread(ctx), vfs_context_ucred(ctx), 0, 1);
+ 		}
+ 		if (error == NFSERR_LOCKS_HELD) {
+ 			/*
+@@ -1504,9 +1529,14 @@
+ 				    0, vfs_context_thread(ctx), vfs_context_ucred(ctx));
+ 				nfs_lock_owner_rele(nlop);
+ 			}
+-			error = nfs4_close_rpc(np, nofp, vfs_context_thread(ctx), vfs_context_ucred(ctx), 0, 0);
++			error = nfs4_close_rpc(np, nofp, vfs_context_thread(ctx), vfs_context_ucred(ctx), 0, 1);
+ 		}
+ 	} else if (changed) {
++		if (owner_busy) {
++			/* the downgrade marks the owner busy itself */
++			nfs_open_owner_clear_busy(nofp->nof_owner);
++			owner_busy = 0;
++		}
+ 		/*
+ 		 * File is still open but with less access, so downgrade the open.
+ 		 * Don't send a downgrade RPC if we're closing a delegated open.
+@@ -1534,6 +1564,11 @@
+ v3close:
+ 	if (error) {
+ 		NP(np, "nfs_close: error %d, %d", error, kauth_cred_getuid(nofp->nof_owner->noo_cred));
++#if CONFIG_NFS4
++		if (owner_busy) {
++			nfs_open_owner_clear_busy(nofp->nof_owner);
++		}
++#endif
+ 		return error;
+ 	}
+ 
+@@ -1572,6 +1607,11 @@
+ 		lck_mtx_unlock(&nofp->nof_lock);
+ 		/* XXX we may potentially want to clean up idle/unused open file structures */
+ 	}
++#if CONFIG_NFS4
++	if (owner_busy) {
++		nfs_open_owner_clear_busy(nofp->nof_owner);
++	}
++#endif
+ 	if (nofp->nof_flags & NFS_OPEN_FILE_LOST) {
+ 		error = EIO;
+ 		NP(np, "nfs_close: LOST%s, %d", !nofp->nof_opencnt ? " (last)" : "",

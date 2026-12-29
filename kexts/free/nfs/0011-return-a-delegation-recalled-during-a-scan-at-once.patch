@@ -1,0 +1,27 @@
+From: xnulinux
+Subject: [PATCH] nfs: return a delegation that is recalled during a scan at once
+
+The mount's socket thread returns recalled delegations, then drops the lock to look at the monitored nodes, and then
+sleeps for five seconds. A recall that came in between woke nobody. Whoever changed the file on the server waited those
+five seconds, for every other file that was deleted from a folder open in the Finder. Look at the queue before sleeping.
+---
+diff --git a/kext/nfs_socket.c b/kext/nfs_socket.c
+--- a/kext/nfs_socket.c
++++ b/kext/nfs_socket.c
+@@ -2394,6 +2394,16 @@
+ 				wakeup(&nmp->nm_state); /* let unmounting thread know scan is done */
+ 			}
+ 		}
++#if CONFIG_NFS4
++		/*
++		 * A delegation may have been recalled while we did the above without
++		 * the lock.  No one will wake us up for it again.
++		 */
++		if ((nmp->nm_vers >= NFS_VER4) && !TAILQ_EMPTY(&nmp->nm_dreturnq) &&
++		    (nmp->nm_sockflags & NMSOCK_READY) && !(nmp->nm_state & NFSSTA_RECOVER)) {
++			continue;
++		}
++#endif
+ 		if ((nmp->nm_sockflags & NMSOCK_READY) || (nmp->nm_state & (NFSSTA_RECOVER | NFSSTA_UNMOUNTING))) {
+ 			if (nmp->nm_deadto_start || !TAILQ_EMPTY(&nmp->nm_resendq) ||
+ 			    (nmp->nm_state & NFSSTA_RECOVER)) {

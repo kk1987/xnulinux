@@ -1,0 +1,205 @@
+From: xnulinux
+Subject: [PATCH] nfs: do not let I/O that waits for a recovery hold it off
+
+A recovery waits until no one uses the mount's state. Setting a file's size and closing a file use it, and wait for the
+file's buffers meanwhile. If the write of such a buffer was waiting for the recovery, all three waited forever.
+
+Don't wait for the data lock or a buffer in nfs_vnop_setattr() while it uses the state: let go, flush, and start again.
+Give up waiting for the buffers in nfs_close() if a recovery is pending. And send I/O again after a second if the
+recovery couldn't start, as other waits remain, and most of these recoveries are for state the server still has.
+---
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -1894,7 +1894,7 @@
+ nfs_mount_state_wait_for_recovery(struct nfsmount *nmp)
+ {
+ 	struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+-	int error = 0, slpflag = NMFLAG(nmp, INTR) ? PCATCH : 0;
++	int error = 0, slpflag = NMFLAG(nmp, INTR) ? PCATCH : 0, waited;
+ 
+ 	lck_mtx_lock(&nmp->nm_lock);
+ 	while (nmp->nm_state & NFSSTA_RECOVER) {
+@@ -1902,8 +1902,17 @@
+ 			break;
+ 		}
+ 		nfs_mount_sock_thread_wake(nmp);
+-		msleep(&nmp->nm_state, &nmp->nm_lock, slpflag | (PZERO - 1), "nfsrecoverwait", &ts);
++		waited = msleep(&nmp->nm_state, &nmp->nm_lock, slpflag | (PZERO - 1), "nfsrecoverwait", &ts);
+ 		slpflag = 0;
++		if ((waited == EWOULDBLOCK) && nmp->nm_stateinuse) {
++			/*
++			 * The recovery can't start as long as someone uses the state,
++			 * and they may be waiting for the pages or the buffer that we
++			 * hold.  The server may well take the I/O by now, so have it
++			 * sent again.
++			 */
++			break;
++		}
+ 	}
+ 	lck_mtx_unlock(&nmp->nm_lock);
+ 
+diff --git a/kext/nfs_bio.c b/kext/nfs_bio.c
+--- a/kext/nfs_bio.c
++++ b/kext/nfs_bio.c
+@@ -933,6 +933,11 @@
+ 	lck_mtx_lock(get_lck_mtx(NLM_BUF));
+ 
+ 	/* wait for any buffer invalidation/flushing to complete */
++	if ((np->n_bflag & NBINVALINPROG) && (flags & NBLK_NOWAIT)) {
++		lck_mtx_unlock(get_lck_mtx(NLM_BUF));
++		NFS_KDBG_EXIT(NFSDBG_BIO_BUF_GET, 0xdef003, vp, blkno, 0);
++		return 0;
++	}
+ 	if (np->n_bflag & NBINVALINPROG) {
+ 		/*
+ 		 * Data lock might be acquired in shared mode during invalidation (as part of PAGEOUT).
+@@ -4293,13 +4298,20 @@
+ 	struct nfsbuflists blist;
+ 	int error = 0;
+ 
++	/*
++	 * Our caller is using the mount's state, so don't wait for I/O that may
++	 * itself be waiting for a recovery.  It is sent again if it needs to be.
++	 */
+ 	lck_mtx_lock(get_lck_mtx(NLM_BUF));
+ 	if (!nfs_buf_iterprepare(np, &blist, NBI_CLEAN)) {
+ 		while ((bp = LIST_FIRST(&blist))) {
+ 			LIST_REMOVE(bp, nb_vnbufs);
+ 			LIST_INSERT_HEAD(&np->n_cleanblkhd, bp, nb_vnbufs);
+ 			nfs_buf_refget(bp);
+-			while ((error = nfs_buf_acquire(bp, 0, 0, 0))) {
++			while ((error = nfs_buf_acquire(bp, 0, 0, hz))) {
++				if ((error == EWOULDBLOCK) && !(NFSTONMP(np) && (NFSTONMP(np)->nm_state & NFSSTA_RECOVER))) {
++					continue;
++				}
+ 				if (error != EAGAIN) {
+ 					nfs_buf_refrele(bp);
+ 					nfs_buf_itercomplete(np, &blist, NBI_CLEAN);
+@@ -4317,7 +4329,10 @@
+ 			LIST_REMOVE(bp, nb_vnbufs);
+ 			LIST_INSERT_HEAD(&np->n_dirtyblkhd, bp, nb_vnbufs);
+ 			nfs_buf_refget(bp);
+-			while ((error = nfs_buf_acquire(bp, 0, 0, 0))) {
++			while ((error = nfs_buf_acquire(bp, 0, 0, hz))) {
++				if ((error == EWOULDBLOCK) && !(NFSTONMP(np) && (NFSTONMP(np)->nm_state & NFSSTA_RECOVER))) {
++					continue;
++				}
+ 				if (error != EAGAIN) {
+ 					nfs_buf_refrele(bp);
+ 					nfs_buf_itercomplete(np, &blist, NBI_DIRTY);
+diff --git a/kext/nfs_node.c b/kext/nfs_node.c
+--- a/kext/nfs_node.c
++++ b/kext/nfs_node.c
+@@ -1589,6 +1589,18 @@
+ {
+ 	nfs_data_lock_internal(np, locktype, 1);
+ }
++int
++nfs_data_try_lock_exclusive(nfsnode_t np)
++{
++	if (!lck_rw_try_lock_exclusive(&np->n_datalock)) {
++		return 0;
++	}
++	np->n_datalockowner = current_thread();
++	if (ISSET(np->n_flag, NUPDATESIZE)) {
++		nfs_data_update_size(np, 1);
++	}
++	return 1;
++}
+ void
+ nfs_data_lock_noupdate(nfsnode_t np, int locktype)
+ {
+diff --git a/kext/nfsnode.h b/kext/nfsnode.h
+--- a/kext/nfsnode.h
++++ b/kext/nfsnode.h
+@@ -924,6 +924,7 @@
+ void nfs_node_clear_busy4(nfsnode_t, nfsnode_t, nfsnode_t, nfsnode_t);
+ void nfs_data_lock(nfsnode_t, int);
+ void nfs_data_lock_noupdate(nfsnode_t, int);
++int nfs_data_try_lock_exclusive(nfsnode_t);
+ void nfs_data_lock_internal(nfsnode_t, int, int);
+ void nfs_data_unlock(nfsnode_t);
+ void nfs_data_unlock_noupdate(nfsnode_t);
+diff --git a/kext/nfs_vnops.c b/kext/nfs_vnops.c
+--- a/kext/nfs_vnops.c
++++ b/kext/nfs_vnops.c
+@@ -2195,6 +2195,9 @@
+ 	return NFS_MAPERR(error);
+ }
+ 
++/* how often a setattr of the size makes way for I/O before it waits */
++#define NFS_SETATTR_MAX_BACKOFFS 20
++
+ /*
+  * NFS setattr call.
+  */
+@@ -2220,7 +2223,9 @@
+ 	int dul_in_progress = 0;
+ 	vnode_t dvp = NULL;
+ 	const char *vname = NULL;
++	int nowait = 0, wouldblock = 0;
+ #if CONFIG_NFS4
++	int backoffs = 0;
+ 	struct nfs_open_owner *noop = NULL;
+ 	struct nfs_open_file *nofp = NULL;
+ #endif
+@@ -2345,8 +2350,20 @@
+ 				}
+ 			}
+ #endif
+-			nfs_data_lock(np, NFS_DATA_LOCK_EXCLUSIVE);
+-			if (np->n_size > vap->va_data_size) { /* shrinking? */
++#if CONFIG_NFS4
++			/*
++			 * We're using the mount's state, which holds off a recovery.
++			 * I/O that waits for the recovery may hold the data lock or a
++			 * buffer, so don't wait for those here.  Let go of the state,
++			 * flush, and start again.
++			 */
++			nowait = ((nfsvers >= NFS_VER4) && (backoffs < NFS_SETATTR_MAX_BACKOFFS)) ? NBLK_NOWAIT : 0;
++			wouldblock = nowait && !nfs_data_try_lock_exclusive(np);
++#endif
++			if (!nowait) {
++				nfs_data_lock(np, NFS_DATA_LOCK_EXCLUSIVE);
++			}
++			if (!wouldblock && (np->n_size > vap->va_data_size)) { /* shrinking? */
+ 				daddr64_t obn, bn;
+ 				int mustwrite;
+ 				off_t neweofoff;
+@@ -2359,10 +2376,15 @@
+ 					if (!nfs_buf_is_incore(np, obn)) {
+ 						continue;
+ 					}
+-					error = nfs_buf_get(np, obn, biosize, NULL, NBLK_READ, &bp);
++					error = nfs_buf_get(np, obn, biosize, NULL, NBLK_READ | nowait, &bp);
+ 					if (error) {
+ 						continue;
+ 					}
++					if (!bp) {
++						wouldblock = 1;
++						nfs_data_unlock(np);
++						break;
++					}
+ 					if (obn != bn) {
+ 						NFS_KDBG_INFO(NFSDBG_VN_SETATTR, 0xabc003, bp, bp->nb_flags, obn);
+ 						SET(bp->nb_flags, NB_INVAL);
+@@ -2428,6 +2450,18 @@
+ 					}
+ 				}
+ 			}
++#if CONFIG_NFS4
++			if (wouldblock) {
++				backoffs++;
++				nfs_open_file_clear_busy(nofp);
++				nofp = NULL;
++				nfs_mount_state_in_use_end(nmp, 0);
++				nfs_data_lock(np, NFS_DATA_LOCK_EXCLUSIVE);
++				nfs_data_unlock(np);
++				nfs_vinvalbuf1(vp, vap->va_data_size ? V_SAVE : 0, ctx, 1);
++				goto restart;
++			}
++#endif
+ 			if (vap->va_data_size != np->n_size) {
+ 				nfs_data_exclusive_to_shared(np);
+ 				ubc_setsize(vp, (off_t)vap->va_data_size); /* XXX error? */
