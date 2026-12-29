@@ -1,0 +1,55 @@
+From: xnulinux
+Subject: [PATCH] nfs: do not write another file's buffer after waiting for it
+
+nfs_vinvalbuf_internal() and nfs_flush() take each buffer of a file and may sleep until it is no longer busy. The
+reference they hold keeps the memory, but not the buffer's identity: once its I/O is done, nfs_buf_get() can use it again
+for another file. nfs_flush() only checked that the buffer belonged to some file, and nfs_vinvalbuf_internal() didn't
+check at all.
+
+It then clipped the other file's dirty range to the size of its own file and wrote that. The rest of the data was lost
+and nobody got an error. Extracting archives beside other builds left a few small files cut short in every run or two; on
+the wire their WRITE had the length of a file that another process was calling ftruncate() on. Without V_SAVE the other
+file's data would have been thrown away as a whole.
+
+Check the owner after the wait, and take the buffer off its free list only then.
+---
+diff --git a/kext/nfs_bio.c b/kext/nfs_bio.c
+--- a/kext/nfs_bio.c
++++ b/kext/nfs_bio.c
+@@ -3866,8 +3866,8 @@ again:
+ 			if (error == EBUSY) {
+ 				continue;
+ 			}
+-			if (!bp->nb_np) {
+-				/* buffer is no longer valid */
++			if (bp->nb_np != np) {
++				/* buffer is no longer valid, or another file's by now */
+ 				nfs_buf_drop(bp);
+ 				continue;
+ 			}
+@@ -4037,7 +4037,7 @@ nfs_vinvalbuf_internal(
+ 				LIST_INSERT_HEAD(&np->n_dirtyblkhd, bp, nb_vnbufs);
+ 			}
+ 			nfs_buf_refget(bp);
+-			while ((error = nfs_buf_acquire(bp, NBAC_REMOVE, slpflag, slptimeo))) {
++			while ((error = nfs_buf_acquire(bp, 0, slpflag, slptimeo))) {
+ 				NFS_KDBG_INFO(NFSDBG_BIO_BUF_VINVALBUF, 0xabc001, bp, NBOFF(bp), bp->nb_flags);
+ 				if (error != EAGAIN) {
+ 					NFS_KDBG_INFO(NFSDBG_BIO_BUF_VINVALBUF, 0xabc002, np, bp, error);
+@@ -4051,6 +4051,16 @@ nfs_vinvalbuf_internal(
+ 				}
+ 			}
+ 			nfs_buf_refrele(bp);
++			if (bp->nb_np != np) {
++				/*
++				 * While we slept the buffer was released and used
++				 * again for another file.  Its data isn't ours to
++				 * clip to our size, write or throw away.
++				 */
++				nfs_buf_drop(bp);
++				continue;
++			}
++			nfs_buf_remfree(bp);
+ 			NFS_KDBG_INFO(NFSDBG_BIO_BUF_VINVALBUF, 0xabc003, bp, NBOFF(bp), bp->nb_flags);
+ 			lck_mtx_unlock(get_lck_mtx(NLM_BUF));
+ 			if ((flags & V_SAVE) && UBCINFOEXISTS(NFSTOV(np)) && bp->nb_np &&

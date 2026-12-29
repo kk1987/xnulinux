@@ -428,6 +428,14 @@ def truncate(b):
     return problems + log_problems(b.log(), recovery_ok=True)
 
 
+def reuse(b):
+    """a write buffer that goes to another file isn't cut to the size of the file that had it before"""
+    d = b.new("reuse")
+    b.files(d, "fill", 8, 1 << 22)  # the client takes buffers from other files only when it has more than 128
+    b.ssh(f"cat {MOUNTS['direct']}/reuse/fill* >/dev/null")
+    return b.start("reuse", d, 16)() + log_problems(b.log())
+
+
 def recall(b):
     """the host moves files that the guest has just read, without waiting for the guest's five second timer"""
     d, to, n = b.new("recall"), b.new("recall-to"), 60
@@ -488,7 +496,7 @@ def modules(b):
 
 
 # in this order: the cases that can only hang a mount or the guest without a fix come last
-CASES = [keep, lost, race, create, recall, modules, churn, truncate, storm, connect]
+CASES = [keep, lost, race, create, reuse, recall, modules, churn, truncate, storm, connect]
 
 
 def main():

@@ -36,6 +36,7 @@ patch. For the others the case only puts load on the same code, and passing it d
 | 0011 | a recalled delegation is returned five seconds late | `recall` | seen in use, not by this case |
 | 0012 | the state ID of a file that was made again goes to the old one | `create` | yes |
 | 0013 | nobody closes the open of a create whose open fails | `create` | yes, in some runs |
+| 0014 | a waiter writes the buffer of another file, cut to the size of its own | `reuse` | yes, by the script it was made from: 3 of 10,000 files |
 
 A leaked open shows only when the guest reclaims the vnode, so the tool looks for those after the unmount and reports
 them on a line of their own.

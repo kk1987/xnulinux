@@ -177,6 +177,46 @@ static void work_truncate(void)
 	close(f);
 }
 
+/* Half of the processes cut files to the size that they have, which waits for the WRITE of the file's buffer. The other
+ * half makes small files that take over such buffers, and none of those may come out short. */
+static void work_reuse(void)
+{
+	static char out[4096], in[4096];
+	int cut = id & 1;
+	size_t size = cut ? random() % 2000 + 1 : random() % 1900 + 2100;
+	memset(out, 'a' + random() % 26, sizeof(out));
+	int f = open(name(cut ? "cut" : "whole", id * 100 + random() % 64), O_RDWR | O_CREAT | O_EXCL, 0644);
+	if (f < 0) {
+		fail("create");
+		return;
+	}
+	if (pwrite(f, out, size, 0) != (ssize_t)size)
+		fail("write");
+	if (cut && ftruncate(f, size))
+		fail("ftruncate");
+	if (close(f))
+		fail("close");
+	struct stat st;
+	if (!cut) {
+		if (stat(path, &st)) {
+			fail("stat");
+		} else if (st.st_size != (off_t)size) {
+			errno = 0;
+			fail("WRONG SIZE");
+		} else if ((f = open(path, O_RDONLY)) < 0) {
+			fail("open again");
+		} else {
+			if (read(f, in, size) != (ssize_t)size || memcmp(in, out, size)) {
+				errno = 0;
+				fail("WRONG CONTENT");
+			}
+			close(f);
+		}
+	}
+	if (unlink(path))
+		fail("unlink");
+}
+
 /* Delete open files, which NFS renames to .nfs.* until the last close, while others list the directory. */
 static void work_silly(void)
 {
@@ -290,8 +330,8 @@ static const struct {
 	void (*fn)(void);
 } works[] = {
 	{ "race", work_race }, { "create", work_create }, { "keep", work_keep }, { "readonly", work_readonly },
-	{ "truncate", work_truncate }, { "silly", work_silly }, { "map", work_map }, { "churn", work_churn },
-	{ "poke", work_poke }, { "watch", work_watch },
+	{ "truncate", work_truncate }, { "reuse", work_reuse }, { "silly", work_silly }, { "map", work_map },
+	{ "churn", work_churn }, { "poke", work_poke }, { "watch", work_watch },
 };
 
 int main(int argc, char **argv)
