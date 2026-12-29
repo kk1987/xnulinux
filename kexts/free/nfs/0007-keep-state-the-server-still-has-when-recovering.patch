@@ -1,0 +1,221 @@
+From: xnulinux
+Subject: [PATCH] nfs: keep state the server still has when recovering
+
+Recovery reclaims every open file with CLAIM_PREVIOUS. A server that did not restart has no grace period and refuses,
+and the client then reopened the files, or gave them up for lost if they had locks. Reopening also failed for files whose
+mode forbids it, such as git's tmp_pack files, which are created read-only and written through that first open. All that
+state was fine on the server.
+
+When a reclaim fails with NFSERR_NO_GRACE, ask the server about the file's state IDs by reading no bytes with them, and
+leave the file alone if it knows them.
+---
+diff --git a/kext/nfs4_subs.c b/kext/nfs4_subs.c
+index 4ccd960..41fec06 100644
+--- a/kext/nfs4_subs.c
++++ b/kext/nfs4_subs.c
+@@ -3038,7 +3038,7 @@ void
+ nfs_recover(struct nfsmount *nmp)
+ {
+ 	struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+-	int error, lost, reopen;
++	int error, lost, reopen, known, nknown;
+ 	struct nfs_open_owner *noop;
+ 	struct nfs_open_file *nofp;
+ 	struct nfs_file_lock *nflp, *nextnflp;
+@@ -3120,6 +3120,7 @@ restart:
+ 		lck_mtx_unlock(&nmp->nm_lock);
+ 	}
+ 
++	nknown = 0;
+ 	/* for each open owner... */
+ 	lck_mtx_lock(&nmp->nm_open_owners_lock);
+ 	TAILQ_FOREACH(noop, &nmp->nm_open_owners, noo_link) {
+@@ -3129,7 +3130,7 @@ restart:
+ 			if (!nofp->nof_access || (nofp->nof_flags & NFS_OPEN_FILE_LOST) || (nofp->nof_np->n_flag & NREVOKE)) {
+ 				continue;
+ 			}
+-			lost = reopen = 0;
++			lost = reopen = known = 0;
+ 			/* for NFSv2/v3, just skip straight to lock reclaim */
+ 			if (nmp->nm_vers < NFS_VER4) {
+ 				goto reclaim_locks;
+@@ -3178,6 +3179,23 @@ restart:
+ 				}
+ 			}
+ 
++			/*
++			 * A server that isn't in its grace period may refuse to reclaim state
++			 * because it never lost it.  Then there is nothing to recover.  A file
++			 * with locks couldn't be reopened, nor one whose mode doesn't let us
++			 * open it again, so ask before giving up on the state we have.
++			 */
++			if ((error == NFSERR_NO_GRACE) || (reopen == NFSERR_NO_GRACE)) {
++				int checkerror = nfs4_open_file_check_rpc(nofp);
++				if (!checkerror) {
++					known = 1;
++					nknown++;
++					error = reopen = 0;
++				} else if (checkerror == ETIMEDOUT) {
++					error = checkerror;
++				}
++			}
++
+ 			/*
+ 			 * If we hold delegated state but we don't have any non-delegated opens,
+ 			 * then we should attempt to claim that state now (but don't return the
+@@ -3252,7 +3270,7 @@ restart:
+ 			 */
+ reclaim_locks:
+ 			TAILQ_FOREACH(nlop, &nofp->nof_np->n_lock_owners, nlo_link) {
+-				if (lost || reopen) {
++				if (lost || reopen || known) {
+ 					break;
+ 				}
+ 				if (nlop->nlo_open_owner != noop) {
+@@ -3299,12 +3317,14 @@ reclaim_locks:
+ 			 * If we've determined that we need to reopen the file then we probably
+ 			 * didn't receive any delegation we think we hold.  We should attempt to
+ 			 * return that delegation (and claim any delegated state).
++			 * If the server knows the open file, the delegation may be what it
++			 * doesn't know, so return that too.
+ 			 *
+ 			 * If we hold a delegation that is marked for return, then we should
+ 			 * return it now.
+ 			 */
+ 			if ((nofp->nof_np->n_openflags & N_DELEG_RETURN) ||
+-			    (reopen && (nofp->nof_np->n_openflags & N_DELEG_MASK))) {
++			    ((reopen || known) && (nofp->nof_np->n_openflags & N_DELEG_MASK))) {
+ 				nfs4_delegation_return(nofp->nof_np, R_RECOVER, thd, noop->noo_cred);
+ 				if (!(nmp->nm_sockflags & NMSOCK_READY)) {
+ 					/* looks like we need a reconnect */
+@@ -3364,8 +3384,8 @@ recheckdeleg:
+ #endif
+ 		nmp->nm_state &= ~(NFSSTA_RECOVER | NFSSTA_RECOVER_EXPIRED);
+ 		wakeup(&nmp->nm_state);
+-		printf("nfs recovery completed for %s, 0x%x\n",
+-		    vfs_statfs(nmp->nm_mountp)->f_mntfromname, nmp->nm_stategenid);
++		printf("nfs recovery completed for %s, 0x%x, %d open files were still known\n",
++		    vfs_statfs(nmp->nm_mountp)->f_mntfromname, nmp->nm_stategenid, nknown);
+ 		lck_mtx_unlock(&nmp->nm_lock);
+ 	} else {
+ 		printf("nfs recovery failed for %s, 0x%x, error %d\n",
+diff --git a/kext/nfs4_vnops.c b/kext/nfs4_vnops.c
+index 852d186..9059f3e 100644
+--- a/kext/nfs4_vnops.c
++++ b/kext/nfs4_vnops.c
+@@ -6463,6 +6463,103 @@ out:
+ 	return error;
+ }
+ 
++/*
++ * Ask the server if it knows a state ID, by reading no bytes with it.
++ */
++static int
++nfs4_stateid_check_rpc(nfsnode_t np, nfs_stateid *sid, kauth_cred_t cred)
++{
++	struct nfsmount *nmp = NFSTONMP(np);
++	int error = 0, status, numops;
++	u_int64_t xid;
++	struct nfsm_chain nmreq, nmrep;
++	struct nfsreq_secinfo_args si;
++
++	if (nfs_mount_gone(nmp)) {
++		return ENXIO;
++	}
++	NFSREQ_SECINFO_SET(&si, np, NULL, 0, NULL, 0);
++	nfsm_chain_null(&nmreq);
++	nfsm_chain_null(&nmrep);
++
++	// SEQUENCE?, PUTFH, READ
++	numops = NFS4_SEQ_OP(nmp, 2);
++	nfsm_chain_build_alloc_init(error, &nmreq, (22 * NFSX_UNSIGNED) + NFS4_SEQ_SIZEHINT(nmp));
++	nfsm_chain_add_compound_header(error, &nmreq, "check_stateid", nmp->nm_minor_vers, numops);
++	if (NM_VERS41((nmp))) {
++		numops--;
++		nfsm_chain_add_v4_op(error, &nmreq, nmp->nm_minor_vers, NFS_OP_SEQUENCE);
++		nfsm_chain_add_sequence(error, &nmreq, nmp, NFSSEQ_ARGS_NOCACHE);
++	}
++	numops--;
++	nfsm_chain_add_v4_op(error, &nmreq, nmp->nm_minor_vers, NFS_OP_PUTFH);
++	nfsm_chain_add_fh(error, &nmreq, NFS_VER4, np->n_fhp, np->n_fhsize);
++	numops--;
++	nfsm_chain_add_v4_op(error, &nmreq, nmp->nm_minor_vers, NFS_OP_READ);
++	nfsm_chain_add_stateid(error, &nmreq, sid);
++	nfsm_chain_add_64(error, &nmreq, 0);
++	nfsm_chain_add_32(error, &nmreq, 0);
++	nfsm_chain_build_done(error, &nmreq);
++	nfsm_assert(error, (numops == 0), EPROTO);
++	nfsmout_if(error);
++	error = nfs_request2(np, nmp->nm_mountp, &nmreq, NFSPROC4_COMPOUND, current_thread(), cred,
++	    &si, R_RECOVER | R_NOINTR, &nmrep, &xid, &status);
++	nfsm_chain_skip_tag(error, &nmrep);
++	nfsm_chain_get_32(error, &nmrep, numops);
++	if (NM_VERS41((nmp))) {
++		nfsm_chain_op_check(error, &nmrep, NFS_OP_SEQUENCE);
++		nfsm_chain_adv_sequence(error, &nmrep);
++	}
++	nfsm_chain_op_check(error, &nmrep, NFS_OP_PUTFH);
++	nfsm_chain_op_check(error, &nmrep, NFS_OP_READ);
++nfsmout:
++	nfsm_chain_cleanup(&nmreq);
++	nfsm_chain_cleanup(&nmrep);
++	/* a write-only open can't read, but only a known one can be refused for that */
++	return (error == NFSERR_OPENMODE) ? 0 : error;
++}
++
++/*
++ * Does the server still have an open file and its locks?
++ * Only for recovery, when nothing else uses the state.
++ */
++int
++nfs4_open_file_check_rpc(struct nfs_open_file *nofp)
++{
++	nfsnode_t np = nofp->nof_np;
++	struct nfs_open_owner *noop = nofp->nof_owner;
++	struct nfsmount *nmp = NFSTONMP(np);
++	struct nfs_lock_owner *nlop;
++	struct nfs_file_lock *nflp;
++	int error, pass;
++
++	if ((error = nfs4_stateid_check_rpc(np, &nofp->nof_stateid, noop->noo_cred))) {
++		return error;
++	}
++	/* first check every lock owner, then keep them all */
++	for (pass = 0; pass < 2; pass++) {
++		TAILQ_FOREACH(nlop, &np->n_lock_owners, nlo_link) {
++			if (nlop->nlo_open_owner != noop) {
++				continue;
++			}
++			TAILQ_FOREACH(nflp, &nlop->nlo_locks, nfl_lolink) {
++				if (!(nflp->nfl_flags & (NFS_FILE_LOCK_DEAD | NFS_FILE_LOCK_BLOCKED | NFS_FILE_LOCK_DELEGATED))) {
++					break;
++				}
++			}
++			if (!nflp) {
++				continue;
++			}
++			if (pass) {
++				nlop->nlo_stategenid = nmp->nm_stategenid;
++			} else if ((error = nfs4_stateid_check_rpc(np, &nlop->nlo_stateid, noop->noo_cred))) {
++				return error;
++			}
++		}
++	}
++	return 0;
++}
++
+ /*
+  * Send an OPEN RPC to reclaim an open file.
+  */
+diff --git a/kext/nfs_client.h b/kext/nfs_client.h
+index c232fea..a8de210 100644
+--- a/kext/nfs_client.h
++++ b/kext/nfs_client.h
+@@ -592,6 +592,7 @@ void    nfs_open_file_remove_open(struct nfs_open_file *, uint32_t, uint32_t);
+ int     nfs_open_file_merge(struct nfs_open_file *, struct nfs_open_file *, uint32_t, uint32_t);
+ void    nfs_get_stateid(nfsnode_t, thread_t, kauth_cred_t, nfs_stateid *, int);
+ int     nfs4_stateid_in_use(nfsnode_t, const nfs_stateid *);
++int     nfs4_open_file_check_rpc(struct nfs_open_file *);
+ int     nfs_check_for_locks(struct nfs_open_owner *, struct nfs_open_file *);
+ int     nfs_close(nfsnode_t, struct nfs_open_file *, uint32_t, uint32_t, vfs_context_t);
+ 
