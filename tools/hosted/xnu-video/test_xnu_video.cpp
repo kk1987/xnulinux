@@ -505,14 +505,21 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
         }
     };
 
-    // Encode 5 synthetic NV12 frames
+    // Encode 5 synthetic NV12 frames, then many at once, as fast as an app can that doesn't keep to real time. The
+    // guest's driver has 64 surfaces for a process, so the frames must not pile up here.
+    constexpr int kFrames = 5, kBurst = 120;
     std::vector<std::unique_ptr<FakeSurface>> surfs;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kFrames + kBurst; ++i) {
         auto fs = std::make_unique<FakeSurface>();
         uint32_t hid = gh.nextHandle++;
         fs->init(hid, hid, w, h, cc("420v"));
+        surfs.push_back(std::move(fs));
+    }
+    size_t mostHeld = 0;
+    for (int i = 0; i < kFrames + kBurst; ++i) {
+        FakeSurface *fs = surfs[size_t(i)].get();
         // Paint moving gradient so encoder produces real compressed data
-        for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t y = 0; i < kFrames && y < h; ++y)
             for (uint32_t x = 0; x < w; ++x)
                 fs->backing[y * fs->rs.desc.plane[0].stride + x] = uint8_t((x + y + i * 17) & 0xff);
         uint8_t inUuid[16] = {0xBB, uint8_t(i)};
@@ -525,10 +532,13 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
         wr.raw(cc(",dur"), cc("=tim"), tm, 24);
         wr.uuid(cc(",uui"), inUuid);
         std::vector<ResolvedSurface> sv; sv.push_back(fs->rs);
-        surfs.push_back(std::move(fs));
         assert(gh.engine->onGuestMessage(gh.clientId, b, wr.size(), std::move(sv)) == 0);
         auto rep = gh.waitForType(cc("efrm"), handleEncHost);
         int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
+        std::lock_guard<std::mutex> lk(gh.mu);
+        size_t held = size_t(i) + 1;
+        for (int j = 0; j <= i; ++j) held -= gh.releasedHandles[surfs[size_t(j)]->handle];
+        if (held > mostHeld) mostHeld = held;
     }
 
     // ecfr
@@ -539,7 +549,8 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
         auto rep = gh.waitForType(cc("ecfr"), handleEncHost);
         int32_t err = -1; assert(paramS32(rep.data(), uint32_t(rep.size()), cc(",err"), err) && err == 0);
     }
-    assert(gotEfds && gotEemt == 5 && totalBytes > 1000);
+    assert(gotEfds && gotEemt == kFrames + kBurst && totalBytes > 1000);
+    assert(mostHeld <= 16 && "frames pile up");
     for (auto &fs : surfs) {
         std::lock_guard<std::mutex> lk(gh.mu);
         assert(gh.releasedHandles[fs->handle] && "encode surface handle leaked!");
@@ -554,7 +565,7 @@ static void testEncodeCodec(GuestHarness &gh, const char *label, bool hevc) {
         Writer wr2(b, sizeof b); wr2.header(cc("-enc"), 0, uuid, 0);
         assert(gh.engine->onGuestMessage(gh.clientId, b, wr2.size(), {}) == 0);
     }
-    printf("  [PASS] %-18s %ux%u frames=%d bytes=%zu\n", label, w, h, gotEemt, totalBytes);
+    printf("  [PASS] %-18s %ux%u frames=%d bytes=%zu most held=%zu\n", label, w, h, gotEemt, totalBytes, mostHeld);
 }
 
 int main() {

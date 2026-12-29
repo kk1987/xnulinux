@@ -30,6 +30,9 @@ constexpr const char *kHevcEncName = "XnuVideo NVENC HEVC";
 
 constexpr uint32_t kMaxSpsPps = 256;
 constexpr uint32_t kMaxParamBox = 1024;
+// The guest's driver can hold 64 surfaces for one process, which all of its sessions share. NVENC gets one frame at a
+// time here, so a longer queue wouldn't make it faster.
+constexpr size_t kMaxQueuedFrames = 8;
 
 struct AvcParamSets {
     uint8_t sps[kMaxSpsPps] = {}, pps[kMaxSpsPps] = {};
@@ -611,6 +614,7 @@ public:
 
     AVCodecContext *avctx = nullptr;
     std::deque<EncWorkItem> queue;
+    std::vector<uint64_t> heldReplies;   // "efrm" requests that wait for room in the queue
     std::thread worker;
     bool workerRunning = false;
     uint64_t framesIn = 0, framesOut = 0;
@@ -628,6 +632,22 @@ public:
         w.header(type, FlagReply, uuid, req);
         w.s32(cc(",err"), err);
         if (w.ok()) sendRaw(b, w.size());
+    }
+
+    // VTCompressionSessionEncodeFrame returns when it has this.
+    void acceptFrame(uint64_t req) {
+        uint8_t b[128];
+        Writer w(b, sizeof b);
+        w.header(cc("efrm"), FlagReply, uuid, req);
+        w.s32(cc(",err"), 0);
+        w.u32(cc(",inf"), 1);
+        if (w.ok()) sendRaw(b, w.size());
+    }
+
+    // With mu held.
+    void acceptHeldFrames() {
+        for (uint64_t req : heldReplies) acceptFrame(req);
+        heldReplies.clear();
     }
 
     bool waitGuestReply(uint64_t reqId, uint32_t type, int32_t &outErr) {
@@ -799,6 +819,7 @@ public:
                 } else {
                     item = std::move(queue.front());
                     queue.pop_front();
+                    if (queue.size() <= kMaxQueuedFrames) acceptHeldFrames();
                 }
             }
 
@@ -808,6 +829,7 @@ public:
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     leftover.swap(queue);
+                    acceptHeldFrames();
                     replyReq = invReqId;
                     invReqId = 0;
                 }
@@ -1210,12 +1232,8 @@ int handleEncodeMessage(const std::shared_ptr<EncodeSession> &s, const Header &h
             s->worker = std::thread(&EncodeSession::workerLoop, s.get());
         }
         ++s->framesIn;
-        uint8_t rb[128];
-        Writer rw(rb, sizeof rb);
-        rw.header(cc("efrm"), FlagReply, s->uuid, h.request);
-        rw.s32(cc(",err"), 0);
-        rw.u32(cc(",inf"), 1);
-        if (rw.ok()) s->sendRaw(rb, rw.size());
+        if (s->queue.size() < kMaxQueuedFrames) s->acceptFrame(h.request);
+        else s->heldReplies.push_back(h.request);   // have the app wait
 
         s->queue.push_back(std::move(item));
         s->cv.notify_all();
