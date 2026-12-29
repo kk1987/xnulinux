@@ -282,6 +282,9 @@ GPU_CPUS=${GPU_CPUS:-$HOSTCPUS}
 XLIST=$(python3 -c "print(' '.join(str(c) for c in ([int(c) for c in '$(cat /sys/module/fki/parameters/cpu_list 2>/dev/null | tr -d '\n')'.split(',') if c][:$CPUS] or list(range($CPUS)))))")
 XIDLE=(); for c in $XLIST; do XIDLE+=("/sys/devices/system/cpu/cpu$c/cpuidle/state[1-9]*/disable"); done
 write_each 1 "${XIDLE[@]}"
+# IDLE_CMD (/etc/xnulinux.conf): a command run as root after that, which may let them back into some (the shallowest one
+# while a laptop is on battery, say). Whatever calls it later, at a power source change, is the host's to set up.
+if [ -n "${IDLE_CMD:-}" ]; then sudo $IDLE_CMD || echo "IDLE_CMD ($IDLE_CMD) failed: XNU's CPUs stay out of the deep idle states" >&2; fi
 # Start xnudrmd BEFORE insmod xnu.ko and wait until it has opened /dev/xnu-hostcall and is serving:
 # fast-booting guests (e.g. 16K pages) can open XnuDrm within ~4-5 s of insmod; restarting xnudrmd after
 # insmod kills live DRM/Venus clients out from under WindowServer. Never restart xnudrmd while XNU runs.

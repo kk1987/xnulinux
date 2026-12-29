@@ -166,6 +166,17 @@ check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
 
+# ---- IDLE_CMD: the host's own say in the idle states, after the start took XNU's CPUs out of them
+host; I="$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable"
+printf '#!/bin/sh\ncp "%s" "%s"; echo 0 > "%s"\n' "$I" "$T/idle-before" "$I" > "$T/idle-cmd"; chmod +x "$T/idle-cmd"
+echo "IDLE_CMD=$T/idle-cmd" > "$R/etc/xnulinux.conf"; boot; s=$?
+check 'IDLE_CMD runs after the start took the CPU out of the deep idle states, and what it sets stays' \
+  eval '[ $s = 0 ] && is "$T/idle-before" 1 && is "$I" 0'
+boot stop
+host; echo 'IDLE_CMD=false' > "$R/etc/xnulinux.conf"; boot; s=$?
+check '... one that fails is reported and does not stop the start' eval '[ $s = 0 ] && is "$I" 1 && grep -q "^IDLE_CMD (false) failed" "$T/out"'
+boot stop
+
 # ---- a stop whose loginwindow shutdown an app holds up (STOP_WAIT s): shutdown -h
 host blocked; boot
 STOP_WAIT=1 boot stop; s=$?
