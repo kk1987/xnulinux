@@ -18,6 +18,7 @@
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
 #include <linux/irqflags.h>
+#include <linux/kobject.h>
 #include <linux/kthread.h>
 #include <linux/math64.h>
 #include <linux/miscdevice.h>
@@ -1250,6 +1251,22 @@ static int fki_pause_set(const char *val, const struct kernel_param *kp)
 static const struct kernel_param_ops fki_pause_ops = { .set = fki_pause_set, .get = param_get_bool };
 module_param_cb(pause, &fki_pause_ops, &fki_pm_paused, 0644);
 
+static void fki_sleep_work_fn(struct work_struct *work)
+{
+	char *env[] = { "FKI_EVENT=sleep", NULL };
+	int err = kobject_uevent_env(&THIS_MODULE->mkobj.kobj, KOBJ_CHANGE, env);
+
+	if (err)
+		pr_err("fki: the sleep request reached nobody: %d\n", err);
+}
+static DECLARE_WORK(fki_sleep_work, fki_sleep_work_fn);
+
+void fki_sleep_request(void)
+{
+	fki_queue_work(NULL, &fki_sleep_work);
+}
+EXPORT_SYMBOL(fki_sleep_request);
+
 static int fki_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	int err = 0;
@@ -1362,6 +1379,7 @@ static int __init fki_init(void)
 static void __exit fki_exit(void)
 {
 	unregister_pm_notifier(&fki_pm_nb);
+	cancel_work_sync(&fki_sleep_work);
 	if (fki_input_dev.this_device) {
 		misc_deregister(&fki_input_dev);
 		fki_input_dev.this_device = NULL;

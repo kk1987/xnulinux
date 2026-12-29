@@ -69,6 +69,7 @@ enum linux64_call {
 	LINUX64_CALL_NVRAM_RW       = 833,	/* a1 = struct linux64_rw_req on the persistent NVRAM file (write=2: sync/probe) */
 	LINUX64_CALL_POWER_READ     = 834,	/* a1 = struct linux64_power_info: host battery / AC / USB-C PD telemetry */
 	LINUX64_CALL_SENSORS_READ   = 835,	/* a1 = struct linux64_sensors_info: the host's hwmon temperatures, voltages, currents, fans, SoC power */
+	LINUX64_CALL_SLEEP          = 837,	/* a1 = i64 *: a process asked for system sleep (the Apple menu); 0: the host was told */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */

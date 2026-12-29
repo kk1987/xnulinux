@@ -1,0 +1,56 @@
+From: xnulinux
+Subject: [PATCH] linux64: a user's sleep request goes to the host
+
+XNU cannot sleep by itself here: nothing takes its CPUs down (xnu.ko sets sleep-disabled for that). The host can pause
+it. IOPMSleepSystem without options, which the Apple menu's Sleep and pmset sleepnow call, tells the host and succeeds.
+Requests with options (powerd's own) and the kernel's (idle, low battery, the lid) are refused as before.
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -173,6 +173,19 @@
+ 	return (long)result;
+ }
+ 
++/* A process asked for system sleep: 0 when the host was told, or a negative errno. The host may pause XNU. */
++long linux64_sleep_request(void);
++long
++linux64_sleep_request(void)
++{
++	int64_t result = -L64_ENODEV;
++
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_SLEEP, &result);
++	}
++	return (long)result;
++}
++
+ /* Discard [offset, offset + length) on a disk unit (host punch-hole): 0, or a negative errno. */
+ long linux64_disk_discard(unsigned int unit, unsigned long offset, unsigned long length);
+ long
+diff --git a/iokit/Kernel/RootDomainUserClient.cpp b/iokit/Kernel/RootDomainUserClient.cpp
+--- a/iokit/Kernel/RootDomainUserClient.cpp
++++ b/iokit/Kernel/RootDomainUserClient.cpp
+@@ -41,6 +41,8 @@
+ #include <IOKit/pwr_mgt/IOPMPrivate.h>
+ #include <sys/proc.h>
+ 
++extern "C" long linux64_sleep_request(void);
++
+ #define super IOUserClient2022
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -136,7 +138,12 @@
+ 			fOwner->removeProperty( kRootDomainSleepOptionsKey );
+ 		}
+ 
+-		*returnCode = fOwner->sleepSystemOptions( sleepOptionsDict );
++		if (sleepOptionsDict) {
++			*returnCode = fOwner->sleepSystemOptions( sleepOptionsDict );
++		} else {
++			/* linux64: a user's sleep (the Apple menu, pmset sleepnow) is the host's to do: it pauses XNU */
++			*returnCode = linux64_sleep_request() == 0 ? kIOReturnSuccess : kIOReturnNotPermitted;
++		}
+ 		OSSafeReleaseNULL(unserializedObject);
+ 		OSSafeReleaseNULL(unserializeErrorString);
+ 	} else {

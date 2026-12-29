@@ -1424,6 +1424,12 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		}
 		return 0;
 	}
+	if (call == LINUX64_CALL_SLEEP) {		/* the Apple menu's Sleep, pmset sleepnow: the host may pause the run */
+		logs("xnu: the hosted system asks for sleep");
+		fki_sleep_request();
+		if (a1) *(long long *)a1 = 0;
+		return 0;
+	}
 	if (call == LINUX64_CALL_SENSORS_READ) {	/* host hwmon sensors: q->count of them, q->result 0 or -errno */
 		struct linux64_sensors_info *q = (struct linux64_sensors_info *)a1;
 		if (q) {
@@ -1946,8 +1952,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_node(&a, 2, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
 	/*
-	 * No system sleep: the root domain refuses every request for one (the Apple menu's, pmset sleepnow, an idle or low
-	 * battery sleep) with kIOReturnNotPermitted. Its CPUs cannot be taken down here: cpu_sleep() must not return, and
+	 * No system sleep: the root domain refuses it (idle, low battery) with kIOReturnNotPermitted; what a process asks
+	 * for (the Apple menu, pmset sleepnow) goes to the host instead (LINUX64_CALL_SLEEP). The CPUs cannot be taken down here: cpu_sleep() must not return, and
 	 * XnuCPU has nothing to stop a CPU with, so a sleep that went ahead would end in panic("zombie processor").
 	 */
 	adt_prop_u32(&a, "sleep-disabled", 1);

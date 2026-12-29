@@ -443,6 +443,11 @@ void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
 void fki_pm_unregister(void);
 void fki_pm_park_cpu(void);
 int fki_pm_parked_count(void);
+/*
+ * The foreign system's user asked it to sleep. Told to the host's processes as a "change" uevent of this module with
+ * FKI_EVENT=sleep; one of them may answer with a pause. Safe from atomic foreign context.
+ */
+void fki_sleep_request(void);
 #ifdef __cplusplus
 }
 #endif

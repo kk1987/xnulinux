@@ -312,6 +312,8 @@ void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { (void)o
 void fki_pm_unregister(void) {}
 void fki_pm_park_cpu(void) {}
 int fki_pm_parked_count(void) { return 0; }
+static int host_sleep_requests;
+void fki_sleep_request(void) { host_sleep_requests++; }
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
 { (void)file; (void)buf; (void)len; (void)off; return -95; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
@@ -1497,6 +1499,22 @@ static int c_power_events(void)
 	in_run = power_events_in_run;
 	return insmod(0, 0) || run_bad;
 }
+static void sleep_in_run(void)
+{
+	long long r = -19;
+	int bad = 0;
+
+	CK(xnu_hook(LINUX64_CALL_SLEEP, (unsigned long)&r, 0) == 0, "a sleep request ended the run");
+	CK(r == 0 && host_sleep_requests == 1, "sleep: result %lld, the host heard %d", r, host_sleep_requests);
+	run_bad = bad;
+}
+static int c_sleep(void)
+{
+	small();
+	host_sleep_requests = 0;
+	in_run = sleep_in_run;
+	return insmod(0, 0) || run_bad;
+}
 static void sensors_in_run(void)
 {
 	struct linux64_sensors_info q;
@@ -2069,6 +2087,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "device events (NET, INPUT, DISK) stay dropped until their driver calls in", c_dev_events },
 	{ "device events stay unarmed until their driver calls in; LINUX64_CALL_POWER_READ copies telemetry and arms FKI_EVENT_POWER", c_power_events },
 	{ "LINUX64_CALL_SENSORS_READ copies the host's sensors in order, at most LINUX64_SENSORS_MAX, none on a host without", c_sensors },
+	{ "LINUX64_CALL_SLEEP tells the host, and the run goes on", c_sleep },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
