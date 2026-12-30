@@ -1563,11 +1563,11 @@ static void center_window_after_fullscreen(int w, int h)
 	run_sh(sh, 1);
 }
 
-/* F12 goes back to the Linux desktop used last. mac-gui records the desktop it is started from; the viewer records
- * the one the user goes to whenever the window loses the focus to another desktop (Ctrl+Alt+arrows, Overview, a
- * desktop shortcut), so the record does not go stale when macOS is entered or left some other way. It also keeps
- * mac-gui.viewer-focused, which tells mac-gui that F12 (a KWin shortcut when the keyboard is not captured) was
- * pressed in the viewer and should go back instead of bringing the viewer forward. */
+/* F12 goes back to the Linux desktop used last, and so does quitting with Ctrl+Alt+Q. mac-gui records the desktop it
+ * is started from; the viewer records the one the user goes to whenever the window loses the focus to another desktop
+ * (Ctrl+Alt+arrows, Overview, a desktop shortcut), so the record does not go stale when macOS is entered or left some
+ * other way. It also keeps mac-gui.viewer-focused, which tells mac-gui that F12 (a KWin shortcut when the keyboard is
+ * not captured) was pressed in the viewer and should go back instead of bringing the viewer forward. */
 static void note_viewer_focus_flag(int focused)
 {
 	const char *rdir = getenv("XDG_RUNTIME_DIR");
@@ -3404,9 +3404,10 @@ static void handle_event(const struct sdl_api *sdl, const union sdl_event *e, in
 		if (repeat)
 			return;
 
-		/* Ctrl+Alt+Q quits: in fullscreen, with the keyboard captured, nothing else closes the viewer. */
+		/* Ctrl+Alt+Q quits: in fullscreen, with the keyboard captured, nothing else closes the viewer. It goes back to
+		 * the Linux desktop used last, as F12 does, instead of leaving the user on the one the viewer had. */
 		if (down && sc == SDL_SCANCODE_Q && (mod & KMOD_CTRL) && (mod & KMOD_ALT)) {
-			release_held_mods(vi);
+			switch_back_to_linux(vi);
 			g_stop = 1;
 			return;
 		}
@@ -4499,7 +4500,8 @@ static void usage(const char *argv0)
 	       "                     The viewer listens on $XNU_VIEWER_SOCK or $XDG_RUNTIME_DIR/xnu-sdl-viewer.sock\n"
 	       "  -h, --help         Show this help\n"
 	       "Keys: Ctrl+Alt+F fullscreen, Ctrl+Alt+G capture the keyboard in a window (always in fullscreen),\n"
-	       "      Ctrl+Alt+Q quit, Ctrl+Alt+Up/Down KWin Overview/Grid View, Ctrl+Alt+Left/Right previous/next desktop\n",
+	       "      Ctrl+Alt+Q quit and go back to the last Linux desktop, Ctrl+Alt+Up/Down KWin Overview/Grid View,\n"
+	       "      Ctrl+Alt+Left/Right previous/next desktop\n",
 	       argv0);
 }
 
