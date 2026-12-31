@@ -5427,8 +5427,14 @@ static id xcmDev_newLibraryWithURL(id self, SEL, NSURL *url, NSError **error) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorFileNotFound, "Nil library URL");
         return nil;
     }
-    NSData *nsdata = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+    // The path, as _MTLDevice's own does: Espresso's URLs are bare paths without a scheme, which NSData hands to the
+    // URL loading system (NSURLErrorUnsupportedURL).
+    NSString *path = url.path;
+    NSError *readError = nil;
+    NSData *nsdata = path.length ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&readError] : nil;
     if (!nsdata) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFileNotFound
+                                            userInfo:@{NSLocalizedDescriptionKey: readError.localizedDescription ?: @"library not found"}];
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: newLibraryWithURL read failed (url=%{public}s): %{public}s",
                      url.path.UTF8String ?: "?", (error && *error) ? (*error).localizedDescription.UTF8String : "?");
         return nil;

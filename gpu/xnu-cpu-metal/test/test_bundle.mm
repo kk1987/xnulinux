@@ -54,6 +54,12 @@ int main(int argc, const char **argv) {
             return 1;
         }
         printf("Library functions: %s\n", [[lib.functionNames componentsJoinedByString:@", "] UTF8String]);
+        // Espresso's URLs are bare paths without a scheme, and _MTLDevice takes them
+        id<MTLLibrary> bare = [dev newLibraryWithURL:[NSURL URLWithString:metallibPath] error:&err];
+        if (![bare.functionNames isEqual:lib.functionNames]) {
+            fprintf(stderr, "newLibraryWithURL without a scheme failed: %s\n", err.localizedDescription.UTF8String);
+            return 1;
+        }
 
         id<MTLFunction> fn = [lib newFunctionWithName:@"vecadd"];
         if (!fn) {
